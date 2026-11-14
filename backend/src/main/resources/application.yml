@@ -87,10 +87,24 @@ okx:
       seed-max-age-ms: 259200000
       # 安全尾巴：补到 now - lag-ms 为止，给 OKX 的 K 线留出 confirm 时间
       lag-ms: 60000
-      bars: "1m,5m,15m,1H"
+      # 4H/1D 也纳入增量：2026-11-14 之前只配了 1m,5m,15m,1H，4H/1D 长期停在旧日期
+      # （实测 11-06 → 11-14 落后 8 天），方案 §9.4 的根因就是这行。
+      bars: "1m,5m,15m,1H,4H,1D"
       kline-types: "CANDLE,MARK"
       # 每轮最多补多少个 live SWAP 品种（按 inst_id 升序取）
       max-inst-ids: 20
+    # 每日数据保鲜（方案 §9.4 第二条修复建议）：增量同步不覆盖 FUNDING_RATE，
+    # 4H/1D 也只在 incremental.bars 里，靠这条每天固定时刻兜一次底。
+    # 08:05 Asia/Shanghai = 00:05 UTC，落在 OKX 结算点（00:00 UTC）之后，
+    # 保证当天 8 小时资金费率已结算并可拉到；早于 daily-batch（08:30 +08）不抢资源。
+    daily-refresh:
+      enabled: true
+      cron: "0 5 8 * * *"
+      # 资金费率回看天数：每天补 2 天可覆盖漏跑一天的情况（OKX 保留期约 96 天，够用）
+      funding-lookback-days: 2
+      # K 线回看天数：4H/1D 的尾巴重拉窗口，3 天足够覆盖一次失败重跑
+      kline-lookback-days: 3
+      kline-bars: "4H,1D"
   schedule:
     # 打开 Spring 调度：影子引擎（每 5s 一轮）、健康度检查（每 60s 一轮）与
     # 定时增量补数据（okx.sync.incremental，默认每 5min 一轮）都依赖它。

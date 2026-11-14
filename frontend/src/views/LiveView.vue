@@ -12,6 +12,8 @@ import type { Col } from './shadow/logic'
 import { liveBlockerHtml } from './live/logic'
 import {
   LIVE_POLL_MS,
+  MODE_REAL_CONFIRM,
+  TRADING_MODES,
   buildOrderBody,
   confirmBodyHtml,
   liveAccountModel,
@@ -20,11 +22,15 @@ import {
   liveChecksMeta,
   liveDynamicCols,
   liveGateModel,
+  modeConfirmHtml,
+  modeSwitchBody,
+  modeSwitchError,
+  modeView,
   orderErrorHtml,
   orderResultHtml,
   validateOrder
 } from './live/logic'
-import type { LiveOrderInput, ValidateField } from './live/logic'
+import type { LiveOrderInput, TradingMode, ValidateField } from './live/logic'
 
 const ui = useUiStore()
 const auto = ref(true)
@@ -47,6 +53,16 @@ const accountError = ref('')
 
 /* 下单结果 */
 const resultHtml = ref('')
+
+/* 交易模式开关 */
+const modeStatus = ref<any>(null)
+const modeLoading = ref(true)
+const modeFailed = ref(false)
+const modeError = ref('')
+const modeBusy = ref(false)
+const modeActor = ref('web')
+const modeConfirm = ref('')
+const modeViewState = computed(() => modeView(modeStatus.value))
 
 const checkCols = liveChecksCols()
 const form = reactive<LiveOrderInput>({
@@ -156,12 +172,89 @@ async function loadAccount(): Promise<void> {
   }
 }
 
+async function loadMode(): Promise<void> {
+  if (!modeStatus.value) modeLoading.value = true
+  try {
+    const data = await apiGet<any>(EP.strategyLiveMode)
+    modeStatus.value = data && typeof data === 'object' ? data : {}
+    modeFailed.value = false
+  } catch (err: any) {
+    modeFailed.value = true
+    modeError.value = '模式状态加载失败：' + errText(err)
+    throw err
+  } finally {
+    modeLoading.value = false
+  }
+}
+
+async function switchMode(target: TradingMode): Promise<void> {
+  if (modeBusy.value) return
+  const bad = modeSwitchError(target, modeConfirm.value)
+  if (bad) {
+    ui.toast(bad, 'err')
+    return
+  }
+  const view = modeViewState.value
+  const ok = await ui.confirmDialog(
+    '确认切换交易模式到 ' + target + '？',
+    modeConfirmHtml(target, view),
+    '切到 ' + target
+  )
+  if (!ok) return
+  modeBusy.value = true
+  try {
+    const data = await apiPost<any>(EP.strategyLiveMode, modeSwitchBody(target, modeActor.value, modeConfirm.value))
+    modeStatus.value = data && typeof data === 'object' ? data : modeStatus.value
+    modeFailed.value = false
+    if (target === 'REAL' && !data?.tradingEnabled) {
+      ui.toast('已切到 REAL，但总开关 trading.enabled=false，门禁仍会 BLOCK', 'info')
+    } else {
+      ui.toast('交易模式已切到 ' + target, 'ok')
+    }
+    modeConfirm.value = ''
+    void loadGate().catch(() => undefined)
+  } catch (err: any) {
+    ui.toast('切换失败：' + errText(err), 'err')
+  } finally {
+    modeBusy.value = false
+  }
+}
+
+async function resetMode(): Promise<void> {
+  if (modeBusy.value) return
+  const view = modeViewState.value
+  const ok = await ui.confirmDialog(
+    '确认恢复 yml 默认模式？',
+    '<div class="live-confirm-list"><div>删除页面覆盖值，回到 yml 的 <strong>' +
+      view.configured +
+      '</strong>（当前生效 ' +
+      view.effective +
+      '）</div></div>',
+    '恢复默认'
+  )
+  if (!ok) return
+  modeBusy.value = true
+  try {
+    const path = EP.strategyLiveModeReset + '?actor=' + encodeURIComponent(modeActor.value || 'web')
+    const data = await apiPost<any>(path)
+    modeStatus.value = data && typeof data === 'object' ? data : modeStatus.value
+    modeFailed.value = false
+    ui.toast('已恢复 yml 默认模式 ' + view.configured, 'ok')
+    void loadGate().catch(() => undefined)
+  } catch (err: any) {
+    ui.toast('恢复默认失败：' + errText(err), 'err')
+  } finally {
+    modeBusy.value = false
+  }
+}
+
 async function loadAll(manual: boolean): Promise<void> {
   error.value = ''
   if (manual) refreshing.value = true
   const results = await Promise.all([
     loadGate().catch((e: unknown) => e),
-    loadAccount().catch((e: unknown) => e)
+    loadAccount().catch((e: unknown) => e),
+    loadMode().catch((e: unknown) => e)
   ])
   if (manual) refreshing.value = false
   const parts: string[] = []
@@ -264,6 +357,77 @@ onMounted(() => {
       <StateBlock v-if="gateLoading && !gateData" kind="loading" text="加载中…" />
       <StateBlock v-else-if="gateFailed && !gateData" kind="error" :text="gateError" />
       <div v-else-if="gateData" v-html="gateHtml"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>交易模式开关</h2>
+        <span class="muted">GET/POST /api/v1/strategy/live/mode</span>
+      </div>
+      <StateBlock v-if="modeLoading && !modeStatus" kind="loading" text="加载中…" />
+      <StateBlock v-else-if="modeFailed && !modeStatus" kind="error" :text="modeError" />
+      <div v-else>
+        <div class="kv-grid">
+          <div class="kv">
+            <span class="kv-key">生效模式 effective</span>
+            <span class="kv-val">{{ modeViewState.effective }}</span>
+          </div>
+          <div class="kv">
+            <span class="kv-key">yml 默认 configured</span>
+            <span class="kv-val">{{ modeViewState.configured }}</span>
+          </div>
+          <div class="kv">
+            <span class="kv-key">页面覆盖 override</span>
+            <span class="kv-val">{{ modeViewState.override }}</span>
+          </div>
+          <div class="kv">
+            <span class="kv-key">来源 source</span>
+            <span class="kv-val">{{ modeViewState.source }}</span>
+          </div>
+          <div class="kv">
+            <span class="kv-key">总开关 trading.enabled</span>
+            <span class="kv-val">{{ modeViewState.enabled }}</span>
+          </div>
+          <div class="kv">
+            <span class="kv-key">realReady</span>
+            <span class="kv-val">{{ modeViewState.realReady }}</span>
+          </div>
+        </div>
+        <p v-if="modeViewState.updated" class="hint">{{ modeViewState.updated }}</p>
+        <div v-if="modeViewState.warning" class="alert">{{ modeViewState.warning }}</div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="live-mode-confirm">REAL 确认口令</label>
+            <input id="live-mode-confirm" v-model="modeConfirm" type="text" :placeholder="MODE_REAL_CONFIRM" autocomplete="off" />
+            <p class="hint">只有切 REAL 才校验，与受控下单的 confirm 同一个口令</p>
+          </div>
+          <div class="field">
+            <label for="live-mode-actor">操作人 actor</label>
+            <input id="live-mode-actor" v-model="modeActor" type="text" placeholder="web" autocomplete="off" />
+            <p class="hint">写进 okx_runtime_setting.updated_by 审计列</p>
+          </div>
+        </div>
+        <div class="form-actions">
+          <span class="hint">切换立即生效、无需重启，重启后仍保持；总开关 enabled=false 时 REAL 也不会真正下单。</span>
+          <div class="btn-group">
+            <button
+              v-for="m in TRADING_MODES"
+              :key="m"
+              class="btn btn-sm"
+              :class="{ 'btn-primary': m === modeViewState.effective }"
+              type="button"
+              :data-mode="m"
+              :disabled="modeBusy || m === modeViewState.effective"
+              @click="switchMode(m)"
+            >
+              {{ m }}
+            </button>
+            <button class="btn btn-sm" type="button" :disabled="modeBusy || !modeViewState.hasOverride" @click="resetMode">
+              恢复 yml 默认
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="card">

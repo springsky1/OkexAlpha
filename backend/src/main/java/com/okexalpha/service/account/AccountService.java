@@ -17,6 +17,7 @@ import org.springframework.stereotype.Service;
 import com.okexalpha.client.OkxApiException;
 import com.okexalpha.client.OkxTradeClient;
 import com.okexalpha.config.OkxProperties;
+import com.okexalpha.config.TradingModeHolder;
 import com.okexalpha.domain.ShadowOrderRow;
 import com.okexalpha.error.NotFoundException;
 import com.okexalpha.repository.ShadowRepository;
@@ -83,7 +84,7 @@ public class AccountService {
     public Map<String, Object> summary() {
         OkxProperties.Strategy.Trading trading = properties.strategy().trading();
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("mode", normalizeMode(trading.mode()));
+        out.put("mode", normalizeMode(TradingModeHolder.effectiveOr(trading.mode())));
         out.put("configured", credentialsReady());
         out.put("credentials", credentials());
         out.put("fetchedAt", Instant.now().toString());
@@ -596,7 +597,7 @@ public class AccountService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("state", state);
         out.put("configured", credentialsReady());
-        out.put("mode", normalizeMode(trading.mode()));
+        out.put("mode", normalizeMode(TradingModeHolder.effectiveOr(trading.mode())));
         out.put("credentials", credentials());
         // balance 没有列表语义，不放 items 占位；positions/orders 保留空数组便于前端直接遍历。
         if (!"balance".equals(state)) {

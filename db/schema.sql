@@ -561,3 +561,14 @@ COMMENT ON TABLE okx_exchange_position IS
     'OKX 已平仓仓位本地镜像（positions-history），按合约+模式+方向+开平时间 UPSERT';
 COMMENT ON TABLE okx_exchange_fill IS
     'OKX 逐笔成交本地镜像（fills-history），按 tradeId UPSERT';
+
+-- 运行期开关（页面切换，重启保持）：首个使用者是交易模式 trading.mode。
+-- 没有行 = 跟随 yml 的 okx.strategy.trading.mode；由 db/migrations/013_runtime_setting.sql 补进升级库。
+CREATE TABLE IF NOT EXISTS okx_runtime_setting (
+    setting_key   text PRIMARY KEY,
+    setting_value text NOT NULL,
+    note          text,
+    updated_by    text,
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE okx_runtime_setting IS '运行期开关键值表（页面写入、启动读回）；trading.mode 的第一来源';

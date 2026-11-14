@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 
 import com.okexalpha.client.OkxTradeClient;
 import com.okexalpha.config.OkxProperties;
+import com.okexalpha.config.TradingModeHolder;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.error.UnprocessableException;
 import com.okexalpha.repository.ShadowRepository;
@@ -69,7 +70,7 @@ public class LiveTradingService {
         boolean configured = credentials.current().ready();
         out.put("configured", configured);
         out.put("credentialSource", credentials.current().source());
-        out.put("mode", TradingGate.normalizeMode(trading.mode()));
+        out.put("mode", TradingGate.normalizeMode(TradingModeHolder.effectiveOr(trading.mode())));
         if (!configured) {
             out.put("reason", "未配置 API 密钥（环境变量 OKX_API_KEY/OKX_SECRET_KEY/OKX_PASSPHRASE，"
                     + "或 POST /api/v1/account/credentials 加密入库），当前只有本地影子账本可用");

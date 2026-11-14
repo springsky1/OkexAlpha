@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import com.okexalpha.config.OkxProperties;
+import com.okexalpha.config.TradingModeHolder;
 import com.okexalpha.security.OkxCredentials;
 
 import tools.jackson.databind.JsonNode;
@@ -257,7 +258,7 @@ public class OkxTradeClient {
         headers.put("OK-ACCESS-PASSPHRASE", passphrase);
         headers.put("Content-Type", "application/json");
         headers.put("User-Agent", properties.userAgent());
-        String mode = trading.mode() == null ? "SHADOW" : trading.mode().trim().toUpperCase();
+        String mode = TradingModeHolder.effectiveOr(trading.mode() == null ? "SHADOW" : trading.mode().trim().toUpperCase());
         if ("DEMO".equals(mode)) {
             headers.put("x-simulated-trading", "1");
         }

@@ -292,3 +292,87 @@ export function orderResultHtml(res: any): string {
     '<pre class="json-out">' + esc(prettyJson(r)) + '</pre></details>'
   return html
 }
+
+/* ---------- 交易模式开关（页面手动切 SHADOW / DEMO / REAL） ---------- */
+export const TRADING_MODES = ['SHADOW', 'DEMO', 'REAL'] as const
+export type TradingMode = (typeof TRADING_MODES)[number]
+/* REAL 的确认口令，与后端 LiveTradingService.CONFIRM_REAL 同一个词 */
+export const MODE_REAL_CONFIRM = LIVE_CONFIRM_TOKEN
+
+export function isTradingMode(value: unknown): value is TradingMode {
+  return typeof value === 'string' && (TRADING_MODES as readonly string[]).includes(value)
+}
+
+export interface ModeViewModel {
+  effective: string
+  configured: string
+  override: string
+  source: string
+  hasOverride: boolean
+  enabled: boolean
+  realReady: boolean
+  updated: string
+  warning: string
+}
+
+/* GET /api/v1/strategy/live/mode 的展示模型；字段缺失一律降级为 — 而不是抛错 */
+export function modeView(status: any): ModeViewModel {
+  const s = status && typeof status === 'object' ? status : {}
+  const rawOverride = isNil(s.override) || s.override === '' ? '' : String(s.override)
+  const effective = isNil(s.effective) ? (rawOverride || '—') : String(s.effective)
+  const configured = isNil(s.configured) ? '—' : String(s.configured)
+  const hasOverride = !!rawOverride
+  const enabled = s.tradingEnabled === undefined ? true : !!s.tradingEnabled
+  const who = isNil(s.updatedBy) ? '' : String(s.updatedBy)
+  const when = isNil(s.updatedAt) ? '' : String(s.updatedAt)
+  const note = isNil(s.note) ? '' : String(s.note)
+  let updated = ''
+  if (who) updated = '由 ' + who + ' 设置'
+  if (when) updated += (updated ? ' · ' : '') + when
+  if (note) updated += (updated ? ' · ' : '') + note
+  const warns: string[] = []
+  if (hasOverride && rawOverride !== configured) warns.push('页面覆盖 ' + rawOverride + ' 与 yml 默认 ' + configured + ' 不同')
+  if (!enabled) warns.push('总开关 okx.strategy.trading.enabled=false：即使 mode=REAL，门禁仍 BLOCK、不会真正下单')
+  if (s.persistError) warns.push('持久化读取失败：' + String(s.persistError))
+  return {
+    effective,
+    configured,
+    override: hasOverride ? rawOverride : '—',
+    source: String(s.source || '') === 'PAGE' ? '页面覆盖' : 'yml 默认',
+    hasOverride,
+    enabled,
+    realReady: !!s.realReady,
+    updated,
+    warning: warns.join('；')
+  }
+}
+
+/* 切模式前的本地校验：返回 '' 表示可提交 */
+export function modeSwitchError(target: unknown, confirm: string): string {
+  if (!isTradingMode(target)) {
+    return '目标模式必须是 SHADOW / DEMO / REAL'
+  }
+  if (target === 'REAL' && String(confirm || '').trim() !== MODE_REAL_CONFIRM) {
+    return '切到 REAL 需要在确认口令框输入 ' + MODE_REAL_CONFIRM
+  }
+  return ''
+}
+
+/* POST /api/v1/strategy/live/mode 的请求体；非 REAL 不带 confirm */
+export function modeSwitchBody(target: TradingMode, actor: string, confirm: string): Record<string, unknown> {
+  const body: Record<string, unknown> = { mode: target, actor: String(actor || '').trim() || 'web' }
+  if (target === 'REAL') body.confirm = String(confirm || '').trim()
+  return body
+}
+
+/* 模式切换的二次确认弹窗文案 */
+export function modeConfirmHtml(target: TradingMode, view: ModeViewModel): string {
+  let html = '<div class="live-confirm-list">'
+  html += '<div>目标模式 <strong>' + esc(target) + '</strong>（当前生效 ' + esc(view.effective) + '）</div>'
+  html += '<div>覆盖值写进 okx_runtime_setting，重启后仍生效；点「恢复默认」才回到 yml 的 ' + esc(view.configured) + '</div>'
+  if (target === 'REAL') {
+    html += '<div class="mono">REAL 需二次确认口令；总开关 trading.enabled=' + esc(String(view.enabled)) + '</div>'
+  }
+  html += '</div>'
+  return html
+}

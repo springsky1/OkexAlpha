@@ -43,6 +43,8 @@ export const EP = {
   strategyLiveAccount: '/api/v1/strategy/live/account',
   strategyLiveGate: '/api/v1/strategy/live/gate',
   strategyLiveOrders: '/api/v1/strategy/live/orders',
+  strategyLiveMode: '/api/v1/strategy/live/mode',
+  strategyLiveModeReset: '/api/v1/strategy/live/mode/reset',
 
   strategyShadowStatus: '/api/v1/strategy/shadow/status',
   strategyShadowOrders: '/api/v1/strategy/shadow/orders',

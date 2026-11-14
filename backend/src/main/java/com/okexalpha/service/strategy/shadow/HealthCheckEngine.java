@@ -14,6 +14,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.config.OkxProperties;
+import com.okexalpha.config.TradingModeHolder;
+import com.okexalpha.service.strategy.live.TradingGate;
 import com.okexalpha.domain.PortfolioSnapshotRow;
 import com.okexalpha.domain.ShadowPositionRow;
 import com.okexalpha.repository.ShadowRepository;
@@ -224,15 +226,16 @@ public class HealthCheckEngine {
 
             // 7) 真实下单门禁
             OkxProperties.Strategy.Trading trading = properties.strategy().trading();
-            boolean realMode = trading.mode() != null && !"SHADOW".equalsIgnoreCase(trading.mode());
+            String effectiveMode = TradingModeHolder.effectiveOr(TradingGate.normalizeMode(trading.mode()));
+            boolean realMode = !"SHADOW".equalsIgnoreCase(effectiveMode);
             boolean credentialsReady = credentials.current().ready();
             String gateLevel = realMode && !trading.enabled() ? LEVEL_WARN
                     : realMode && !credentialsReady ? LEVEL_FAIL : LEVEL_OK;
             count(record(batch, "REAL_TRADING_GATE", gateLevel, "GLOBAL", null,
-                    realMode ? "mode=" + trading.mode() + "，enabled=" + trading.enabled() + "，密钥来源="
+                    realMode ? "mode=" + effectiveMode + "，enabled=" + trading.enabled() + "，密钥来源="
                             + credentials.current().source() + "，" + (credentialsReady ? "齐全" : "缺失")
                             : "mode=SHADOW，仅本地记账（不发真实订单）",
-                    map("mode", trading.mode(), "enabled", trading.enabled())));
+                    map("mode", effectiveMode, "enabled", trading.enabled())));
 
             // 8) API 失败率（近 10 分钟）
             long[] api = repository.apiOutcomeCounts(10);

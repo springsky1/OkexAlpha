@@ -40,7 +40,8 @@ class MigrationScriptsTest {
                 "009_credential_vault",
                 "010_strategy_status_stopped",
                 "011_daily_martingale",
-                "012_exchange_mirror");
+                "012_exchange_mirror",
+                "013_runtime_setting");
     }
 
     @Test

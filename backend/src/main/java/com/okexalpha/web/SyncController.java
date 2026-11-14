@@ -4,11 +4,13 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.okexalpha.service.BasicSyncService;
 import com.okexalpha.service.InstrumentSyncService;
 import com.okexalpha.service.StatusService;
+import com.okexalpha.service.backfill.DailyDataRefreshService;
 import com.okexalpha.service.backfill.IncrementalSyncService;
 import com.okexalpha.web.dto.ApiResponse;
 import com.okexalpha.web.dto.SyncRequests.BasicSyncRequest;
@@ -22,13 +24,16 @@ public class SyncController {
     private final BasicSyncService basicSyncService;
     private final StatusService statusService;
     private final IncrementalSyncService incrementalSyncService;
+    private final DailyDataRefreshService dailyDataRefreshService;
 
     public SyncController(InstrumentSyncService instrumentSyncService, BasicSyncService basicSyncService,
-            StatusService statusService, IncrementalSyncService incrementalSyncService) {
+            StatusService statusService, IncrementalSyncService incrementalSyncService,
+            DailyDataRefreshService dailyDataRefreshService) {
         this.instrumentSyncService = instrumentSyncService;
         this.basicSyncService = basicSyncService;
         this.statusService = statusService;
         this.incrementalSyncService = incrementalSyncService;
+        this.dailyDataRefreshService = dailyDataRefreshService;
     }
 
     @PostMapping("/instruments")
@@ -64,5 +69,22 @@ public class SyncController {
     @PostMapping("/incremental/run")
     public ApiResponse<IncrementalSyncService.RunResult> runIncremental() {
         return ApiResponse.ok(incrementalSyncService.runOnce());
+    }
+
+    /** 每日数据保鲜（资金费率 + 4H/1D K 线）的配置与最近一次结果。 */
+    @GetMapping("/daily-refresh")
+    public ApiResponse<DailyDataRefreshService.Status> dailyRefreshStatus() {
+        return ApiResponse.ok(dailyDataRefreshService.status());
+    }
+
+    /**
+     * 手动触发一次每日数据保鲜。
+     *
+     * @param force 默认 false：同一交易日已跑过则跳过；true 忽略该判断（上游 task 去重仍生效）
+     */
+    @PostMapping("/daily-refresh/run")
+    public ApiResponse<DailyDataRefreshService.Result> runDailyRefresh(
+            @RequestParam(required = false, defaultValue = "false") boolean force) {
+        return ApiResponse.ok(dailyDataRefreshService.runOnce(force));
     }
 }

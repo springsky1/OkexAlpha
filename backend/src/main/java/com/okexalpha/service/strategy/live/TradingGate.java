@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.config.OkxProperties;
+import com.okexalpha.config.TradingModeHolder;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.security.OkxCredentials;
 import com.okexalpha.strategy.engine.ShadowMath;
@@ -74,13 +75,13 @@ public class TradingGate {
 
     public GateReport evaluate() {
         OkxProperties.Strategy.Trading trading = properties.strategy().trading();
-        String mode = normalizeMode(trading.mode());
+        String mode = TradingModeHolder.effectiveOr(normalizeMode(trading.mode()));
         List<GateCheck> checks = new ArrayList<>();
 
         // 1) 模式
         if ("SHADOW".equals(mode)) {
             checks.add(GateCheck.block("MODE", "mode=SHADOW：只走本地影子账本，不下真实订单；"
-                    + "要实盘请把 okx.strategy.trading.mode 改为 DEMO（模拟盘）或 REAL（实盘）", Map.of("mode", mode)));
+                    + "要实盘请到「实盘」页用模式开关切到 DEMO（模拟盘）或 REAL（实盘）", Map.of("mode", mode)));
         } else if ("DEMO".equals(mode) || "REAL".equals(mode)) {
             checks.add(GateCheck.pass("MODE", "mode=" + mode + ("DEMO".equals(mode) ? "（模拟盘，请求头 x-simulated-trading:1）" : "（实盘）"),
                     Map.of("mode", mode)));
