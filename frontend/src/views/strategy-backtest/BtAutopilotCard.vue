@@ -1,0 +1,250 @@
+﻿<script setup lang="ts">
+/* 自动寻优卡片：每天 / 每 N 天自动「回测寻优 → 提升候选 → 影子开仓 →（可选）真实首层开仓」。
+   配置存 okx_autopilot_config（后端 AutopilotService），这里只做表单与状态展示。 */
+import { computed, onMounted, onUnmounted, watch } from 'vue'
+import {
+  AP_BARS,
+  AP_INTERVALS,
+  AP_LIMITS,
+  apDetailLines,
+  apFmtLocal,
+  apIntervalLabel,
+  apNextRunLabel,
+  apRealGate,
+  apRunStatusLabel,
+  apSummary
+} from './autopilotLogic'
+import { apPageSession, AP_POLL_MS } from './autopilotSession'
+
+const session = apPageSession()
+const { state, dirty, active } = session
+
+const cfg = computed(() => state.config)
+const trading = computed(() => (state.status ? state.status.trading : null))
+const realGate = computed(() => apRealGate(trading.value))
+const realAllowed = computed(() => realGate.value.allowed || cfg.value.autoReal)
+const nextLabel = computed(() => apNextRunLabel(state.status, Date.now()))
+const lastRun = computed(() => (state.status ? state.status.lastRun : null))
+const lastLines = computed(() => apDetailLines(lastRun.value))
+const statusText = computed(() => apSummary(lastRun.value))
+
+const updatedLabel = computed(() => {
+  const at = cfg.value.updatedAt
+  if (!at) return ''
+  const ms = Date.parse(at)
+  return Number.isFinite(ms) ? '上次保存 ' + apFmtLocal(ms) : ''
+})
+
+/* 间隔下拉里包含自定义值，避免已存在的 5 天配置被选择框吃掉 */
+const intervalOptions = computed(() => {
+  const days = Number(cfg.value.intervalDays)
+  const list = AP_INTERVALS.slice()
+  if (!list.includes(days)) list.push(days)
+  return list.sort((a, b) => a - b)
+})
+
+function onTradingHint(): string {
+  const t = trading.value
+  if (!t) return '交易门禁状态未知'
+  const used = typeof t.dailyUsedUsd === 'number' ? t.dailyUsedUsd : null
+  const cap = typeof t.dailyCapUsd === 'number' ? t.dailyCapUsd : null
+  const mode = t.mode || 'UNKNOWN'
+  const base = '当前模式 ' + mode + (t.liveAllowed ? '（门禁放行）' : '（门禁未放行）')
+  if (used === null || cap === null) return base
+  return base + ' · 当日真实名义已用 ' + used.toFixed(2) + ' / ' + cap.toFixed(2) + ' USD'
+}
+
+async function onSave(): Promise<void> {
+  await session.save()
+}
+
+async function onRunNow(): Promise<void> {
+  const ok = await session.runNow()
+  if (ok) await session.loadRuns(true)
+}
+
+/* 有任务在跑时每 5 秒刷新一次状态与记录；跑完自动停表 */
+let timer: ReturnType<typeof setInterval> | null = null
+
+function stopPolling(): void {
+  if (timer !== null) {
+    clearInterval(timer)
+    timer = null
+  }
+}
+
+function startPolling(): void {
+  if (timer !== null) return
+  timer = setInterval(function () {
+    void session.load(true)
+    void session.loadRuns(true)
+  }, AP_POLL_MS)
+}
+
+watch(active, function (running: boolean) {
+  if (running) startPolling()
+  else stopPolling()
+})
+
+onMounted(function () {
+  void session.load()
+  void session.loadRuns()
+})
+
+onUnmounted(stopPolling)
+</script>
+
+<template>
+  <section class="card ap-card">
+    <div class="card-head">
+      <h2>自动寻优（每天 / 每 N 天）</h2>
+      <span class="muted">GET/POST /api/v1/strategy/autopilot</span>
+    </div>
+    <p class="hint">
+      开启后按排期自动执行：全量回测寻优 → 挑最优 CANDIDATE → 提升为影子策略 → 影子 tick 开仓 →
+      （可选）真实首层开仓。时区固定 Asia/Shanghai。
+    </p>
+
+    <div class="form-grid">
+      <div class="field">
+        <label class="switch"><input v-model="cfg.enabled" type="checkbox"><span>启用自动寻优</span></label>
+        <p class="hint">{{ apIntervalLabel(cfg.intervalDays) }} {{ cfg.runAt }} · {{ nextLabel }}</p>
+      </div>
+      <div class="field">
+        <label for="ap-interval">间隔天数</label>
+        <select id="ap-interval" v-model.number="cfg.intervalDays">
+          <option v-for="d in intervalOptions" :key="d" :value="d">{{ apIntervalLabel(d) }}</option>
+        </select>
+        <p class="hint">{{ AP_LIMITS.intervalDaysMin }}~{{ AP_LIMITS.intervalDaysMax }} 天；常用 1 / 2 / 3 / 7</p>
+      </div>
+      <div class="field">
+        <label for="ap-run-at">触发时间（+08:00）</label>
+        <input id="ap-run-at" v-model="cfg.runAt" type="time">
+        <p class="hint">例：09:30 = 每天 09:30 起跑，落在开盘后、数据校验之后</p>
+      </div>
+      <div class="field">
+        <label for="ap-bar">bar</label>
+        <select id="ap-bar" v-model="cfg.bar">
+          <option v-for="b in AP_BARS" :key="b" :value="b">{{ b }}</option>
+        </select>
+        <p class="hint">与手动回测同一口径，默认 1m</p>
+      </div>
+      <div class="field">
+        <label for="ap-coins">coinLimit</label>
+        <input id="ap-coins" v-model.number="cfg.coinLimit" type="number" :min="AP_LIMITS.coinLimitMin" :max="AP_LIMITS.coinLimitMax" step="1">
+        <p class="hint">每次回测使用前 N 个 live SWAP（上限 {{ AP_LIMITS.coinLimitMax }}）</p>
+      </div>
+      <div class="field">
+        <label for="ap-combos">combos</label>
+        <input id="ap-combos" v-model.number="cfg.combos" type="number" :min="AP_LIMITS.combosMin" :max="AP_LIMITS.combosMax" step="1">
+        <p class="hint">抽样组合数（上限 {{ AP_LIMITS.combosMax }}）；越大越慢，400 约数分钟</p>
+      </div>
+      <div class="field">
+        <label for="ap-real-max">真实单上限（笔/次）</label>
+        <input id="ap-real-max" v-model.number="cfg.maxRealOrders" type="number" :min="AP_LIMITS.maxRealOrdersMin" :max="AP_LIMITS.maxRealOrdersMax" step="1">
+        <p class="hint">仅对 autoReal 生效，最多下 {{ AP_LIMITS.maxRealOrdersMax }} 笔</p>
+      </div>
+    </div>
+
+    <div class="check-group">
+      <span class="check-group-title">自动动作</span>
+      <div class="check-grid">
+        <label class="check"><input v-model="cfg.autoPromote" type="checkbox"><span>自动提升最优候选为策略</span></label>
+        <label class="check"><input v-model="cfg.autoShadow" type="checkbox"><span>自动跑影子 tick 开仓</span></label>
+        <label class="check"><input v-model="cfg.autoReal" type="checkbox" :disabled="!realAllowed"><span>自动下真实首层单</span></label>
+      </div>
+      <p v-if="!realAllowed" class="hint">勾不了：{{ realGate.reason }}</p>
+      <p v-else class="hint">
+        真实单只开首层、各币按最低可开张数下单，受单日名义上限约束；任一门禁失败整批跳过（fail-closed）。
+      </p>
+      <p class="hint">{{ onTradingHint() }}</p>
+    </div>
+
+    <div class="ap-actions">
+      <button class="btn btn-primary" type="button" :disabled="state.saving" @click="onSave">
+        {{ state.saving ? '保存中…' : '保存配置' }}
+      </button>
+      <button class="btn" type="button" :disabled="state.running || active" @click="onRunNow">
+        {{ state.running ? '启动中…' : '立即运行一次' }}
+      </button>
+      <span v-if="dirty" class="hint">有未保存的修改</span>
+      <span v-else-if="updatedLabel" class="hint">{{ updatedLabel }}</span>
+      <span v-if="state.status && state.status.backtestRunning" class="hint">当前有回测批次在跑，本轮会跳过</span>
+    </div>
+
+    <p v-if="state.error" class="alert danger">{{ state.error }}</p>
+
+    <div class="ap-status">
+      <div class="ap-line">
+        <span class="muted">上次运行</span>
+        <span v-if="lastRun" class="badge" :data-status="lastRun.status">{{ apRunStatusLabel(lastRun.status) }}</span>
+        <span v-else class="hint">还没有运行记录</span>
+        <span class="hint">{{ statusText }}</span>
+      </div>
+      <p v-if="lastRun && lastRun.note" class="hint">{{ lastRun.note }}</p>
+      <ul v-if="lastLines.length" class="ap-detail">
+        <li v-for="line in lastLines" :key="line">{{ line }}</li>
+      </ul>
+      <p v-if="lastRun && lastRun.error" class="alert danger">{{ lastRun.error }}</p>
+    </div>
+
+    <div v-if="state.runs.length" class="ap-runs">
+      <div class="ap-runs-head">
+        <span class="muted">最近 {{ state.runs.length }} 次</span>
+        <span v-if="state.runsLoading" class="hint">刷新中…</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table-jobs">
+          <thead>
+            <tr><th>#</th><th>触发</th><th>状态</th><th>回测</th><th>策略</th><th>影子/真实</th><th>开始</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="run in state.runs" :key="run.id">
+              <td>{{ run.id }}</td>
+              <td>{{ run.trigger }}</td>
+              <td><span class="badge" :data-status="run.status">{{ apRunStatusLabel(run.status) }}</span></td>
+              <td>{{ run.backtestRunId ? '#' + run.backtestRunId : '-' }}</td>
+              <td>{{ run.strategyId ? '#' + run.strategyId : '-' }}</td>
+              <td>{{ run.shadowOpened }} / {{ run.realOpened }}</td>
+              <td>{{ run.startedAt ? apFmtLocal(Date.parse(run.startedAt)) : '-' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-if="state.runsError" class="alert danger">{{ state.runsError }}</p>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.ap-card { margin-bottom: 16px; }
+.ap-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+.ap-status { margin-top: 14px; }
+.ap-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.ap-detail {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  line-height: 1.7;
+}
+.ap-runs { margin-top: 16px; }
+.ap-runs-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+</style>

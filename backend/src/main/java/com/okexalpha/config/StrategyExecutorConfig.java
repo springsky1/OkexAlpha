@@ -29,6 +29,25 @@ public class StrategyExecutorConfig {
     /** 与 BacktestService.MAX_COINS 对齐：队列至少要能装下一轮 fanout。 */
     private static final int QUEUE_CAPACITY = 256;
 
+    /**
+     * 自动寻优执行线程：单线程串行。
+     *
+     * <p>它只做编排（提交回测 → 轮询 → 提升 → 影子 tick → 真实单），真正吃 CPU 的是回测池；
+     * 单线程保证「同一时刻只有一个自动寻优管线」，与 service 内的 CAS 幂等位互为兜底。</p>
+     */
+    @Bean(name = "autopilotExecutor")
+    public ThreadPoolTaskExecutor autopilotExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(8);
+        executor.setThreadNamePrefix("autopilot-");
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.initialize();
+        return executor;
+    }
+
     @Bean(name = "strategyBacktestExecutor")
     public ThreadPoolTaskExecutor strategyBacktestExecutor(OkxProperties properties) {
         int threads = Math.max(1, properties.strategy().backtest().threads());

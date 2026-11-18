@@ -1,0 +1,297 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import {
+  AP_DEFAULTS,
+  AP_INTERVALS,
+  apBuildPayload,
+  apClockValid,
+  apDetailLines,
+  apErrText,
+  apFmtLocal,
+  apIntervalLabel,
+  apNextRunLabel,
+  apNormalizeConfig,
+  apRealGate,
+  apRunStatusClass,
+  apRunStatusLabel,
+  apSummary,
+  apValidate
+} from '../src/views/strategy-backtest/autopilotLogic'
+import { ApiError, apiGet, apiPost } from '../src/api/client'
+import { EP } from '../src/api/endpoints'
+
+vi.mock('../src/api/client', () => ({
+  ApiError: class ApiError extends Error {
+    status: number
+    code: string | number
+    constructor(message: string, status?: number, code?: string | number) {
+      super(message)
+      this.status = status || 0
+      this.code = code || 0
+    }
+  },
+  apiGet: vi.fn(),
+  apiPost: vi.fn(),
+  apiRawGet: vi.fn()
+}))
+
+const toast = vi.fn()
+vi.mock('../src/stores/ui', () => ({
+  useUiStore: () => ({ toast, confirmDialog: vi.fn() })
+}))
+
+const config = {
+  enabled: true,
+  intervalDays: 2,
+  runAt: '09:30',
+  bar: '1m',
+  coinLimit: 12,
+  combos: 400,
+  autoPromote: true,
+  autoShadow: true,
+  autoReal: false,
+  maxRealOrders: 3,
+  updatedBy: 'web',
+  updatedAt: '2026-11-18T01:30:00Z'
+}
+
+const statusPayload = {
+  config: config,
+  schedule: { dueAt: '2026-11-20T09:30+08:00', dueAtMs: Date.UTC(2026, 10, 20, 1, 30), isDue: false, zone: 'Asia/Shanghai' },
+  lastRun: {
+    id: 7,
+    trigger: 'SCHEDULE',
+    status: 'DONE',
+    backtestRunId: 877,
+    strategyId: 12,
+    shadowOpened: 3,
+    realOpened: 0,
+    detail: JSON.stringify({
+      candidateResultId: 55,
+      verdicts: { CANDIDATE: 4, REJECTED: 396 },
+      strategyName: 'auto-20261118-run877',
+      shadowTick: { opened: 3, layered: 0, closed: 1, strategies: 1 },
+      realSkip: '交易模式不是 REAL：SHADOW'
+    }),
+    note: '候选 55，策略 12',
+    error: null,
+    startedAt: '2026-11-18T01:30:00Z',
+    finishedAt: '2026-11-18T01:41:00Z'
+  },
+  running: false,
+  backtestRunning: false,
+  trading: {
+    mode: 'SHADOW',
+    liveAllowed: false,
+    tradingEnabled: true,
+    realReady: false,
+    dailyCapUsd: 500,
+    dailyUsedUsd: 12.5,
+    blockers: ['mode is SHADOW']
+  },
+  limits: { coinLimitMax: 50, combosMax: 20000 }
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  toast.mockClear()
+  vi.mocked(apiGet).mockReset()
+  vi.mocked(apiPost).mockReset()
+})
+
+describe('autopilotLogic 默认值与时制校验', () => {
+  it('默认关闭、每天 09:30、1m、12 币、400 组', () => {
+    expect(AP_DEFAULTS.enabled).toBe(false)
+    expect(AP_DEFAULTS.intervalDays).toBe(1)
+    expect(AP_DEFAULTS.runAt).toBe('09:30')
+    expect(AP_DEFAULTS.bar).toBe('1m')
+    expect(AP_DEFAULTS.coinLimit).toBe(12)
+    expect(AP_DEFAULTS.combos).toBe(400)
+    expect(AP_DEFAULTS.autoShadow).toBe(true)
+    expect(AP_DEFAULTS.autoReal).toBe(false)
+  })
+
+  it('apClockValid 只认严格 24 小时制', () => {
+    expect(apClockValid('00:00')).toBe(true)
+    expect(apClockValid('09:30')).toBe(true)
+    expect(apClockValid('23:59')).toBe(true)
+    expect(apClockValid('24:00')).toBe(false)
+    expect(apClockValid('9:30')).toBe(false)
+    expect(apClockValid('23:60')).toBe(false)
+    expect(apClockValid('')).toBe(false)
+  })
+
+  it('apIntervalLabel 每天 / 每 N 天', () => {
+    expect(apIntervalLabel(1)).toBe('每天')
+    expect(apIntervalLabel(3)).toBe('每 3 天')
+    expect(AP_INTERVALS).toEqual([1, 2, 3, 7])
+  })
+})
+
+describe('autopilotLogic 配置收敛与校验', () => {
+  it('apNormalizeConfig 缺字段时回退默认值', () => {
+    const cfg = apNormalizeConfig({ enabled: true })
+    expect(cfg.enabled).toBe(true)
+    expect(cfg.intervalDays).toBe(AP_DEFAULTS.intervalDays)
+    expect(cfg.runAt).toBe(AP_DEFAULTS.runAt)
+    expect(cfg.autoReal).toBe(false)
+    expect(apNormalizeConfig(null).enabled).toBe(false)
+  })
+
+  it('apValidate 与后端边界一致', () => {
+    const base = { ...AP_DEFAULTS }
+    expect(apValidate(base)).toBe('')
+    expect(apValidate({ ...base, intervalDays: 0 })).toContain('interval_days')
+    expect(apValidate({ ...base, intervalDays: 31 })).toContain('interval_days')
+    expect(apValidate({ ...base, runAt: '9:30' })).toContain('run_at')
+    expect(apValidate({ ...base, bar: '7m' })).toContain('bar')
+    expect(apValidate({ ...base, coinLimit: 51 })).toContain('coinLimit')
+    expect(apValidate({ ...base, combos: 20001 })).toContain('combos')
+    expect(apValidate({ ...base, maxRealOrders: 11 })).toContain('maxRealOrders')
+    expect(apValidate({ ...base, autoPromote: false, autoReal: true })).toContain('autoPromote')
+  })
+
+  it('apBuildPayload 成功时给全后端字段、失败时带错误', () => {
+    const ok = apBuildPayload({ ...AP_DEFAULTS, enabled: true, intervalDays: 7, runAt: ' 07:05 ' }, '')
+    expect(ok.ok).toBe(true)
+    if (ok.ok) {
+      expect(ok.payload).toEqual({
+        enabled: true,
+        intervalDays: 7,
+        runAt: '07:05',
+        bar: '1m',
+        coinLimit: 12,
+        combos: 400,
+        autoPromote: true,
+        autoShadow: true,
+        autoReal: false,
+        maxRealOrders: 3,
+        actor: 'web'
+      })
+    }
+    const bad = apBuildPayload({ ...AP_DEFAULTS, combos: 0 }, 'tester')
+    expect(bad.ok).toBe(false)
+    if (!bad.ok) expect(bad.error).toContain('combos')
+  })
+})
+
+describe('autopilotLogic 真实单门禁', () => {
+  it('trading.enabled 关掉时不允许', () => {
+    const gate = apRealGate({ mode: 'REAL', liveAllowed: true, tradingEnabled: false })
+    expect(gate.allowed).toBe(false)
+    expect(gate.reason).toContain('trading.enabled')
+  })
+
+  it('非 REAL 模式不允许，并带上当前模式', () => {
+    const gate = apRealGate({ mode: 'SHADOW', liveAllowed: true, tradingEnabled: true })
+    expect(gate.allowed).toBe(false)
+    expect(gate.reason).toContain('SHADOW')
+  })
+
+  it('门禁未放行时列出 blockers', () => {
+    const gate = apRealGate({ mode: 'REAL', liveAllowed: false, tradingEnabled: true, blockers: ['api error rate 30%'] })
+    expect(gate.allowed).toBe(false)
+    expect(gate.reason).toContain('api error rate 30%')
+  })
+
+  it('三者齐备才放行', () => {
+    expect(apRealGate({ mode: 'REAL', liveAllowed: true, tradingEnabled: true })).toEqual({ allowed: true, reason: '' })
+  })
+})
+
+describe('autopilotLogic 文案与时间', () => {
+  it('apRunStatusLabel / Class 覆盖四种终态', () => {
+    expect(apRunStatusLabel('RUNNING')).toBe('运行中')
+    expect(apRunStatusLabel('DONE')).toBe('已完成')
+    expect(apRunStatusLabel('FAILED')).toBe('失败')
+    expect(apRunStatusLabel('SKIPPED')).toBe('已跳过')
+    expect(apRunStatusLabel('WAT')).toBe('WAT')
+    expect(apRunStatusClass('DONE')).toBe('ok')
+    expect(apRunStatusClass('FAILED')).toBe('err')
+    expect(apRunStatusClass('RUNNING')).toBe('warn')
+    expect(apRunStatusClass('SKIPPED')).toBe('muted')
+  })
+
+  it('apFmtLocal 固定 +08:00，不随浏览器时区漂移', () => {
+    expect(apFmtLocal(Date.UTC(2026, 10, 18, 1, 30))).toBe('2026-11-18 09:30')
+    expect(apFmtLocal(Date.UTC(2026, 10, 18, 16, 0))).toBe('2026-11-19 00:00')
+  })
+
+  it('apNextRunLabel：未启用 / 已到期 / 下次时刻', () => {
+    const base = { ...statusPayload, config: { ...config } }
+    expect(apNextRunLabel(null, 0)).toBe('未启用')
+    expect(apNextRunLabel({ ...base, config: { ...config, enabled: false } } as any, 0)).toBe('未启用')
+    const dueMs = Date.UTC(2026, 10, 20, 1, 30)
+    const before = apNextRunLabel(base as any, dueMs - 60_000)
+    expect(before).toBe('下次 2026-11-20 09:30')
+    const after = apNextRunLabel(base as any, dueMs)
+    expect(after).toContain('已到期')
+  })
+
+  it('apSummary 汇总状态/回测/策略/开仓数', () => {
+    expect(apSummary(null)).toBe('还没有运行记录')
+    expect(apSummary(statusPayload.lastRun as any)).toBe('已完成 · 回测 #877 · 策略 #12 · 影子 3 · 真实 0')
+  })
+
+  it('apDetailLines 把 detail JSON 摊成可读行', () => {
+    const lines = apDetailLines(statusPayload.lastRun as any)
+    expect(lines).toContain('候选结果 #55')
+    expect(lines.some((l) => l.includes('CANDIDATE 4'))).toBe(true)
+    expect(lines.some((l) => l.includes('提升为策略'))).toBe(true)
+    expect(lines.some((l) => l.includes('影子 tick'))).toBe(true)
+    expect(lines.some((l) => l.includes('真实单跳过'))).toBe(true)
+    expect(apDetailLines(null)).toEqual([])
+    expect(apDetailLines({ ...(statusPayload.lastRun as any), detail: 'not-json' })).toEqual([])
+  })
+
+  it('apErrText 优先取 ApiError.message', () => {
+    expect(apErrText(new ApiError('boom', 400, 'BAD'))).toBe('boom')
+    expect(apErrText(new Error('plain'))).toBe('plain')
+    expect(apErrText('text')).toBe('text')
+  })
+})
+
+describe('BtAutopilotCard 交互', () => {
+  it('挂载后加载配置与记录，勾选后保存发出完整 payload', async () => {
+    vi.mocked(apiGet).mockImplementation(async (path: string) => {
+      if (path === EP.strategyAutopilotRuns) return { items: [statusPayload.lastRun] }
+      return statusPayload as any
+    })
+    vi.mocked(apiPost).mockImplementation(async (path: string) => {
+      if (path === EP.strategyAutopilotConfig) return statusPayload as any
+      return { autopilotRunId: 9 }
+    })
+
+    const BtAutopilotCard = (await import('../src/views/strategy-backtest/BtAutopilotCard.vue')).default
+    const wrapper = mount(BtAutopilotCard, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyAutopilot)
+    expect((wrapper.find('#ap-interval').element as HTMLSelectElement).value).toBe('2')
+    expect((wrapper.find('#ap-run-at').element as HTMLInputElement).value).toBe('09:30')
+    expect(wrapper.text()).toContain('已完成')
+    expect(wrapper.text()).toContain('下次 2026-11-20 09:30')
+
+    // 真实单开关：SHADOW 模式下禁用并给出原因
+    const realBox = wrapper.findAll('input[type="checkbox"]')[3]
+    expect(realBox).toBeTruthy()
+    expect(realBox!.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('需切到 REAL')
+
+    await wrapper.find('#ap-coins').setValue(20)
+    await wrapper.findAll('button')[0]!.trigger('click')
+    await flushPromises()
+
+    expect(apiPost).toHaveBeenCalledWith(EP.strategyAutopilotConfig, expect.objectContaining({
+      enabled: true,
+      intervalDays: 2,
+      runAt: '09:30',
+      coinLimit: 20,
+      autoReal: false,
+      actor: 'web'
+    }))
+    expect(toast).toHaveBeenCalledWith('自动寻优配置已保存', 'ok')
+    wrapper.unmount()
+  })
+})

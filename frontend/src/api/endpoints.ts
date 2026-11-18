@@ -36,6 +36,12 @@ export const EP = {
     '/api/v1/strategy/backtests/' + encodeURIComponent(runId) + '/results/' + encodeURIComponent(resultId) + '/equity',
   strategyBacktestTrades: (runId: string) => '/api/v1/strategy/backtests/' + encodeURIComponent(runId) + '/trades',
 
+  /* 自动寻优：策略回测页的「每天/每 N 天自动回测 → 影子 →（可选）真实单」开关 */
+  strategyAutopilot: '/api/v1/strategy/autopilot',
+  strategyAutopilotConfig: '/api/v1/strategy/autopilot/config',
+  strategyAutopilotRun: '/api/v1/strategy/autopilot/run',
+  strategyAutopilotRuns: '/api/v1/strategy/autopilot/runs',
+
   strategyHealthChecks: '/api/v1/strategy/health/checks',
   strategyHealthLatest: '/api/v1/strategy/health/latest',
   strategyHealthCheck: '/api/v1/strategy/health/check',

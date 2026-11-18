@@ -398,6 +398,35 @@ public class BacktestRepository {
                 """, resultId, limit);
     }
 
+    /**
+     * 该批次排位最靠前的 CANDIDATE 聚合行：自动寻优用它决定"提升哪一个"。
+     *
+     * <p>与页面 promote 不传 resultId 时的行为不同：页面会回落到 best_result_id 或第一名，
+     * 自动链路只认 verdict=CANDIDATE，没有候选就不提升（防过拟合闸门在回测里已经判掉了）。</p>
+     */
+    public Long findTopCandidateId(long runId) {
+        List<Long> ids = jdbcTemplate.queryForList("""
+                SELECT id FROM okx_backtest_result
+                 WHERE run_id = ? AND segment = 'ALL' AND verdict = 'CANDIDATE'
+                 ORDER BY rank ASC NULLS LAST, id
+                 LIMIT 1
+                """, Long.class, runId);
+        return ids.isEmpty() ? null : ids.get(0);
+    }
+
+    /** 该批次判定的分布（verdict -> 行数），写进自动寻优记录便于复盘"为什么没提升"。 */
+    public java.util.Map<String, Integer> countByVerdict(long runId) {
+        java.util.Map<String, Integer> out = new java.util.LinkedHashMap<>();
+        jdbcTemplate.query("""
+                SELECT COALESCE(verdict, 'NULL') AS verdict, count(*) AS n
+                FROM okx_backtest_result WHERE run_id = ? AND segment = 'ALL'
+                GROUP BY 1 ORDER BY 1
+                """, (java.sql.ResultSet rs) -> {
+            out.put(rs.getString("verdict"), rs.getInt("n"));
+        }, runId);
+        return out;
+    }
+
     // ----------------------------------------------------------- strategy
 
     /** 把某个回测结果提升为候选策略（同名则覆盖参数，已 PROMOTED 的不回退状态）。 */

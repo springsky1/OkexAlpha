@@ -1,0 +1,298 @@
+/* 自动寻优（策略回测页开关）的纯逻辑：默认值、镜像后端的校验、payload 组装与文案。
+   后端 AutopilotService.merge 是最终裁判，这里先拦一遍让页面即时报错，两边边界保持一致。 */
+import { ApiError } from '../../api/client'
+
+export const AP_INTERVALS = [1, 2, 3, 7]
+export const AP_BARS = ['1m', '5m', '15m', '1H', '4H', '1D']
+export const AP_LIMITS = {
+  coinLimitMin: 1,
+  coinLimitMax: 50,
+  combosMin: 1,
+  combosMax: 20000,
+  intervalDaysMin: 1,
+  intervalDaysMax: 30,
+  maxRealOrdersMin: 1,
+  maxRealOrdersMax: 10
+}
+
+export interface AutopilotConfig {
+  enabled: boolean
+  intervalDays: number
+  runAt: string
+  bar: string
+  coinLimit: number
+  combos: number
+  autoPromote: boolean
+  autoShadow: boolean
+  autoReal: boolean
+  maxRealOrders: number
+  updatedBy?: string | null
+  updatedAt?: string | null
+}
+
+export interface AutopilotSchedule {
+  dueAt?: string | null
+  dueAtMs?: number | null
+  isDue?: boolean
+  zone?: string
+}
+
+export interface AutopilotRun {
+  id: number
+  trigger: string
+  status: string
+  backtestRunId?: number | null
+  strategyId?: number | null
+  shadowOpened: number
+  realOpened: number
+  detail?: string | null
+  note?: string | null
+  error?: string | null
+  startedAt?: string | null
+  finishedAt?: string | null
+}
+
+export interface AutopilotTrading {
+  mode?: string
+  liveAllowed?: boolean
+  tradingEnabled?: boolean
+  realReady?: boolean
+  dailyCapUsd?: number | null
+  dailyUsedUsd?: number | null
+  blockers?: string[]
+  error?: string
+}
+
+export interface AutopilotStatus {
+  config: AutopilotConfig
+  schedule: AutopilotSchedule
+  lastRun: AutopilotRun | null
+  running: boolean
+  backtestRunning: boolean
+  trading: AutopilotTrading
+  limits?: Record<string, unknown>
+}
+
+export interface AutopilotPayload {
+  enabled: boolean
+  intervalDays: number
+  runAt: string
+  bar: string
+  coinLimit: number
+  combos: number
+  autoPromote: boolean
+  autoShadow: boolean
+  autoReal: boolean
+  maxRealOrders: number
+  actor: string
+}
+
+export type ApPayloadResult = { ok: true; payload: AutopilotPayload } | { ok: false; error: string }
+
+/** 后端 Config.defaults() 的前端镜像：默认关闭、每天 09:30、1m、12 币、400 组、自动影子、不自动真实。 */
+export const AP_DEFAULTS: AutopilotConfig = {
+  enabled: false,
+  intervalDays: 1,
+  runAt: '09:30',
+  bar: '1m',
+  coinLimit: 12,
+  combos: 400,
+  autoPromote: true,
+  autoShadow: true,
+  autoReal: false,
+  maxRealOrders: 3,
+  updatedBy: null,
+  updatedAt: null
+}
+
+function num(raw: unknown, fallback: number): number {
+  const v = typeof raw === 'string' ? Number(raw) : raw
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback
+}
+
+function bool(raw: unknown, fallback: boolean): boolean {
+  return typeof raw === 'boolean' ? raw : fallback
+}
+
+function text(raw: unknown, fallback: string): string {
+  return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : fallback
+}
+
+/** 把接口返回值收敛成完整配置：字段缺失或类型不对都退回默认值，避免模板里出现 undefined。 */
+export function apNormalizeConfig(raw: unknown): AutopilotConfig {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  return {
+    enabled: bool(src.enabled, AP_DEFAULTS.enabled),
+    intervalDays: num(src.intervalDays, AP_DEFAULTS.intervalDays),
+    runAt: text(src.runAt, AP_DEFAULTS.runAt),
+    bar: text(src.bar, AP_DEFAULTS.bar),
+    coinLimit: num(src.coinLimit, AP_DEFAULTS.coinLimit),
+    combos: num(src.combos, AP_DEFAULTS.combos),
+    autoPromote: bool(src.autoPromote, AP_DEFAULTS.autoPromote),
+    autoShadow: bool(src.autoShadow, AP_DEFAULTS.autoShadow),
+    autoReal: bool(src.autoReal, AP_DEFAULTS.autoReal),
+    maxRealOrders: num(src.maxRealOrders, AP_DEFAULTS.maxRealOrders),
+    updatedBy: typeof src.updatedBy === 'string' ? src.updatedBy : null,
+    updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : null
+  }
+}
+
+/** 严格 24 小时制 HH:mm（后端也是 length===5 + 严格回写比对）。 */
+export function apClockValid(value: string): boolean {
+  return /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(String(value || '').trim())
+}
+
+export function apIntervalLabel(days: number): string {
+  return Number(days) === 1 ? '每天' : '每 ' + Number(days) + ' 天'
+}
+
+/** 与后端 merge 一致的边界校验，返回空串表示通过。 */
+export function apValidate(config: AutopilotConfig): string {
+  if (!Number.isInteger(config.intervalDays) || config.intervalDays < AP_LIMITS.intervalDaysMin ||
+    config.intervalDays > AP_LIMITS.intervalDaysMax) {
+    return 'interval_days 必须在 ' + AP_LIMITS.intervalDaysMin + '~' + AP_LIMITS.intervalDaysMax + ' 之间'
+  }
+  if (!apClockValid(config.runAt)) return 'run_at 必须是 HH:mm（24 小时制）'
+  if (!AP_BARS.includes(config.bar)) return 'bar 不是支持的周期：' + config.bar
+  if (!Number.isInteger(config.coinLimit) || config.coinLimit < AP_LIMITS.coinLimitMin ||
+    config.coinLimit > AP_LIMITS.coinLimitMax) {
+    return 'coinLimit 必须在 ' + AP_LIMITS.coinLimitMin + '~' + AP_LIMITS.coinLimitMax + ' 之间'
+  }
+  if (!Number.isInteger(config.combos) || config.combos < AP_LIMITS.combosMin || config.combos > AP_LIMITS.combosMax) {
+    return 'combos 必须在 ' + AP_LIMITS.combosMin + '~' + AP_LIMITS.combosMax + ' 之间'
+  }
+  if (!Number.isInteger(config.maxRealOrders) || config.maxRealOrders < AP_LIMITS.maxRealOrdersMin ||
+    config.maxRealOrders > AP_LIMITS.maxRealOrdersMax) {
+    return 'maxRealOrders 必须在 ' + AP_LIMITS.maxRealOrdersMin + '~' + AP_LIMITS.maxRealOrdersMax + ' 之间'
+  }
+  if (config.autoReal && !config.autoPromote) return '打开 autoReal 前必须打开 autoPromote（真实单要挂在提升后的策略上）'
+  return ''
+}
+
+export function apBuildPayload(config: AutopilotConfig, actor: string): ApPayloadResult {
+  const error = apValidate(config)
+  if (error) return { ok: false, error }
+  return {
+    ok: true,
+    payload: {
+      enabled: config.enabled,
+      intervalDays: config.intervalDays,
+      runAt: String(config.runAt).trim(),
+      bar: config.bar,
+      coinLimit: config.coinLimit,
+      combos: config.combos,
+      autoPromote: config.autoPromote,
+      autoShadow: config.autoShadow,
+      autoReal: config.autoReal,
+      maxRealOrders: config.maxRealOrders,
+      actor: String(actor || '').trim() || 'web'
+    }
+  }
+}
+
+/** autoReal 勾选框的可用性：只有 REAL 模式 + 门禁放行 + 配置打开才允许。 */
+export function apRealGate(trading: AutopilotTrading | null | undefined): { allowed: boolean; reason: string } {
+  const t = trading || {}
+  if (t.tradingEnabled !== true) return { allowed: false, reason: '配置里 okx.strategy.trading.enabled=false' }
+  if (String(t.mode || '') !== 'REAL') return { allowed: false, reason: '当前交易模式是 ' + (t.mode || 'UNKNOWN') + '，需切到 REAL' }
+  if (t.liveAllowed !== true) {
+    const blockers = Array.isArray(t.blockers) && t.blockers.length ? '：' + t.blockers.join(' | ') : ''
+    return { allowed: false, reason: '交易门禁未放行' + blockers }
+  }
+  return { allowed: true, reason: '' }
+}
+
+const RUN_LABELS: Record<string, string> = {
+  RUNNING: '运行中',
+  DONE: '已完成',
+  FAILED: '失败',
+  SKIPPED: '已跳过'
+}
+
+export function apRunStatusLabel(status: string): string {
+  return RUN_LABELS[String(status || '').toUpperCase()] || String(status || '-')
+}
+
+export function apRunStatusClass(status: string): string {
+  switch (String(status || '').toUpperCase()) {
+    case 'DONE':
+      return 'ok'
+    case 'FAILED':
+      return 'err'
+    case 'RUNNING':
+      return 'warn'
+    default:
+      return 'muted'
+  }
+}
+
+/** Asia/Shanghai 固定 +08:00（无夏令时），不依赖浏览器时区，测试可复现。 */
+export function apFmtLocal(ms: number): string {
+  const d = new Date(Number(ms) + 8 * 3600_000)
+  const p = (n: number): string => String(n).padStart(2, '0')
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) +
+    ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes())
+}
+
+export function apNextRunLabel(status: AutopilotStatus | null | undefined, nowMs: number): string {
+  if (!status || !status.config || !status.config.enabled) return '未启用'
+  const due = status.schedule && typeof status.schedule.dueAtMs === 'number' ? status.schedule.dueAtMs : null
+  if (due === null) return '排期未知'
+  if (due <= Number(nowMs)) return '已到期（等待下一轮调度）· ' + apFmtLocal(due)
+  return '下次 ' + apFmtLocal(due)
+}
+
+export function apSummary(run: AutopilotRun | null | undefined): string {
+  if (!run) return '还没有运行记录'
+  const parts: string[] = [apRunStatusLabel(run.status)]
+  if (run.backtestRunId) parts.push('回测 #' + run.backtestRunId)
+  if (run.strategyId) parts.push('策略 #' + run.strategyId)
+  parts.push('影子 ' + Number(run.shadowOpened || 0))
+  parts.push('真实 ' + Number(run.realOpened || 0))
+  return parts.join(' · ')
+}
+
+function parseDetail(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object') return raw as Record<string, unknown>
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
+    } catch (err) {
+      return {}
+    }
+  }
+  return {}
+}
+
+/** 运行详情：把 JSON detail 摊成可读行（候选 id、判档分布、影子 tick、真实单闸门原因）。 */
+export function apDetailLines(run: AutopilotRun | null | undefined): string[] {
+  if (!run) return []
+  const detail = parseDetail(run.detail)
+  const lines: string[] = []
+  if (detail.candidateResultId) lines.push('候选结果 #' + String(detail.candidateResultId))
+  const verdicts = detail.verdicts
+  if (verdicts && typeof verdicts === 'object') {
+    const parts = Object.keys(verdicts as Record<string, unknown>)
+      .map((k) => k + ' ' + String((verdicts as Record<string, unknown>)[k]))
+    if (parts.length) lines.push('判档：' + parts.join(' · '))
+  }
+  if (detail.strategyName) lines.push('提升为策略：' + String(detail.strategyName))
+  const shadow = detail.shadowTick
+  if (shadow && typeof shadow === 'object') {
+    const s = shadow as Record<string, unknown>
+    lines.push('影子 tick：开 ' + Number(s.opened || 0) + ' / 加仓 ' + Number(s.layered || 0) +
+      ' / 平 ' + Number(s.closed || 0) + ' / 覆盖策略 ' + Number(s.strategies || 0))
+  }
+  if (detail.shadowError) lines.push('影子异常：' + String(detail.shadowError))
+  if (detail.realSkip) lines.push('真实单跳过：' + String(detail.realSkip))
+  if (detail.realError) lines.push('真实单失败：' + String(detail.realError))
+  if (detail.timeoutMinutes) lines.push('回测超时：' + String(detail.timeoutMinutes) + ' 分钟')
+  return lines
+}
+
+export function apErrText(err: unknown): string {
+  if (err instanceof ApiError) return err.message
+  const e = err as { message?: string }
+  return (e && e.message) || String(err)
+}

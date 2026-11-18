@@ -1,0 +1,190 @@
+package com.okexalpha.repository;
+
+import java.sql.ResultSet;
+import java.time.OffsetDateTime;
+import java.util.List;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+import com.okexalpha.domain.AutopilotRunRow;
+
+/**
+ * 自动寻优（autopilot）持久化：单行配置 + 执行记录。
+ *
+ * <p>配置只有一行（{@code id=1}），读不到时返回内存默认值（关闭），不抛异常——
+ * 页面在迁移尚未执行时也要能打开。</p>
+ */
+@Repository
+public class AutopilotRepository {
+
+    /** 单行配置（okx_autopilot_config）。 */
+    public record Config(boolean enabled, int intervalDays, String runAt, String bar, int coinLimit, int combos,
+            boolean autoPromote, boolean autoShadow, boolean autoReal, int maxRealOrders, String updatedBy,
+            OffsetDateTime updatedAt) {
+
+        public static Config defaults() {
+            return new Config(false, 1, "09:30", "1m", 12, 400, true, true, false, 3, null, null);
+        }
+    }
+
+    private static final String RUN_COLUMNS = """
+            SELECT id, trigger, status, backtest_run_id, strategy_id, shadow_opened, real_opened,
+                   detail::text AS detail, note, error, started_at, finished_at
+            FROM okx_autopilot_run
+            """;
+
+    private static final org.springframework.jdbc.core.RowMapper<AutopilotRunRow> RUN_MAPPER =
+            (ResultSet rs, int rowNum) -> new AutopilotRunRow(
+                    rs.getLong("id"),
+                    rs.getString("trigger"),
+                    rs.getString("status"),
+                    rs.getObject("backtest_run_id", Long.class),
+                    rs.getObject("strategy_id", Long.class),
+                    rs.getInt("shadow_opened"),
+                    rs.getInt("real_opened"),
+                    rs.getString("detail"),
+                    rs.getString("note"),
+                    rs.getString("error"),
+                    rs.getObject("started_at", OffsetDateTime.class),
+                    rs.getObject("finished_at", OffsetDateTime.class));
+
+    private final JdbcTemplate jdbcTemplate;
+
+    public AutopilotRepository(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    // ---------------------------------------------------------------- 配置
+
+    public Config findConfig() {
+        List<Config> rows = jdbcTemplate.query("""
+                SELECT enabled, interval_days, run_at, bar, coin_limit, combos, auto_promote, auto_shadow,
+                       auto_real, max_real_orders, updated_by, updated_at
+                FROM okx_autopilot_config WHERE id = 1
+                """, (ResultSet rs, int rowNum) -> new Config(
+                rs.getBoolean("enabled"),
+                rs.getInt("interval_days"),
+                rs.getString("run_at"),
+                rs.getString("bar"),
+                rs.getInt("coin_limit"),
+                rs.getInt("combos"),
+                rs.getBoolean("auto_promote"),
+                rs.getBoolean("auto_shadow"),
+                rs.getBoolean("auto_real"),
+                rs.getInt("max_real_orders"),
+                rs.getString("updated_by"),
+                rs.getObject("updated_at", OffsetDateTime.class)));
+        return rows.isEmpty() ? Config.defaults() : rows.get(0);
+    }
+
+    public void saveConfig(Config config) {
+        jdbcTemplate.update("""
+                INSERT INTO okx_autopilot_config (id, enabled, interval_days, run_at, bar, coin_limit, combos,
+                                                  auto_promote, auto_shadow, auto_real, max_real_orders,
+                                                  updated_by, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+                ON CONFLICT (id) DO UPDATE SET
+                    enabled = EXCLUDED.enabled,
+                    interval_days = EXCLUDED.interval_days,
+                    run_at = EXCLUDED.run_at,
+                    bar = EXCLUDED.bar,
+                    coin_limit = EXCLUDED.coin_limit,
+                    combos = EXCLUDED.combos,
+                    auto_promote = EXCLUDED.auto_promote,
+                    auto_shadow = EXCLUDED.auto_shadow,
+                    auto_real = EXCLUDED.auto_real,
+                    max_real_orders = EXCLUDED.max_real_orders,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = now()
+                """, config.enabled(), config.intervalDays(), config.runAt(), config.bar(), config.coinLimit(),
+                config.combos(), config.autoPromote(), config.autoShadow(), config.autoReal(),
+                config.maxRealOrders(), config.updatedBy());
+    }
+
+    // ---------------------------------------------------------------- 执行记录
+
+    public long insertRun(String trigger) {
+        Long id = jdbcTemplate.queryForObject("""
+                INSERT INTO okx_autopilot_run (trigger, status) VALUES (?, 'RUNNING') RETURNING id
+                """, Long.class, trigger);
+        if (id == null) {
+            throw new IllegalStateException("okx_autopilot_run insert returned no id");
+        }
+        return id;
+    }
+
+    public void attachBacktest(long id, long backtestRunId) {
+        jdbcTemplate.update("UPDATE okx_autopilot_run SET backtest_run_id = ? WHERE id = ?", backtestRunId, id);
+    }
+
+    public void attachStrategy(long id, long strategyId) {
+        jdbcTemplate.update("UPDATE okx_autopilot_run SET strategy_id = ? WHERE id = ?", strategyId, id);
+    }
+
+    public void finishRun(long id, String status, int shadowOpened, int realOpened, String detailJson, String note,
+            String error) {
+        jdbcTemplate.update("""
+                UPDATE okx_autopilot_run
+                SET status = ?, shadow_opened = ?, real_opened = ?, detail = ?::jsonb, note = ?, error = ?,
+                    finished_at = now()
+                WHERE id = ?
+                """, status, shadowOpened, realOpened, detailJson, note, error, id);
+    }
+
+    public AutopilotRunRow findRun(long id) {
+        List<AutopilotRunRow> rows = jdbcTemplate.query(RUN_COLUMNS + " WHERE id = ?", RUN_MAPPER, id);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    public List<AutopilotRunRow> listRuns(int limit, int offset) {
+        return jdbcTemplate.query(RUN_COLUMNS + " ORDER BY id DESC LIMIT ? OFFSET ?", RUN_MAPPER, limit, offset);
+    }
+
+    public int countRuns() {
+        Integer n = jdbcTemplate.queryForObject("SELECT count(*) FROM okx_autopilot_run", Integer.class);
+        return n == null ? 0 : n;
+    }
+
+    /** 最近一条已结束（DONE/FAILED）的记录：排期基准。SKIPPED 不算，避免跳过推进排期。 */
+    public AutopilotRunRow lastTerminalRun() {
+        List<AutopilotRunRow> rows = jdbcTemplate.query(
+                RUN_COLUMNS + " WHERE status IN ('DONE', 'FAILED') ORDER BY id DESC LIMIT 1", RUN_MAPPER);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    public AutopilotRunRow lastRun() {
+        List<AutopilotRunRow> rows = jdbcTemplate.query(RUN_COLUMNS + " ORDER BY id DESC LIMIT 1", RUN_MAPPER);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    public boolean hasRunningRun() {
+        Integer n = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM okx_autopilot_run WHERE status = 'RUNNING'", Integer.class);
+        return n != null && n > 0;
+    }
+
+    /** 进程重启恢复：遗留的 RUNNING 没有可续进度，标 FAILED 释放幂等位。 */
+    public int markInterrupted(String error) {
+        return jdbcTemplate.update("""
+                UPDATE okx_autopilot_run
+                SET status = 'FAILED', error = ?, finished_at = now()
+                WHERE status = 'RUNNING'
+                """, error);
+    }
+
+    /**
+     * 当日（Asia/Shanghai 自然日）已下真实单名义合计：只认 LIVE_ORDER 开头的流水。
+     *
+     * <p>与 {@code okx.strategy.trading.max-daily-notional-usd} 对比，作为自动实盘的日额度闸门。</p>
+     */
+    public double realNotionalTodayUsd() {
+        Double sum = jdbcTemplate.queryForObject("""
+                SELECT COALESCE(SUM(notional_usd), 0)
+                FROM okx_shadow_order
+                WHERE reason LIKE 'LIVE_ORDER:%'
+                  AND decided_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')) AT TIME ZONE 'Asia/Shanghai'
+                """, Double.class);
+        return sum == null ? 0d : sum;
+    }
+}

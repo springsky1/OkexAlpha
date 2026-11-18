@@ -167,3 +167,12 @@ okx:
       daily-batch:
         enabled: false
         cron: "0 30 8 * * *"
+    # 自动寻优（策略回测页的开关）：到期自动「回测 → 挑 CANDIDATE → 提升 → 影子 →（可选）真实单」
+    # 排期、间隔天数、是否下真实单都在页面上配置（okx_autopilot_config），这里只放运行参数。
+    autopilot:
+      # 调度轮询间隔：每 60 秒检查一次是否到期
+      tick-interval-ms: 60000
+      # 单次回测最长运行分钟数，超时取消该批次并记 FAILED
+      max-runtime-minutes: 180
+      # 轮询回测状态的间隔
+      poll-interval-ms: 5000

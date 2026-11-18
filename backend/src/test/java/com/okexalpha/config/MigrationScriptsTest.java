@@ -41,7 +41,8 @@ class MigrationScriptsTest {
                 "010_strategy_status_stopped",
                 "011_daily_martingale",
                 "012_exchange_mirror",
-                "013_runtime_setting");
+                "013_runtime_setting",
+                "014_autopilot");
     }
 
     @Test

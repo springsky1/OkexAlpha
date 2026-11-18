@@ -6,6 +6,7 @@ import { computed, nextTick, onMounted, reactive, watch } from 'vue'
 import { usePolling } from '../composables/usePolling'
 import { BT_POLL_MS, btHasActiveRun, btQuickRange, btRunsSummary, btSampleForm, type BtSubmitFormState } from './strategy-backtest/btLogic'
 import { btPageSession, newBtForm } from './strategy-backtest/btSession'
+import BtAutopilotCard from './strategy-backtest/BtAutopilotCard.vue'
 import BtSubmitForm from './strategy-backtest/BtSubmitForm.vue'
 import BtRunsTable from './strategy-backtest/BtRunsTable.vue'
 import BtRunDetail from './strategy-backtest/BtRunDetail.vue'
@@ -85,6 +86,8 @@ onMounted(() => {
         <button class="btn btn-primary" type="button" @click="refreshNow">刷新列表</button>
       </div>
     </div>
+
+    <BtAutopilotCard />
 
     <BtSubmitForm :form="form" :busy="state.submitBusy" @submit="onSubmit" @sample="onSample" @quick="onQuick" @clear="onClear" />
 
