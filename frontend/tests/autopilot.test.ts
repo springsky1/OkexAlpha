@@ -301,9 +301,9 @@ describe('BtAutopilotCard 交互', () => {
 })
 
 describe('自动寻优：回测耗时预估（2026-11-19 生产机实测标定）', () => {
-  it('24 币 × 648 组 × 1m 的预估覆盖实测 46.93s（1.3 倍以内）', () => {
-    const secs = apEstimateSeconds({ coinLimit: 24, combos: 648, bar: '1m' })
-    const measured = 46.93
+  it('全市场 543 币 × 648 组 × 1m 的预估覆盖实测 1196.1s（1.3 倍以内）', () => {
+    const secs = apEstimateSeconds({ coinLimit: 543, combos: 648, bar: '1m' })
+    const measured = 1196.1
     expect(secs).toBeGreaterThanOrEqual(measured)
     expect(secs).toBeLessThan(measured * 1.3)
   })

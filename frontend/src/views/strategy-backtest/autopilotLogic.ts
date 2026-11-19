@@ -19,10 +19,12 @@ export const AP_LIMITS = {
 }
 
 /* 回测耗时预估的标定值（2026-11-19 生产机实测，线程 2，1m，90 天窗口，648 组组合）：
-   run 896：6 币 × 648 组 = 18.92s；run 897：24 币 × 648 组 = 46.93s。
-   线性拟合 ≈ 9.6s 固定开销 + 1.556s/币；这里取 2.0s/币（约 28% 安全垫），按 bar 周期等比缩放。 */
+   run 896：6 币 = 18.92s；run 897：24 币 = 46.93s；run 899：543 币（全市场）= 1196.1s。
+   以 run 899 为准的边际成本 = (1196.1 − 10) / 543 ≈ 2.19s/币，取 2.4s/币（约 10% 安全垫）；
+   小样本拟合的 1.556s/币偏乐观（前 24 个币里数据较短的币占比偏高），不再采用。
+   其他 bar 周期按 bar 数等比缩放（固定窗口下 bar 数 ∝ 1/bar 秒数）。 */
 export const AP_ESTIMATE_BASE_SECONDS = 10
-export const AP_ESTIMATE_SECONDS_PER_COIN = 2.0
+export const AP_ESTIMATE_SECONDS_PER_COIN = 2.4
 export const AP_ESTIMATE_REF_COMBOS = 648
 
 /* 各 bar 相对 1m 的 bar 数占比（固定 90 天窗口下） */
