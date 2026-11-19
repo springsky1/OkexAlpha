@@ -73,7 +73,25 @@ public class TradingGate {
         this.accountBudget = new AccountBudget(realAccount, repository);
     }
 
+    /**
+     * 待下订单的资金需求：按<b>这一笔</b>的名义与杠杆换算，而不是拿配置里的「每币额度」近似。
+     *
+     * <p>探针单（1 张 BTC）名义只有 6.4U，按配置额度 100U 校验会凭空多挡；反之若配置额度写得比实际单量小，
+     * 又会漏挡。单价订单只能用自己的名义算。</p>
+     */
+    public record OrderIntent(String instId, double sz, double notionalUsd, double requiredMarginUsd) {
+    }
+
+    /** 报告态：没有具体订单，只按配置额度给出「当前能不能下单」的判断。 */
     public GateReport evaluate() {
+        return evaluate(null);
+    }
+
+    /**
+     * @param intent 非空 = 校验一笔具体订单：AVAILABLE_MARGIN / PORTFOLIO_MARGIN 用该笔的实际名义与保证金；
+     *               为空 = 报告态（页面 / 巡检），只看配置里的每币额度
+     */
+    public GateReport evaluate(OrderIntent intent) {
         OkxProperties.Strategy.Trading trading = properties.strategy().trading();
         String mode = TradingModeHolder.effectiveOr(normalizeMode(trading.mode()));
         List<GateCheck> checks = new ArrayList<>();
@@ -132,12 +150,15 @@ public class TradingGate {
         // 5) 每日名义上限
         long dayStartMs = clock.instant().atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(ZoneOffset.UTC)
                 .toInstant().toEpochMilli();
-        double usedToday = safeDouble(() -> repository.filledNotionalSince(dayStartMs));
+        // 只统计真实下单（reason = LIVE_ORDER:*）。影子账本一天能滚出几千 U 的名义，
+        // 拿它当实盘日额度会把真实单永久挡在 500U 上限之外（实测影子当日 3002U → 真实单 0 笔）。
+        double usedToday = safeDouble(() -> repository.realNotionalSince(dayStartMs));
         double dailyCap = trading.maxDailyNotionalUsd();
         Map<String, Object> notionalMetric = new LinkedHashMap<>();
         notionalMetric.put("usedTodayUsd", round2(usedToday));
         notionalMetric.put("dailyCapUsd", dailyCap);
         notionalMetric.put("dayStartMs", dayStartMs);
+        notionalMetric.put("scope", "real-only");
         if (dailyCap <= 0d) {
             checks.add(GateCheck.block("DAILY_NOTIONAL", "okx.strategy.trading.max-daily-notional-usd <= 0，未设置每日上限",
                     notionalMetric));
@@ -172,14 +193,26 @@ public class TradingGate {
                     + round2(funds.availableUsd()) + " USD，持仓 " + funds.positionCount(), accountMetric));
         }
 
-        // 7) 单笔保证金：可用资金必须覆盖 capital-per-coin-usd（影子引擎按这个额度分币种开仓）
-        double requiredMargin = trading.capitalPerCoinUsd();
+        // 7) 单笔保证金：有具体订单就按该笔实际占用（sz × 面值 × 价 ÷ 杠杆）核对；
+        //    报告态退回配置的 capital-per-coin-usd —— 它只用于影子引擎分币预算，未配置时不该硬挡实盘。
+        boolean perOrder = intent != null;
+        double requiredMargin = perOrder ? intent.requiredMarginUsd() : trading.capitalPerCoinUsd();
         Map<String, Object> marginMetric = new LinkedHashMap<>();
         marginMetric.put("availableUsd", round2(funds.availableUsd()));
         marginMetric.put("requiredUsd", round2(requiredMargin));
-        if (requiredMargin <= 0d) {
+        marginMetric.put("source", perOrder ? "ORDER" : "CONFIG");
+        if (perOrder) {
+            marginMetric.put("instId", intent.instId());
+            marginMetric.put("sz", intent.sz());
+            marginMetric.put("notionalUsd", round2(intent.notionalUsd()));
+        }
+        if (perOrder && !(requiredMargin > 0d)) {
             checks.add(GateCheck.block("AVAILABLE_MARGIN",
-                    "okx.strategy.trading.capital-per-coin-usd <= 0，无法确定单笔保证金", marginMetric));
+                    "订单名义换不出保证金（缺合约面值或价格），无法核对可用资金", marginMetric));
+        } else if (!perOrder && !(requiredMargin > 0d)) {
+            checks.add(GateCheck.warn("AVAILABLE_MARGIN",
+                    "未设置 okx.strategy.trading.capital-per-coin-usd：报告态不按配置额度校验，实际下单按该笔订单名义评估",
+                    marginMetric));
         } else if (!funds.available()) {
             checks.add(GateCheck.block("AVAILABLE_MARGIN", "真实可用资金未知，无法核对单笔保证金 " + round2(requiredMargin)
                     + " USD", marginMetric));
@@ -201,9 +234,14 @@ public class TradingGate {
         budgetMetric.put("usedMarginUsd", round2(budget.usedMarginUsd()));
         budgetMetric.put("gateUsd", round2(budget.gateUsd()));
         budgetMetric.put("requiredUsd", round2(requiredMargin));
+        budgetMetric.put("requiredSource", perOrder ? "ORDER" : "CONFIG");
         if (!(budget.equityUsd() > 0d)) {
             checks.add(GateCheck.block("PORTFOLIO_MARGIN", "拿不到账户权益（真实账户与策略配置都不可用），无法计算共享额度",
                     budgetMetric));
+        } else if (!(requiredMargin > 0d)) {
+            // 没有具体订单、也没配每币额度：共享额度无从相加。单笔可用资金已由 AVAILABLE_MARGIN 把关。
+            checks.add(GateCheck.warn("PORTFOLIO_MARGIN",
+                    "本次保证金未知（未下具体订单且未配置每币额度），跳过共享额度校验", budgetMetric));
         } else if (!ShadowMath.allowsLayer(budget.equityUsd(), 0d, budget.usedMarginUsd(), requiredMargin)) {
             checks.add(GateCheck.block("PORTFOLIO_MARGIN",
                     "共享账户已用 " + round2(budget.usedMarginUsd()) + "U + 本次 " + round2(requiredMargin)
@@ -293,7 +331,10 @@ public class TradingGate {
         caps.put("maxPositions", maxPositions);
         caps.put("maxDailyNotionalUsd", dailyCap);
         caps.put("usedTodayUsd", round2(usedToday));
+        caps.put("usedTodayScope", "real-only");
         caps.put("capitalPerCoinUsd", trading.capitalPerCoinUsd());
+        caps.put("requiredMarginUsd", round2(requiredMargin));
+        caps.put("requiredMarginSource", perOrder ? "ORDER" : "CONFIG");
         caps.put("feeTaker", trading.feeTaker());
         caps.put("slippageBps", trading.slippageBps());
         caps.put("evaluatedAt", clock.instant().toString());

@@ -570,11 +570,14 @@ public class AutopilotService {
         }
         String side;
         String posSide;
+        double leverage;
         try {
             JsonNode params = objectMapper.readTree(String.valueOf(strategy.get("params")));
             boolean longSide = !StrategyParams.SHORT.equalsIgnoreCase(params.path("side").asText("long"));
             side = longSide ? "buy" : "sell";
             posSide = longSide ? StrategyParams.LONG : StrategyParams.SHORT;
+            // 探针单的实际占用 = 名义 ÷ 杠杆；缺参数时按 1 倍（只会更保守），别让门禁按 0 保证金放行。
+            leverage = Math.max(1d, params.path("leverage").asDouble(1d));
         } catch (Exception ex) {
             detail.put("realSkip", "策略参数不可解析，fail-closed：" + ex.getMessage());
             return 0;
@@ -598,7 +601,7 @@ public class AutopilotService {
             }
             try {
                 Map<String, Object> result = liveTradingService.placeOrder(new LiveOrderRequest(instId, side, posSide,
-                        sz, "market", null, null, Boolean.FALSE, LiveTradingService.CONFIRM_REAL));
+                        sz, "market", null, null, Boolean.FALSE, LiveTradingService.CONFIRM_REAL, leverage));
                 remaining -= notional;
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("instId", instId);

@@ -35,6 +35,7 @@ class TradingGateTest {
         given(realAccount.funds()).willReturn(account(1_000d, 500d, 0, NOW.toEpochMilli()));
         given(repository.countOpenPositions()).willReturn(0L);
         given(repository.filledNotionalSince(anyLong())).willReturn(0d);
+        given(repository.realNotionalSince(anyLong())).willReturn(0d);
         given(repository.latestHealthFailCount()).willReturn(0L);
         given(repository.countRunningBackfills()).willReturn(0L);
         given(repository.latestKlineTs("1m")).willReturn(NOW.toEpochMilli() - 60_000L);
@@ -80,12 +81,53 @@ class TradingGateTest {
     }
 
     @Test
-    @DisplayName("每日名义用尽即阻断")
+    @DisplayName("每日名义用尽即阻断（只算真实单）")
     void dailyNotionalBlocks() {
-        given(repository.filledNotionalSince(anyLong())).willReturn(600d);
+        given(repository.realNotionalSince(anyLong())).willReturn(600d);
         GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
         assertThat(report.liveAllowed()).isFalse();
         assertThat(report.blockers()).anyMatch(b -> b.startsWith("DAILY_NOTIONAL:"));
+    }
+
+    @Test
+    @DisplayName("影子成交几千 U 不占实盘日额度（真实单口径隔离）")
+    void shadowFillsDoNotConsumeDailyCap() {
+        given(repository.filledNotionalSince(anyLong())).willReturn(3_002.31d);
+        given(repository.realNotionalSince(anyLong())).willReturn(6.39d);
+        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
+        assertThat(report.blockers()).noneMatch(b -> b.startsWith("DAILY_NOTIONAL:"));
+        assertThat(report.caps()).containsEntry("usedTodayScope", "real-only");
+    }
+
+    @Test
+    @DisplayName("报告态未配每币额度只 WARN，不再硬挡实盘")
+    void reportModeWithoutPerCoinConfigOnlyWarns() {
+        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d, 0d)).evaluate();
+        assertThat(report.blockers()).noneMatch(b -> b.startsWith("AVAILABLE_MARGIN:"))
+                .noneMatch(b -> b.startsWith("PORTFOLIO_MARGIN:"));
+        assertThat(report.checks()).anyMatch(c -> "AVAILABLE_MARGIN".equals(c.id()) && GateCheck.WARN.equals(c.level()));
+        assertThat(report.liveAllowed()).isTrue();
+    }
+
+    @Test
+    @DisplayName("具体订单按自己的名义算保证金：探针单 6.4U 不受每币 100U 额度影响")
+    void orderIntentUsesItsOwnMargin() {
+        given(realAccount.funds()).willReturn(account(1_000d, 50d, 0, NOW.toEpochMilli()));
+        given(repository.totalOpenMargin()).willReturn(0d);
+        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d))
+                .evaluate(new TradingGate.OrderIntent("BTC-USDT-SWAP", 0.01d, 6.39d, 2.13d));
+        assertThat(report.blockers()).noneMatch(b -> b.startsWith("AVAILABLE_MARGIN:"))
+                .noneMatch(b -> b.startsWith("PORTFOLIO_MARGIN:"));
+        assertThat(report.caps()).containsEntry("requiredMarginSource", "ORDER");
+    }
+
+    @Test
+    @DisplayName("订单名义换不出保证金（缺面值/价格）→ AVAILABLE_MARGIN 阻断，绝不默认放行")
+    void orderIntentWithoutNotionalBlocks() {
+        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d))
+                .evaluate(new TradingGate.OrderIntent("XXX-USDT-SWAP", 1d, 0d, 0d));
+        assertThat(report.liveAllowed()).isFalse();
+        assertThat(report.blockers()).anyMatch(b -> b.startsWith("AVAILABLE_MARGIN:"));
     }
 
     @Test
@@ -256,8 +298,14 @@ class TradingGateTest {
 
     private static OkxProperties.Strategy.Trading trading(boolean enabled, String mode, String key, String secret,
             String pass, int maxPositions, double dailyCap) {
+        return trading(enabled, mode, key, secret, pass, maxPositions, dailyCap, 100d);
+    }
+
+    private static OkxProperties.Strategy.Trading trading(boolean enabled, String mode, String key, String secret,
+            String pass, int maxPositions, double dailyCap, double capitalPerCoinUsd) {
         return new OkxProperties.Strategy.Trading(enabled, mode, key, secret, pass, 0.0005d, 0.0002d, 2d,
-                maxPositions, 100d, dailyCap, new OkxProperties.Strategy.Trading.DailyBatch(false, "0 30 8 * * *"));
+                maxPositions, capitalPerCoinUsd, dailyCap,
+                new OkxProperties.Strategy.Trading.DailyBatch(false, "0 30 8 * * *"));
     }
 
     static OkxProperties propsWithTrading(OkxProperties.Strategy.Trading trading) {

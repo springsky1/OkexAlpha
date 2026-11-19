@@ -15,7 +15,8 @@ package com.okexalpha.web.dto;
  * @param tdMode   isolated / cross（默认 isolated）
  * @param reduceOnly 是否只减仓
  * @param confirm  实盘二次确认口令
+ * @param leverage 该笔订单使用的杠杆（决定占用的保证金 = sz×面值×价÷leverage；留空按 1 倍，只会更保守）
  */
 public record LiveOrderRequest(String instId, String side, String posSide, Double sz, String ordType, Double px,
-        String tdMode, Boolean reduceOnly, String confirm) {
+        String tdMode, Boolean reduceOnly, String confirm, Double leverage) {
 }

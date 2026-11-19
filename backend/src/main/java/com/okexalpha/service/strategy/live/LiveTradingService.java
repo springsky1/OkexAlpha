@@ -13,8 +13,10 @@ import org.springframework.stereotype.Service;
 import com.okexalpha.client.OkxTradeClient;
 import com.okexalpha.config.OkxProperties;
 import com.okexalpha.config.TradingModeHolder;
+import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.error.UnprocessableException;
+import com.okexalpha.repository.MinOrderRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.security.OkxCredentials;
 import com.okexalpha.service.strategy.shadow.ShadowEngine;
@@ -48,15 +50,18 @@ public class LiveTradingService {
     private final OkxTradeClient tradeClient;
     private final ShadowRepository repository;
     private final ShadowEngine shadowEngine;
+    private final MinOrderRepository minOrderRepository;
 
     public LiveTradingService(OkxProperties properties, OkxCredentials credentials, TradingGate gate,
-            OkxTradeClient tradeClient, ShadowRepository repository, ShadowEngine shadowEngine) {
+            OkxTradeClient tradeClient, ShadowRepository repository, ShadowEngine shadowEngine,
+            MinOrderRepository minOrderRepository) {
         this.properties = properties;
         this.credentials = credentials;
         this.gate = gate;
         this.tradeClient = tradeClient;
         this.repository = repository;
         this.shadowEngine = shadowEngine;
+        this.minOrderRepository = minOrderRepository;
     }
 
     public GateReport report() {
@@ -113,7 +118,16 @@ public class LiveTradingService {
             throw new BadRequestException("px is required for limit orders");
         }
 
-        GateReport report = gate.evaluate();
+        // 这一笔的真实资金占用：sz 是张数，名义 = sz × 合约面值 × 价格。
+        // 旧写法 sz × 价格把 1 张 BTC（0.01 BTC）的 6.4U 记成 639U，既多挡门禁也污染日额度审计。
+        MinOrderRow contract = minOrderRepository.findById(request.instId());
+        double refPx = request.px() != null && request.px() > 0d ? request.px() : priceOf(request.instId());
+        double notional = orderNotionalUsd(request.sz(), contract, refPx);
+        double leverage = request.leverage() != null && request.leverage() > 0d ? request.leverage() : 1d;
+        double requiredMargin = notional > 0d ? notional / leverage : 0d;
+
+        GateReport report = gate.evaluate(
+                new TradingGate.OrderIntent(request.instId(), request.sz(), notional, requiredMargin));
         if (!report.liveAllowed()) {
             throw new UnprocessableException("live trading blocked -> " + String.join(" | ", report.blockers()));
         }
@@ -147,8 +161,6 @@ public class LiveTradingService {
         String ordId = first == null ? null : text(first, "ordId");
         boolean accepted = sCode == null || "0".equals(sCode);
 
-        double refPx = request.px() != null ? request.px() : priceOf(request.instId());
-        double notional = request.sz() * refPx;
         repository.insertOrder(null, request.instId(), side, ordType, request.sz(), refPx, notional,
                 accepted ? "FILLED" : "REJECTED", "LIVE_ORDER:" + (sCode == null ? "no-scode" : sCode),
                 System.currentTimeMillis());
@@ -166,6 +178,9 @@ public class LiveTradingService {
         out.put("sCode", sCode);
         out.put("sMsg", sMsg);
         out.put("accepted", accepted);
+        out.put("notionalUsd", notional);
+        out.put("requiredMarginUsd", requiredMargin);
+        out.put("leverage", leverage);
         out.put("mode", report.mode());
         out.put("gate", GateCheckSnapshot.of(report));
         return out;
@@ -231,6 +246,22 @@ public class LiveTradingService {
     private double priceOf(String instId) {
         Double px = shadowEngine.lastPrice(instId);
         return px == null ? 0d : px;
+    }
+
+    /**
+     * 一笔订单的美元名义。优先 sz × ctVal × px（线性合约标准口径）；快照缺面值时退回
+     * 「一张面值 × 张数」；两者都没有就返回 0，由门禁以 AVAILABLE_MARGIN 明确挡下，而不是猜一个数。
+     */
+    private static double orderNotionalUsd(double sz, MinOrderRow contract, double px) {
+        if (contract == null) {
+            return 0d;
+        }
+        Double ctVal = contract.ctVal();
+        if (ctVal != null && ctVal > 0d && px > 0d) {
+            return sz * ctVal * px;
+        }
+        Double perContract = contract.notionalPerContractUsd();
+        return perContract != null && perContract > 0d ? sz * perContract : 0d;
     }
 
     private static String formatSz(double value) {

@@ -203,6 +203,31 @@ public class ShadowRepository {
         return sum == null ? 0d : sum;
     }
 
+    /**
+     * 影子账本累计盈亏（全部策略 + 手工持仓）。
+     *
+     * <p>口径与订单中心一致：表里没有 realized 列，平仓时已实现盈亏写进 {@code unrealized_pnl}，
+     * 所以 CLOSED 行求和即已实现、OPEN 行求和即浮动，两者相加才是总盈亏。注意 equity 只含
+     * 保证金 + 浮盈，不含已实现，因此这里不是"账户收益"，只能叫账本累计。</p>
+     */
+    public record PnlSummary(double realizedPnlUsd, double unrealizedPnlUsd, double totalPnlUsd,
+            int closedPositions) {
+
+        public static final PnlSummary EMPTY = new PnlSummary(0d, 0d, 0d, 0);
+    }
+
+    public PnlSummary pnlSummary() {
+        return jdbcTemplate.queryForObject("""
+                SELECT coalesce(sum(unrealized_pnl) FILTER (WHERE status = 'CLOSED'), 0) AS realized,
+                       coalesce(sum(unrealized_pnl) FILTER (WHERE status = 'OPEN'), 0) AS unrealized,
+                       count(*) FILTER (WHERE status = 'CLOSED') AS closed_cnt
+                FROM okx_shadow_position
+                """, (rs, rowNum) -> new PnlSummary(
+                        rs.getDouble("realized"), rs.getDouble("unrealized"),
+                        rs.getDouble("realized") + rs.getDouble("unrealized"),
+                        rs.getInt("closed_cnt")));
+    }
+
     public long insertPosition(Long strategyId, String instId, String side, double sz, double entryPx, double markPx,
             double notionalUsd, double unrealizedPnl, double leverage, double liqPx, double marginUsd) {
         Long id = jdbcTemplate.queryForObject("""
@@ -473,11 +498,25 @@ public class ShadowRepository {
 
     // ---------------------------------------------------------------- 实盘门禁（阶段 C / P4）
 
-    /** [sinceMs, now] 内影子账本累计成交的名义金额（每日上限用）。 */
+    /** [sinceMs, now] 内影子账本累计成交的名义金额（影子引擎分币预算用）。 */
     public double filledNotionalSince(long sinceMs) {
         Double sum = jdbcTemplate.queryForObject("""
                 SELECT coalesce(sum(notional_usd), 0) FROM okx_shadow_order
                 WHERE status = 'FILLED' AND signal_ts_ms >= ?
+                """, Double.class, sinceMs);
+        return sum == null ? 0d : sum;
+    }
+
+    /**
+     * [sinceMs, now] 内<b>真实下单</b>的累计名义金额（实盘每日上限用）。
+     *
+     * <p>只认 reason = 'LIVE_ORDER:*' 的行：影子账本一天能滚出几千 U 名义，混进来会把实盘日额度吃满；
+     * 反过来真实单若也记进影子口径，两个额度互相污染，谁都算不准。</p>
+     */
+    public double realNotionalSince(long sinceMs) {
+        Double sum = jdbcTemplate.queryForObject("""
+                SELECT coalesce(sum(notional_usd), 0) FROM okx_shadow_order
+                WHERE status = 'FILLED' AND reason LIKE 'LIVE_ORDER%' AND signal_ts_ms >= ?
                 """, Double.class, sinceMs);
         return sum == null ? 0d : sum;
     }
