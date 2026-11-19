@@ -304,7 +304,7 @@ class TradingGateTest {
     private static OkxProperties.Strategy.Trading trading(boolean enabled, String mode, String key, String secret,
             String pass, int maxPositions, double dailyCap, double capitalPerCoinUsd) {
         return new OkxProperties.Strategy.Trading(enabled, mode, key, secret, pass, 0.0005d, 0.0002d, 2d,
-                maxPositions, capitalPerCoinUsd, dailyCap,
+                maxPositions, capitalPerCoinUsd, dailyCap, false,
                 new OkxProperties.Strategy.Trading.DailyBatch(false, "0 30 8 * * *"));
     }
 

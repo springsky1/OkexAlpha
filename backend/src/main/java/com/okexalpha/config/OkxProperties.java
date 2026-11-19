@@ -111,10 +111,11 @@ public record OkxProperties(
          * @param maxPositions       最大同时持仓数
          * @param capitalPerCoinUsd  每币分配资金（0 = 平均分配）
          * @param maxDailyNotionalUsd 每日批次最大名义金额
+         * @param minLotSizing       开仓只开平台最小张数（保证金 = 1 张名义 ÷ 杠杆），不按资金放大
          */
         public record Trading(boolean enabled, String mode, String apiKey, String secretKey, String passphrase,
                 double feeTaker, double feeMaker, double slippageBps, int maxPositions, double capitalPerCoinUsd,
-                double maxDailyNotionalUsd, DailyBatch dailyBatch) {
+                double maxDailyNotionalUsd, boolean minLotSizing, DailyBatch dailyBatch) {
 
             /** @param cron 每日批次时间（默认 08:30，默认关闭） */
             public record DailyBatch(boolean enabled, String cron) {
@@ -138,6 +139,6 @@ public record OkxProperties(
                         new Strategy.Health(60000L, true, 20, 60),
                         new Strategy.Backtest(2, 400, 0, 6.3d),
                         new Strategy.Trading(false, "SHADOW", null, null, null, 0.0005d, 0.0002d, 2d, 50, 0d, 500d,
-                                new Strategy.Trading.DailyBatch(false, "0 30 8 * * *"))));
+                                false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *"))));
     }
 }

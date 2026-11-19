@@ -80,6 +80,32 @@ public final class ShadowSizing {
     }
 
     /**
+     * 开仓张数：`minLotOnly` 时只开平台最小张数（保证金 = 该 1 张名义 ÷ 杠杆），否则按目标名义放大。
+     *
+     * <p>为什么要有"最小张数"模式：账户只有几百 U 时，按"每币 100U 保证金"下单会被共享账户闸门
+     * 全部拒掉；改成"每笔只开 1 张"后，影子与真实两侧的名义天然对齐（真实单本来就只开 minSz），
+     * 一致性比对才有意义。</p>
+     */
+    public static double openContracts(double minSz, double targetNotionalUsd, double ctVal, double px, double lotSz,
+            boolean minLotOnly) {
+        if (!(minSz > 0d) || !Double.isFinite(minSz)) {
+            return 0d;
+        }
+        if (minLotOnly) {
+            return minSz;
+        }
+        double perContract = perContractUsd(ctVal, px);
+        if (!(perContract > 0d)) {
+            return 0d;
+        }
+        if (!(targetNotionalUsd > 0d) || targetNotionalUsd <= perContract * minSz) {
+            return minSz;
+        }
+        double sized = contractsForNotional(targetNotionalUsd, ctVal, px, lotSz);
+        return sized > 0d ? Math.max(minSz, sized) : minSz;
+    }
+
+    /**
      * 不变量校验：名义金额必须约等于 张数 × ctVal × 价格。
      *
      * <p>用于识别历史污染行（sz 里混进了币数量）以及任何口径漂移；没有乘数信息时不判断。</p>

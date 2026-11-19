@@ -164,6 +164,8 @@ okx:
       max-positions: 50
       capital-per-coin-usd: 0
       max-daily-notional-usd: 500
+      # true = 影子开仓只开平台最小张数（保证金 ≈ 1 张名义 ÷ 杠杆），不按「每币保证金 × 杠杆」放大
+      min-lot-sizing: false
       daily-batch:
         enabled: false
         cron: "0 30 8 * * *"

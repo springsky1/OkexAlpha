@@ -42,7 +42,8 @@ import tools.jackson.databind.ObjectMapper;
  *
  * <p>开仓金额口径（R5）：默认取平台允许的<b>最小下单量</b>（okx_min_order.min_sz 张，名义 ≈ minNotionalUsd），
  * 这样每天可以开一批单笔最小仓，避免单个大持仓造成大幅亏损；只有显式给 okx_strategy.capital_per_coin_usd
- * 或 okx.strategy.trading.capital-per-coin-usd 时才按该金额放大。</p>
+ * 或 okx.strategy.trading.capital-per-coin-usd 时才按该金额放大。{@code okx.strategy.trading.min-lot-sizing=true}
+ * 则强制只开最小张数（等价于把每笔保证金压到「1 张名义 ÷ 杠杆」），与真实单的 minSz 口径对齐。</p>
  */
 @Service
 public class ShadowEngine {
@@ -381,13 +382,12 @@ public class ShadowEngine {
         if (!(perContract > 0d)) {
             return false;
         }
-        double sz = minOrder.minSz();
-        double targetNotional = targetNotional(params);
-        if (targetNotional > perContract * sz) {
-            double sized = ShadowSizing.contractsForNotional(targetNotional, contract.ctVal(), entry, contract.lotSz());
-            if (sized > 0d) {
-                sz = Math.max(sz, sized);
-            }
+        // 最小张数模式下只开 1 张：每笔保证金 = 该张名义 ÷ 杠杆，账户小也开得动，且与真实单（本就只开
+        // minSz）名义一致，影子/真实比对不会因为规模差 70 倍而永远是 SIZE_MISMATCH
+        double sz = ShadowSizing.openContracts(minOrder.minSz(), targetNotional(params), contract.ctVal(), entry,
+                contract.lotSz(), properties.strategy().trading().minLotSizing());
+        if (sz <= 0d) {
+            return false;
         }
         double notional = perContract * sz;
         if (!(notional > 0d) || !Double.isFinite(notional)) {

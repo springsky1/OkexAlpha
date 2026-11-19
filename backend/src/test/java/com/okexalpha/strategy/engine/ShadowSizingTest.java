@@ -62,6 +62,27 @@ class ShadowSizingTest {
     }
 
     @Test
+    @DisplayName("最小张数模式：目标名义再大也只开 minSz（保证金 = 1 张名义 ÷ 杠杆）")
+    void openContractsMinLotOnly() {
+        // SOL-USDT-SWAP：min_sz 0.01 张，1 张 = 1 币；目标名义 300U 也不放大
+        assertThat(ShadowSizing.openContracts(0.01d, 300d, 1d, 89.68d, 0.01d, true)).isEqualTo(0.01d);
+        // BTC-USDT-SWAP：min_sz 1 张，目标名义 500U 也不放大
+        assertThat(ShadowSizing.openContracts(1d, 500d, 0.01d, 73_621d, 0.01d, true)).isEqualTo(1d);
+    }
+
+    @Test
+    @DisplayName("按资金模式：目标名义放大且至少 minSz；minSz 不可用时返回 0")
+    void openContractsByCapital() {
+        // 300U / 89.68 = 3.3452 张，lot 0.01 → 3.35 张
+        assertThat(ShadowSizing.openContracts(0.01d, 300d, 1d, 89.68d, 0.01d, false)).isCloseTo(3.35d, within(1e-9));
+        // 目标名义不够一张 → 退回 minSz
+        assertThat(ShadowSizing.openContracts(0.01d, 0.5d, 1d, 89.68d, 0.01d, false)).isEqualTo(0.01d);
+        // minSz 缺失/非法 → 0（调用方必须跳过，不能猜一个张数下单）
+        assertThat(ShadowSizing.openContracts(0d, 300d, 1d, 89.68d, 0.01d, false)).isEqualTo(0d);
+        assertThat(ShadowSizing.openContracts(0d, 300d, 1d, 89.68d, 0.01d, true)).isEqualTo(0d);
+    }
+
+    @Test
     @DisplayName("ctVal 缺失时用快照 refPx 反推（758.25 / 75825 = 0.01）")
     void ctValueFallsBackToSnapshotRefPx() {
         assertThat(ShadowSizing.ctValue(null, 758.25d, 75_825d)).isCloseTo(0.01d, within(1e-12));
