@@ -79,7 +79,7 @@ function ph(meta: BtRangeDimMeta, index: number): string {
       <div class="field">
         <label for="bt-combos">combos 抽样组合数</label>
         <input id="bt-combos" v-model="form.combos" type="number" min="1" step="1">
-        <p class="hint">默认 400；不设上限，超过网格组数就按全网格跑（网格最多 20000 组）</p>
+        <p class="hint">默认 400；不设上限，超过网格组数就按全网格跑（网格展开护栏 100000 组）</p>
       </div>
       <div class="field">
         <label for="bt-topn">topN 精调保留数</label>
@@ -98,8 +98,8 @@ function ph(meta: BtRangeDimMeta, index: number): string {
       </div>
       <div class="field">
         <label for="bt-coinlimit">coinLimit</label>
-        <input id="bt-coinlimit" v-model="form.coinLimit" type="number" min="1" max="50" step="1">
-        <p class="hint">instIds 留空时取前 N 个 live SWAP，上限 50</p>
+        <input id="bt-coinlimit" v-model="form.coinLimit" type="number" min="1" max="600" step="1">
+        <p class="hint">instIds 留空时取前 N 个 live SWAP，上限 600（全市场约 543 个）</p>
       </div>
     </div>
 

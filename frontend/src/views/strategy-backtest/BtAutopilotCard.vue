@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 /* 自动寻优卡片：每天 / 每 N 天自动「回测寻优 → 提升候选 → 影子开仓 →（可选）真实首层开仓」。
    配置存 okx_autopilot_config（后端 AutopilotService），这里只做表单与状态展示。 */
 import { computed, onMounted, onUnmounted, watch } from 'vue'
@@ -7,6 +7,7 @@ import {
   AP_INTERVALS,
   AP_LIMITS,
   apDetailLines,
+  apEstimateLabel,
   apFmtLocal,
   apIntervalLabel,
   apNextRunLabel,
@@ -27,6 +28,8 @@ const nextLabel = computed(() => apNextRunLabel(state.status, Date.now()))
 const lastRun = computed(() => (state.status ? state.status.lastRun : null))
 const lastLines = computed(() => apDetailLines(lastRun.value))
 const statusText = computed(() => apSummary(lastRun.value))
+/* 单批回测耗时预估：按 2026-11-19 生产机 2 线程 1m 实测线性标定（见 autopilotLogic 顶部注释） */
+const estimateLabel = computed(() => apEstimateLabel(cfg.value))
 
 const updatedLabel = computed(() => {
   const at = cfg.value.updatedAt
@@ -132,19 +135,21 @@ onUnmounted(stopPolling)
       <div class="field">
         <label for="ap-coins">coinLimit</label>
         <input id="ap-coins" v-model.number="cfg.coinLimit" type="number" :min="AP_LIMITS.coinLimitMin" :max="AP_LIMITS.coinLimitMax" step="1">
-        <p class="hint">每次回测使用前 N 个 live SWAP（上限 {{ AP_LIMITS.coinLimitMax }}）</p>
+        <p class="hint">每次回测使用前 N 个 live SWAP（上限 {{ AP_LIMITS.coinLimitMax }} = 全市场）</p>
       </div>
       <div class="field">
         <label for="ap-combos">combos</label>
         <input id="ap-combos" v-model.number="cfg.combos" type="number" :min="AP_LIMITS.combosMin" :max="AP_LIMITS.combosMax" step="1">
-        <p class="hint">抽样组合数（上限 {{ AP_LIMITS.combosMax }}）；越大越慢，400 约数分钟</p>
+        <p class="hint">抽样组合数（上限 {{ AP_LIMITS.combosMax }}）；越大越慢</p>
       </div>
       <div class="field">
         <label for="ap-real-max">真实单上限（笔/次）</label>
         <input id="ap-real-max" v-model.number="cfg.maxRealOrders" type="number" :min="AP_LIMITS.maxRealOrdersMin" :max="AP_LIMITS.maxRealOrdersMax" step="1">
-        <p class="hint">仅对 autoReal 生效，最多下 {{ AP_LIMITS.maxRealOrdersMax }} 笔</p>
+        <p class="hint">仅对 autoReal 生效，最多下 {{ AP_LIMITS.maxRealOrdersMax }} 笔（金额仍受日名义额上限与已有持仓约束）</p>
       </div>
     </div>
+
+    <p class="hint ap-estimate">本配置单批回测预估耗时：<strong>{{ estimateLabel }}</strong>（{{ cfg.coinLimit }} 币 × {{ cfg.combos }} 组 × {{ cfg.bar }}，90 天窗口，2 线程实测标定）</p>
 
     <div class="check-group">
       <span class="check-group-title">自动动作</span>

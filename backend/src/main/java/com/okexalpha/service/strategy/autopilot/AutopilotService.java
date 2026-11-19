@@ -77,11 +77,15 @@ public class AutopilotService {
     public static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter HH_MM = DateTimeFormatter.ofPattern("HH:mm");
 
-    /** 与 BacktestService.MAX_COINS 对齐（服务端上限）。 */
-    public static final int MAX_COINS = 50;
+    /** 与 BacktestService.MAX_COINS 对齐（护栏，覆盖全市场 543 个 live SWAP）。 */
+    public static final int MAX_COINS = 600;
     public static final int MIN_INTERVAL_DAYS = 1;
     public static final int MAX_INTERVAL_DAYS = 30;
-    public static final int MAX_REAL_ORDERS = 10;
+    /**
+     * 单批真实下单笔数的护栏：真正限制金额的是日名义额上限与「已有持仓不叠加」，
+     * 笔数上限只防手滑填出天文数字。
+     */
+    public static final int MAX_REAL_ORDERS = 500;
     /** SKIPPED 后的重试冷却：避免回测长时间占位时每分钟插一条跳过记录。 */
     static final long SKIP_RETRY_COOLDOWN_MS = 10 * 60_000L;
 

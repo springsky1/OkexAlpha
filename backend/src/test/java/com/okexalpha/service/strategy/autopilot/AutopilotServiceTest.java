@@ -147,19 +147,33 @@ class AutopilotServiceTest {
                 new AutopilotService.ConfigUpdate(null, null, null, null, 0, null, null, null, null, null, null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("coin_limit");
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, 51, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, 601, null, null, null, null, null, null)))
                 .isInstanceOf(BadRequestException.class);
-        // 与 ParamRanges.DEFAULT_EXPAND_LIMIT = 20000 对齐
+        // 与 ParamRanges.DEFAULT_EXPAND_LIMIT = 100000 对齐
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, 20001, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, 100_001, null, null, null, null, null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("combos");
     }
 
     @Test
-    void maxRealOrdersAboveTenIsRejected() {
+    void fullUniverseAndLargeCombosAreAccepted() {
+        // 全市场 live SWAP 543 个：解除 50 上限后必须能直接提交
+        AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, 543, 20_000, null, null, null, null, null));
+        assertThat(merged.coinLimit()).isEqualTo(543);
+        assertThat(merged.combos()).isEqualTo(20_000);
+        assertThat(merged.maxRealOrders()).isEqualTo(DEFAULTS.maxRealOrders());
+    }
+
+    @Test
+    void maxRealOrdersAboveHardGuardIsRejected() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 11, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 501, null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("max_real_orders");
+        // 解除旧 10 笔上限：50 笔是合法配置
+        assertThat(AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 50, null))
+                .maxRealOrders()).isEqualTo(50);
     }
 
     @Test

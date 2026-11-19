@@ -29,8 +29,13 @@ public record ParamRanges(
     public record Range(Double min, Double max, Double step) {
     }
 
-    /** 展开的安全上限：超过它先截断（服务端再按 combos 抽样/全跑），避免用户填出天文数字时打爆内存。 */
-    public static final int DEFAULT_EXPAND_LIMIT = 20_000;
+    /**
+     * 展开的安全上限：超过它先截断（服务端再按 combos 抽样/全跑），避免用户填出天文数字时打爆内存。
+     *
+     * <p>从 20000 放宽到 100000：全量币池（600）时仍受「币数 × 组合数 × bar 数」的实际耗时约束，
+     * 页面会按实测吞吐提示预估时长，所以这里只保留内存护栏本身。10 万组 StrategyParams 约占几十 MB。</p>
+     */
+    public static final int DEFAULT_EXPAND_LIMIT = 100_000;
 
     public ParamRanges {
         List<String> normalized = new ArrayList<>();

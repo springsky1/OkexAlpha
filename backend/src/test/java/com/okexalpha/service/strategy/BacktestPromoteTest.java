@@ -56,7 +56,7 @@ class BacktestPromoteTest {
     @Test
     @DisplayName("推荐资金 = 逐币峰值保证金 / 95%（再与批次自带权益取大），写回 params.accountCapitalUsd")
     void capitalComesFromPeakMargin() {
-        given(repository.listCoinResultsByKey(2L, "COIN_KEY", 50)).willReturn(List.of(
+        given(repository.listCoinResultsByKey(2L, "COIN_KEY", BacktestService.CAPITAL_SAMPLE_COINS)).willReturn(List.of(
                 coin("BTC-USDT-SWAP", 52.49d, 52.49d),      // peak = 100
                 coin("SOL-USDT-SWAP", 2225.75d, 69.2d)));   // peak ≈ 3216.4
 
@@ -75,7 +75,7 @@ class BacktestPromoteTest {
     @Test
     @DisplayName("逐币行收益为负时无法反算峰值 → 权益回落到 params.initialMarginUsd")
     void fallsBackWhenPeakUnknown() {
-        given(repository.listCoinResultsByKey(2L, "COIN_KEY", 50))
+        given(repository.listCoinResultsByKey(2L, "COIN_KEY", BacktestService.CAPITAL_SAMPLE_COINS))
                 .willReturn(List.of(coin("BTC-USDT-SWAP", -30d, -30d)));
 
         service.promote(2L, 70L, null, null);

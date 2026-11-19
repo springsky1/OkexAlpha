@@ -11,7 +11,7 @@ import java.util.List;
  * @param bar              K 线周期（默认 1m）
  * @param startMs          回测起点毫秒；缺省 = endMs - 90 天
  * @param endMs            回测终点毫秒；缺省 = 现在
- * @param coinLimit        未指定 instIds 时取多少个币（默认 12，上限 50）
+ * @param coinLimit        未指定 instIds 时取多少个币（默认 12，上限 600 = 全市场 live SWAP）
  * @param combos           抽样参数组合数（默认 okx.strategy.backtest.default-sample-size）
  * @param topN             精调阶段保留的 Top-N 组合（默认 5，上限 20）
  * @param marginUsd        单币保证金（缺省 0 = 用 okx.strategy.trading.capital-per-coin-usd，再缺省 100）

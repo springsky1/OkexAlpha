@@ -68,7 +68,13 @@ public class BacktestService {
     private static final double MAX_OOS_DRAWDOWN_PCT = 25d;
     /** IS 段最大回撤上限（%）：原来只卡 OOS 回撤，样本内 40%+ 回撤的杠杆组合照样能拿第一。 */
     private static final double MAX_IS_DRAWDOWN_PCT = 40d;
-    private static final int MAX_COINS = 50;
+    /**
+     * 单次回测的币数上限（护栏，不是业务上限）：当前库内 live SWAP 全量 543 个，600 覆盖全市场。
+     * 全量跑一次是小时级任务，耗时与币数线性相关，页面会按实测吞吐给出预估。
+     */
+    static final int MAX_COINS = 600;
+    /** 提升策略时抽样多少币算推荐资金：够代表性即可，不随全量币数放大查询。 */
+    static final int CAPITAL_SAMPLE_COINS = 60;
     /** 未显式给账户权益时，按「首层保证金 × 该层数」估：默认 8 层马丁对应的账户规模。 */
     private static final int DEFAULT_ACCOUNT_LAYERS = 8;
 
@@ -254,12 +260,21 @@ public class BacktestService {
                 totals[i] = new Aggregate();
             }
             AtomicInteger coinDone = new AtomicInteger();
-            List<CompletableFuture<Void>> futures = new ArrayList<>(plan.coins().size());
-            for (String instId : plan.coins()) {
-                futures.add(CompletableFuture.runAsync(
-                        () -> coarsePass(runId, plan, instId, combos, totals, coinDone), executor));
+            // 按波次提交：每个币的 1m 序列要常驻内存，600 个币一次性并发会把堆打爆，
+            // 也会顶穿 executor 队列。波大小 = 回测线程数，行为与线程池直接跑等价。
+            int wave = Math.max(1, properties.strategy().backtest().threads());
+            List<String> coins = plan.coins();
+            for (int from = 0; from < coins.size(); from += wave) {
+                List<CompletableFuture<Void>> futures = new ArrayList<>(wave);
+                for (String instId : coins.subList(from, Math.min(coins.size(), from + wave))) {
+                    futures.add(CompletableFuture.runAsync(
+                            () -> coarsePass(runId, plan, instId, combos, totals, coinDone), executor));
+                }
+                CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+                if (canceled(runId)) {
+                    break;
+                }
             }
-            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
             if (canceled(runId)) {
                 log.info("backtest {} canceled during coarse pass", runId);
                 return;
@@ -649,7 +664,7 @@ public class BacktestService {
      */
     private double recommendedCapital(BacktestRunRow run, BacktestResultRow target, double fallback) {
         try {
-            List<BacktestResultRow> coins = repository.listCoinResultsByKey(run.id(), target.paramKey(), MAX_COINS);
+            List<BacktestResultRow> coins = repository.listCoinResultsByKey(run.id(), target.paramKey(), CAPITAL_SAMPLE_COINS);
             double peak = 0d;
             for (BacktestResultRow coin : coins) {
                 Double pnl = coin.netPnl();

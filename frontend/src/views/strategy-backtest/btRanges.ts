@@ -68,7 +68,9 @@ export const BT_RANGE_META: BtRangeDimMeta[] = [
   { key: 'stopLossPct', label: '止损 %', integral: false, lower: 1, upper: 100, defaultCount: 2, placeholder: '15 / 25 / 5' }
 ]
 
-export const BT_MAX_COMBOS = 2000
+/* 网格展开护栏（= 后端 ParamRanges.DEFAULT_EXPAND_LIMIT）：超过它就截断并标记 rangeTruncated。
+   2026-11-19 从 2000 放宽到 100000，让「全市场 + 大网格」不再被前端挡下来。 */
+export const BT_MAX_COMBOS = 100000
 export const BT_DEFAULT_SAMPLE_SIZE = 400
 export const BT_RANGE_DEFAULT_COMBOS = 648
 

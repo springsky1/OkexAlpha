@@ -8,6 +8,8 @@ import {
   apClockValid,
   apDetailLines,
   apErrText,
+  apEstimateLabel,
+  apEstimateSeconds,
   apFmtLocal,
   apIntervalLabel,
   apNextRunLabel,
@@ -146,9 +148,11 @@ describe('autopilotLogic 配置收敛与校验', () => {
     expect(apValidate({ ...base, intervalDays: 31 })).toContain('interval_days')
     expect(apValidate({ ...base, runAt: '9:30' })).toContain('run_at')
     expect(apValidate({ ...base, bar: '7m' })).toContain('bar')
-    expect(apValidate({ ...base, coinLimit: 51 })).toContain('coinLimit')
-    expect(apValidate({ ...base, combos: 20001 })).toContain('combos')
-    expect(apValidate({ ...base, maxRealOrders: 11 })).toContain('maxRealOrders')
+    // 护栏放宽：全市场币数 / 大网格 / 大批真实单都合法，只有越过硬护栏才报错
+    expect(apValidate({ ...base, coinLimit: 543, combos: 20000, maxRealOrders: 50 })).toBe('')
+    expect(apValidate({ ...base, coinLimit: 601 })).toContain('coinLimit')
+    expect(apValidate({ ...base, combos: 100001 })).toContain('combos')
+    expect(apValidate({ ...base, maxRealOrders: 501 })).toContain('maxRealOrders')
     expect(apValidate({ ...base, autoPromote: false, autoReal: true })).toContain('autoPromote')
   })
 
@@ -293,5 +297,34 @@ describe('BtAutopilotCard 交互', () => {
     }))
     expect(toast).toHaveBeenCalledWith('自动寻优配置已保存', 'ok')
     wrapper.unmount()
+  })
+})
+
+describe('自动寻优：回测耗时预估（2026-11-19 生产机实测标定）', () => {
+  it('24 币 × 648 组 × 1m 的预估覆盖实测 46.93s（1.3 倍以内）', () => {
+    const secs = apEstimateSeconds({ coinLimit: 24, combos: 648, bar: '1m' })
+    const measured = 46.93
+    expect(secs).toBeGreaterThanOrEqual(measured)
+    expect(secs).toBeLessThan(measured * 1.3)
+  })
+
+  it('全市场 543 币 × 648 组 × 1m 落在 15~25 分钟', () => {
+    const secs = apEstimateSeconds({ coinLimit: 543, combos: 648, bar: '1m' })
+    expect(secs).toBeGreaterThan(15 * 60)
+    expect(secs).toBeLessThan(25 * 60)
+    expect(apEstimateLabel({ coinLimit: 543, combos: 648, bar: '1m' })).toMatch(/分钟$/)
+  })
+
+  it('bar 周期越大越快，1D 时只剩固定开销', () => {
+    expect(apEstimateSeconds({ coinLimit: 100, combos: 648, bar: '1H' }))
+      .toBeLessThan(apEstimateSeconds({ coinLimit: 100, combos: 648, bar: '1m' }))
+    expect(apEstimateLabel({ coinLimit: 20, combos: 648, bar: '1D' })).toMatch(/秒$/)
+  })
+
+  it('组合数放大线性变慢：20000 组约是 648 组的 30 倍', () => {
+    const small = apEstimateSeconds({ coinLimit: 100, combos: 648, bar: '1m' })
+    const big = apEstimateSeconds({ coinLimit: 100, combos: 20000, bar: '1m' })
+    expect(big / small).toBeGreaterThan(25)
+    expect(big / small).toBeLessThan(32)
   })
 })

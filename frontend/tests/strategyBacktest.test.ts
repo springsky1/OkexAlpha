@@ -275,9 +275,9 @@ describe('回测纯逻辑：提交参数校验与组装（等价 legacy submitBa
   })
 
   it('逐项越界/非整数都会给出中文提示', () => {
-    // 组合数上限已从 2000 提到 20000（ParamRanges.DEFAULT_EXPAND_LIMIT / 服务端 max-combos: 0）
-    expect(btBuildPayload(form({ combos: '2001' })).ok).toBe(true)
-    const combos = btBuildPayload(form({ combos: '20001' }))
+    // 组合数护栏已从 20000 提到 100000（ParamRanges.DEFAULT_EXPAND_LIMIT / 服务端 max-combos: 0）
+    expect(btBuildPayload(form({ combos: '20001' })).ok).toBe(true)
+    const combos = btBuildPayload(form({ combos: '100001' }))
     expect(combos.ok).toBe(false)
     if (combos.ok) return
     expect(combos.message).toContain('combos')
@@ -287,7 +287,9 @@ describe('回测纯逻辑：提交参数校验与组装（等价 legacy submitBa
     expect(topN.ok).toBe(false)
     if (!topN.ok) expect(topN.message).toContain('topN')
 
-    const coinLimit = btBuildPayload(form({ coinLimit: '51' }))
+    // 全市场 543 个 live SWAP 必须能直接提交（旧上限 50 已解除）
+    expect(btBuildPayload(form({ coinLimit: '543' })).ok).toBe(true)
+    const coinLimit = btBuildPayload(form({ coinLimit: '601' }))
     expect(coinLimit.ok).toBe(false)
 
     const maxHold = btBuildPayload(form({ maxHold: '8761' }))
@@ -400,10 +402,13 @@ describe('回测纯逻辑：参数范围（可选）', () => {
     expect(() => rangesToPayload(fracLeverage)).toThrowError(/整数/)
   })
 
-  it('预设组合数可超过上限，服务端会截断', () => {
+  it('预设组合数都在网格展开护栏内（护栏已放宽到 10 万组）', () => {
     const balanced = BT_PRESETS.find((p) => p.key === 'balanced')
     expect(balanced).toBeTruthy()
-    expect(balanced!.combos).toBeGreaterThan(BT_MAX_COMBOS)
+    // balanced 预设 15360 组：旧护栏 2000 下会被截断，新护栏 100000 下完整跑
+    expect(balanced!.combos).toBeGreaterThan(2000)
+    expect(balanced!.combos).toBeLessThan(BT_MAX_COMBOS)
+    expect(BT_MAX_COMBOS).toBe(100000)
   })
 })
 

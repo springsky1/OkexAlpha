@@ -30,6 +30,11 @@ export const BT_VERDICT_LABELS: Record<string, [string, string]> = {
   COIN: ['CANCELED', '单币']
 }
 
+/* 提交校验的服务端硬边界：coinLimit 600 = 全市场 live SWAP（BacktestService.MAX_COINS），
+   combos 10 万组 = 网格展开护栏 ParamRanges.DEFAULT_EXPAND_LIMIT。两者都只是护栏，不是业务上限。 */
+export const BT_COINS_MAX = 600
+export const BT_COMBOS_MAX = 100000
+
 /* 逐币/逐笔拉取条数（后端上限：coins 500 / trades 2000 / equity 5000） */
 export const BT_COIN_LIMIT = 100
 export const BT_TRADE_LIMIT = 200
@@ -354,12 +359,12 @@ export type BtPayloadResult =
 
 /* 校验顺序与 legacy submitBacktest 完全一致：combos → topN → coinLimit → maxHold → margin → 7 天窗口 */
 export function btBuildPayload(form: BtSubmitFormState): BtPayloadResult {
-  // 组合数已不设业务上限（服务端 max-combos: 0）；这里的 20000 只是网格展开护栏 ParamRanges.DEFAULT_EXPAND_LIMIT
-  const combos = btCheckInt(form.combos, 1, 20000, 'combos')
+  // 组合数不设业务上限（服务端 max-combos: 0）；这里只是网格展开护栏 ParamRanges.DEFAULT_EXPAND_LIMIT（10 万组）
+  const combos = btCheckInt(form.combos, 1, BT_COMBOS_MAX, 'combos')
   if (!combos.ok) return { ok: false, message: combos.message || '', box: false }
   const topN = btCheckInt(form.topN, 1, 20, 'topN')
   if (!topN.ok) return { ok: false, message: topN.message || '', box: false }
-  const coinLimit = btCheckInt(form.coinLimit, 1, 50, 'coinLimit')
+  const coinLimit = btCheckInt(form.coinLimit, 1, BT_COINS_MAX, 'coinLimit')
   if (!coinLimit.ok) return { ok: false, message: coinLimit.message || '', box: false }
   const maxHold = btCheckInt(form.maxHold, 1, 8760, 'maxHoldHours')
   if (!maxHold.ok) return { ok: false, message: maxHold.message || '', box: false }

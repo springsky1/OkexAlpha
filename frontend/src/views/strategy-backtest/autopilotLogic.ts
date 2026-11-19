@@ -4,15 +4,52 @@ import { ApiError } from '../../api/client'
 
 export const AP_INTERVALS = [1, 2, 3, 7]
 export const AP_BARS = ['1m', '5m', '15m', '1H', '4H', '1D']
+/* 与后端对齐的护栏（不是业务上限）：coinLimit 600 = 全市场 live SWAP；
+   combos 100000 = 网格展开护栏 ParamRanges.DEFAULT_EXPAND_LIMIT；
+   maxRealOrders 500 = 笔数护栏，真正的金额限制是日名义额上限与已有持仓。 */
 export const AP_LIMITS = {
   coinLimitMin: 1,
-  coinLimitMax: 50,
+  coinLimitMax: 600,
   combosMin: 1,
-  combosMax: 20000,
+  combosMax: 100000,
   intervalDaysMin: 1,
   intervalDaysMax: 30,
   maxRealOrdersMin: 1,
-  maxRealOrdersMax: 10
+  maxRealOrdersMax: 500
+}
+
+/* 回测耗时预估的标定值（2026-11-19 生产机实测，线程 2，1m，90 天窗口，648 组组合）：
+   run 896：6 币 × 648 组 = 18.92s；run 897：24 币 × 648 组 = 46.93s。
+   线性拟合 ≈ 9.6s 固定开销 + 1.556s/币；这里取 2.0s/币（约 28% 安全垫），按 bar 周期等比缩放。 */
+export const AP_ESTIMATE_BASE_SECONDS = 10
+export const AP_ESTIMATE_SECONDS_PER_COIN = 2.0
+export const AP_ESTIMATE_REF_COMBOS = 648
+
+/* 各 bar 相对 1m 的 bar 数占比（固定 90 天窗口下） */
+export const AP_BAR_SECONDS: Record<string, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1H': 3600,
+  '4H': 14400,
+  '1D': 86400
+}
+
+/** 预估单批回测耗时（秒）：币数 × 组合数 / 参考组合数 × 1m 占比。 */
+export function apEstimateSeconds(config: { coinLimit: number; combos: number; bar: string }): number {
+  const barSec = AP_BAR_SECONDS[config.bar] || 60
+  const combos = Math.max(1, Math.floor(config.combos || 0))
+  const coins = Math.max(1, Math.floor(config.coinLimit || 0))
+  return AP_ESTIMATE_BASE_SECONDS +
+    AP_ESTIMATE_SECONDS_PER_COIN * coins * (combos / AP_ESTIMATE_REF_COMBOS) * (60 / barSec)
+}
+
+/** 预估文案：分钟级取整，超过 2 小时给「x.x 小时」。 */
+export function apEstimateLabel(config: { coinLimit: number; combos: number; bar: string }): string {
+  const seconds = apEstimateSeconds(config)
+  if (seconds < 60) return '约 ' + Math.max(1, Math.round(seconds)) + ' 秒'
+  if (seconds < 7200) return '约 ' + Math.round(seconds / 60) + ' 分钟'
+  return '约 ' + (seconds / 3600).toFixed(1) + ' 小时'
 }
 
 export interface AutopilotConfig {
