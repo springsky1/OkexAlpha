@@ -170,10 +170,13 @@ public class BacktestService {
         double fundingPct = request.fundingPer8hPct() == null ? 0.01d : Math.max(0d, request.fundingPer8hPct());
 
         // 账户权益：加仓闸门用「已用保证金 + 新层 <= 权益 × 95%」判断这一层开不开。
-        // 没给就按首层保证金 × DEFAULT_ACCOUNT_LAYERS 估，恰好等于 8 层打满所需的资金。
+        // 没给就按「首层保证金 × 8 层 × 币数」估：每个币是独立回放的，权益也必须跟着币数放大，
+        // 否则 perCoinBudget = 权益 ÷ 币数 会被稀释到低于单币首层保证金——20 币时每币只剩 40U，
+        // 首层却要 100U 保证金，开局就超配（实测 1H 20 币 648 组 IS 收益全为负 −116%~−28%，
+        // 同一网格单币回测有 134 组 IS 为正，收益差异全部来自这个口径）。
         double accountCapitalUsd = request.accountCapitalUsd() != null && request.accountCapitalUsd() > 0
                 ? request.accountCapitalUsd()
-                : marginUsd * DEFAULT_ACCOUNT_LAYERS;
+                : marginUsd * DEFAULT_ACCOUNT_LAYERS * Math.max(1, coins.size());
 
         StrategyParams base;
         try {

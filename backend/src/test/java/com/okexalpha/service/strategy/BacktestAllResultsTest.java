@@ -133,6 +133,24 @@ class BacktestAllResultsTest {
         assertThat(portfolio.get("accountCapitalUsd").asDouble()).isEqualTo(800d);
     }
 
+    @Test
+    @DisplayName("多币回测默认权益随币数放大：每币预算恒为 margin×8，不被币数稀释")
+    void defaultAccountCapitalScalesWithCoinCount() {
+        service.submit(new BacktestRequest(List.of("BTC-USDT-SWAP", "ETH-USDT-SWAP"), "1m", START_MS, END_MS,
+                null, 4, 1, 100d, null, 48, 0.01d, 1L, "all", null, null));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<BacktestRepository.ResultInsert>> rows = ArgumentCaptor.forClass(List.class);
+        verify(repository).insertResults(anyLong(), rows.capture());
+        JsonNode params = MAPPER.readTree(rows.getValue().get(0).paramsJson());
+        // 未显式给权益：100U × 8 层 = 每币 800U，落库的每币预算也必须是 800（不能是 800/2=400）
+        assertThat(params.get("accountCapitalUsd").asDouble()).isEqualTo(800d);
+
+        JsonNode portfolio = MAPPER.readTree(rows.getValue().get(0).metricsJson()).get("portfolio");
+        assertThat(portfolio.get("perCoinBudgetUsd").asDouble()).isEqualTo(800d);
+        assertThat(portfolio.get("accountCapitalUsd").asDouble()).isEqualTo(1600d);
+    }
+
     private static BacktestRequest request(int combos) {
         return request(List.of("BTC-USDT-SWAP"), combos);
     }
