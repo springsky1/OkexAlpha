@@ -12,9 +12,11 @@ import com.okexalpha.service.InstrumentSyncService;
 import com.okexalpha.service.StatusService;
 import com.okexalpha.service.backfill.DailyDataRefreshService;
 import com.okexalpha.service.backfill.IncrementalSyncService;
+import com.okexalpha.service.sync.PositionTierService;
 import com.okexalpha.web.dto.ApiResponse;
 import com.okexalpha.web.dto.SyncRequests.BasicSyncRequest;
 import com.okexalpha.web.dto.SyncRequests.InstrumentSyncRequest;
+import com.okexalpha.web.dto.SyncRequests.PositionTierRunRequest;
 
 @RestController
 @RequestMapping("/api/v1/sync")
@@ -25,15 +27,17 @@ public class SyncController {
     private final StatusService statusService;
     private final IncrementalSyncService incrementalSyncService;
     private final DailyDataRefreshService dailyDataRefreshService;
+    private final PositionTierService positionTierService;
 
     public SyncController(InstrumentSyncService instrumentSyncService, BasicSyncService basicSyncService,
             StatusService statusService, IncrementalSyncService incrementalSyncService,
-            DailyDataRefreshService dailyDataRefreshService) {
+            DailyDataRefreshService dailyDataRefreshService, PositionTierService positionTierService) {
         this.instrumentSyncService = instrumentSyncService;
         this.basicSyncService = basicSyncService;
         this.statusService = statusService;
         this.incrementalSyncService = incrementalSyncService;
         this.dailyDataRefreshService = dailyDataRefreshService;
+        this.positionTierService = positionTierService;
     }
 
     @PostMapping("/instruments")
@@ -86,5 +90,25 @@ public class SyncController {
     public ApiResponse<DailyDataRefreshService.Result> runDailyRefresh(
             @RequestParam(required = false, defaultValue = "false") boolean force) {
         return ApiResponse.ok(dailyDataRefreshService.runOnce(force));
+    }
+
+    /** 仓位档位（阶梯 MMR）的落库现状：族数、最近刷新时间、总行数。不写库、不打上游。 */
+    @GetMapping("/position-tiers")
+    public ApiResponse<PositionTierService.Status> positionTiersStatus() {
+        return ApiResponse.ok(positionTierService.status());
+    }
+
+    /**
+     * 手动刷新仓位档位。
+     *
+     * @param request instFamilies 为空 = 刷新 okx_instrument 里全部在架永续的族（instId 也可，按去 -SWAP 归一）
+     */
+    @PostMapping("/position-tiers/run")
+    public ApiResponse<PositionTierService.RefreshResult> runPositionTiers(
+            @RequestBody(required = false) PositionTierRunRequest request) {
+        if (request == null || request.instFamilies() == null || request.instFamilies().isEmpty()) {
+            return ApiResponse.ok(positionTierService.runOnce(false));
+        }
+        return ApiResponse.ok(positionTierService.refreshFamilies(request.instFamilies()));
     }
 }

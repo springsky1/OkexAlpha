@@ -42,7 +42,8 @@ class MigrationScriptsTest {
                 "011_daily_martingale",
                 "012_exchange_mirror",
                 "013_runtime_setting",
-                "014_autopilot");
+                "014_autopilot",
+                "015_position_tier");
     }
 
     @Test

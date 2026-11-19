@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
@@ -22,9 +23,13 @@ import org.springframework.core.task.AsyncTaskExecutor;
 
 import com.okexalpha.config.OkxProperties;
 import com.okexalpha.repository.BacktestRepository;
+import com.okexalpha.repository.FundingRateRepository;
+import com.okexalpha.repository.MinOrderRepository;
+import com.okexalpha.repository.PositionTierRepository;
 import com.okexalpha.strategy.engine.PriceBar;
 import com.okexalpha.web.dto.BacktestRequest;
 
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -41,6 +46,8 @@ class BacktestAllResultsTest {
 
     private BacktestRepository repository;
     private BacktestSeriesLoader loader;
+    private FundingRateRepository fundingRepository;
+    private PositionTierRepository positionTierRepository;
     private BacktestService service;
 
     @BeforeEach
@@ -53,7 +60,10 @@ class BacktestAllResultsTest {
             ((Runnable) inv.getArgument(0)).run();
             return null;
         }).when(inline).execute(any(Runnable.class));
-        service = new BacktestService(repository, loader, MAPPER, OkxProperties.defaults(), inline);
+        fundingRepository = mock(FundingRateRepository.class);
+        positionTierRepository = mock(PositionTierRepository.class);
+        service = new BacktestService(repository, loader, MAPPER, OkxProperties.defaults(), inline,
+                fundingRepository, mock(MinOrderRepository.class), positionTierRepository);
         given(repository.countActive()).willReturn(0);
         given(repository.createRun(any(), any(), anyString(), anyLong(), anyLong(), anyString(), anyInt(), anyInt()))
                 .willReturn(1L);
@@ -85,8 +95,50 @@ class BacktestAllResultsTest {
         assertThat(phase.getAllValues()).contains("COARSE");
     }
 
+    @Test
+    @DisplayName("A1/A2 接线：每个币查一次真实资金费结算点与仓位档位（BTC-USDT-SWAP → 族 BTC-USDT）")
+    void coarsePassUsesRealFundingAndTiers() {
+        service.submit(request(4));
+
+        verify(fundingRepository, atLeastOnce()).query(eq("BTC-USDT-SWAP"), eq(START_MS), eq(END_MS), anyInt(),
+                eq(false));
+        verify(positionTierRepository, atLeastOnce()).findByFamily("BTC-USDT");
+    }
+
+    @Test
+    @DisplayName("A4 分摊：共享权益按币数均分后写进批次请求（单币批次 = 全额）")
+    void perCoinBudgetIsSplitByCoinCount() {
+        service.submit(request(4));
+
+        ArgumentCaptor<String> requestJson = ArgumentCaptor.forClass(String.class);
+        verify(repository).createRun(any(), any(), anyString(), anyLong(), anyLong(), requestJson.capture(), anyInt(),
+                anyInt());
+        assertThat(requestJson.getValue()).contains("perCoinBudgetUsd");
+    }
+
+    @Test
+    @DisplayName("A4 落库口径：聚合行参数是「每币预算」，指标里同时留账户总额与每币预算")
+    void aggregateRowsStorePerCoinBudget() {
+        service.submit(request(List.of("BTC-USDT-SWAP", "ETH-USDT-SWAP"), 4));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<BacktestRepository.ResultInsert>> rows = ArgumentCaptor.forClass(List.class);
+        verify(repository).insertResults(anyLong(), rows.capture());
+        JsonNode params = MAPPER.readTree(rows.getValue().get(0).paramsJson());
+        // 账户 800U / 2 币 = 每币 400U：引擎加仓闸门用的就是这个数，落库必须同源
+        assertThat(params.get("accountCapitalUsd").asDouble()).isEqualTo(400d);
+
+        JsonNode portfolio = MAPPER.readTree(rows.getValue().get(0).metricsJson()).get("portfolio");
+        assertThat(portfolio.get("perCoinBudgetUsd").asDouble()).isEqualTo(400d);
+        assertThat(portfolio.get("accountCapitalUsd").asDouble()).isEqualTo(800d);
+    }
+
     private static BacktestRequest request(int combos) {
-        return new BacktestRequest(List.of("BTC-USDT-SWAP"), "1m", START_MS, END_MS, null, combos, 1, 100d, 800d,
+        return request(List.of("BTC-USDT-SWAP"), combos);
+    }
+
+    private static BacktestRequest request(List<String> instIds, int combos) {
+        return new BacktestRequest(instIds, "1m", START_MS, END_MS, null, combos, 1, 100d, 800d,
                 48, 0.01d, 1L, "all", null, null);
     }
 

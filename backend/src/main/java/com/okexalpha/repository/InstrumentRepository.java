@@ -108,6 +108,20 @@ public class InstrumentRepository {
                 String.class);
     }
 
+    /**
+     * 在架永续合约的去重 instFamily（仓位档位每日刷新用）。
+     *
+     * <p>只取 state='live'：已下架的族上游 position-tiers 会返回空，刷它只是白打一次上游。</p>
+     */
+    public List<String> distinctLiveSwapFamilies() {
+        return jdbcTemplate.queryForList("""
+                SELECT DISTINCT inst_family FROM okx_instrument
+                 WHERE inst_type = 'SWAP' AND state = 'live'
+                   AND inst_family IS NOT NULL AND inst_family <> ''
+                 ORDER BY 1
+                """, String.class);
+    }
+
     /** 按品种取 instId（可按 base_ccy 过滤），用于补拉任务的实例展开。 */
     public List<String> findInstIds(String instType, String baseCcy, int limit) {
         StringBuilder sql = new StringBuilder("SELECT inst_id FROM okx_instrument WHERE 1 = 1");

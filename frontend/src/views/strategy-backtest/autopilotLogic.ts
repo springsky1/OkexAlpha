@@ -25,8 +25,8 @@ export type ApOrderType = 'NONE' | 'SHADOW' | 'REAL' | 'BOTH'
 export const AP_ORDER_TYPES: { value: ApOrderType; label: string; desc: string }[] = [
   { value: 'NONE', label: '仅回测（不开单）', desc: '只跑回测与候选筛选，不提升、不开任何单' },
   { value: 'SHADOW', label: '只开影子单', desc: '提升候选后跑影子 tick，只记虚拟账本，不碰交易所' },
-  { value: 'REAL', label: '只开真实单', desc: '提升候选后下真实首层单；要求 REAL 模式 + 门禁放行' },
-  { value: 'BOTH', label: '影子 + 真实（双轨）', desc: '影子账本与真实首层单同时下，便于逐笔比对偏差' }
+  { value: 'REAL', label: '只开真实单', desc: '提升候选后下真实首层单：按合约最小张数探针下单（名义通常远小于影子），要求 REAL 模式 + 门禁放行' },
+  { value: 'BOTH', label: '影子 + 真实（双轨）', desc: '影子按目标名义、真实按下最小张数探针：逐笔比对只看方向/价格/时机，两者名义差异属预期' }
 ]
 
 export function apOrderTypeOf(autoShadow: boolean, autoReal: boolean): ApOrderType {

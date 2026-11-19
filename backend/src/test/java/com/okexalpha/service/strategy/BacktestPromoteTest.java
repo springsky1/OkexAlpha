@@ -22,6 +22,9 @@ import com.okexalpha.config.OkxProperties;
 import com.okexalpha.domain.BacktestResultRow;
 import com.okexalpha.domain.BacktestRunRow;
 import com.okexalpha.repository.BacktestRepository;
+import com.okexalpha.repository.FundingRateRepository;
+import com.okexalpha.repository.MinOrderRepository;
+import com.okexalpha.repository.PositionTierRepository;
 import com.okexalpha.service.strategy.BacktestSeriesLoader;
 
 import tools.jackson.databind.ObjectMapper;
@@ -45,7 +48,9 @@ class BacktestPromoteTest {
         repository = mock(BacktestRepository.class);
         BacktestSeriesLoader loader = mock(BacktestSeriesLoader.class);
         service = new BacktestService(repository, loader, MAPPER, OkxProperties.defaults(),
-                mock(org.springframework.core.task.AsyncTaskExecutor.class));
+                mock(org.springframework.core.task.AsyncTaskExecutor.class),
+                mock(FundingRateRepository.class), mock(MinOrderRepository.class),
+                mock(PositionTierRepository.class));
         given(repository.findRun(2L)).willReturn(run());
         given(repository.findResult(70L)).willReturn(aggregate(100d));
         given(repository.promoteStrategy(anyString(), anyString(), anyString(), anyDouble(), anyLong(), anyString()))

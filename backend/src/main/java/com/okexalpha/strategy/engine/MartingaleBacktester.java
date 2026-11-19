@@ -125,6 +125,8 @@ public final class MartingaleBacktester {
         private int consecutiveLosses;
         private int maxConsecutiveLosses;
         private int liquidations;
+        /** 因不足最小一手而没开成的开仓次数（含首仓与加仓）：> 0 说明该组合资金太薄，回测结果不可用。 */
+        private int unfillableEntries;
         private double grossWin;
         private double grossLoss;
         private double worstTradePct;
@@ -133,6 +135,10 @@ public final class MartingaleBacktester {
         private final List<EquityPoint> equity = new ArrayList<>();
         private long lastBucket = Long.MIN_VALUE;
         private int fundingCursor;
+        /** 本段窗口内真实资金费结算点数量（0 = 没有真实数据，走合成费率回退）。 */
+        private int fundingPoints;
+        /** true = 窗口内没有真实费率，资金费由 params.fundingPer8hPct 合成。 */
+        private boolean syntheticFunding = true;
 
         // 入场指标（EMA_CROSS / BREAKOUT）
         private double emaFast = Double.NaN;
@@ -170,6 +176,14 @@ public final class MartingaleBacktester {
 
         private List<FundingPoint> resolveFundings(EngineState s) {
             if (!cfg.fundings().isEmpty()) {
+                syntheticFunding = false;
+                long from = bars.isEmpty() ? Long.MIN_VALUE : bars.get(0).tsMs();
+                long to = bars.isEmpty() ? Long.MAX_VALUE : bars.get(bars.size() - 1).tsMs();
+                for (FundingPoint point : cfg.fundings()) {
+                    if (point.tsMs() >= from && point.tsMs() <= to) {
+                        fundingPoints++;
+                    }
+                }
                 return cfg.fundings();
             }
             double rate = p.fundingPer8hPct() / 100d;
@@ -275,14 +289,52 @@ public final class MartingaleBacktester {
             return isLong ? crossUp && bar.close() > emaTrend : crossDown && bar.close() < emaTrend;
         }
 
+        /**
+         * 把"目标名义"换成"能下的数量"：有合约规格就按面值换算张数、按 lotSz 向上取整、不足最小张数返回 0；
+         * 没有规格（纯理论回放）就退回连续数量。
+         */
+        private double qtyFor(double notional, double px) {
+            if (!(notional > 0d) || !(px > 0d)) {
+                return 0d;
+            }
+            ContractSpec spec = cfg.contract();
+            if (spec == null || !spec.usable()) {
+                return notional / px;
+            }
+            double raw = notional / (px * spec.ctVal());
+            if (raw < spec.minLots()) {
+                return 0d;
+            }
+            double lot = spec.lot();
+            // 1e-9 的容差：raw/lot 恰好是整数时别被浮点误差顶到上一层
+            double contracts = Math.ceil(raw / lot - 1e-9) * lot;
+            if (contracts < spec.minLots()) {
+                contracts = spec.minLots();
+            }
+            return contracts * spec.ctVal();
+        }
+
+        /** 数量 → 张数（档位表按张数查 MMR）。 */
+        private double contractsOf(double q) {
+            ContractSpec spec = cfg.contract();
+            return spec != null && spec.usable() ? q / spec.ctVal() : q;
+        }
+
         /** 当根 bar 的滑点（小数）：按振幅缩放，平静 bar 给一半、剧烈 bar 最多 5 倍。 */
         private double slipOf(PriceBar bar) {
             return ShadowMath.slippageBps(p.slippageBps(), bar.high(), bar.low(), bar.open()) / 10_000d;
         }
 
         private void openFirst(double px, PriceBar bar) {
+            double entryQty = qtyFor(notionalFor(p, 1), px);
+            if (!(entryQty > 0d)) {
+                // 目标名义买不到最小一手：本 bar 不开仓。服务层提交前已按最小名义过滤过币，
+                // 这里只是引擎侧的兜底（防止 0.001U 也能成交的"幽灵成交"）。
+                unfillableEntries++;
+                return;
+            }
             layers = 1;
-            qty = notionalFor(p, 1) / px;
+            qty = entryQty;
             costNotional = qty * px;
             marginUsed = costNotional / p.leverage();
             peakMarginUsed = Math.max(peakMarginUsed, marginUsed);
@@ -304,7 +356,7 @@ public final class MartingaleBacktester {
             }
 
             // 1) 强平
-            double liqPx = liqPrice(isLong, avgEntry, qty, marginUsed, cfg.maintenanceMarginRate());
+            double liqPx = liqPrice(isLong, avgEntry, qty, marginUsed, cfg.mmrFor(contractsOf(qty)));
             boolean liquidated = liqPx > 0 && (isLong ? bar.low() <= liqPx : bar.high() >= liqPx);
 
             // 2) 止损
@@ -319,11 +371,12 @@ public final class MartingaleBacktester {
                 if (hit) {
                     double fillPx = isLong ? Math.min(trigger, bar.open()) : Math.max(trigger, bar.open());
                     double addNotional = notionalFor(p, layers + 1);
-                    double addMargin = addNotional / p.leverage();
+                    // 按合约规格取整：不是"想加多少名义就加多少"，而是整手数；不足一手这一层不开
+                    double addQty = qtyFor(addNotional, fillPx);
+                    double addMargin = addQty > 0d ? addQty * fillPx / p.leverage() : Double.MAX_VALUE;
                     // 资金闸门：账户权益吃不下这一层就不开。没有它，回测能加到 8 层、峰值占用 3000U，
                     // 而推荐出去的资金只有 100U —— 影子/实盘根本开不出来。
-                    if (ShadowMath.allowsLayer(p.accountCapitalUsd(), realized, marginUsed, addMargin)) {
-                        double addQty = addNotional / fillPx;
+                    if (addQty > 0d && ShadowMath.allowsLayer(p.accountCapitalUsd(), realized, marginUsed, addMargin)) {
                         double newQty = qty + addQty;
                         double newCost = costNotional + addQty * fillPx;
                         avgEntry = newCost / newQty;
@@ -436,7 +489,8 @@ public final class MartingaleBacktester {
 
             BacktestMetrics metrics = new BacktestMetrics(round2(returnPct), round2(segmentRealized), round2(maxDd),
                     round2(calmar), round2(sharpe), round2(winRate), profitFactor, tradeCount, liquidations,
-                    round2(avgHoldHours), round2(worstTradePct), maxConsecutiveLosses);
+                    round2(avgHoldHours), round2(worstTradePct), maxConsecutiveLosses,
+                    fundingPoints, syntheticFunding);
 
             List<BacktestTrade> kept = trades.size() <= MAX_STORED_TRADES ? List.copyOf(trades)
                     : List.copyOf(trades.subList(trades.size() - MAX_STORED_TRADES, trades.size()));

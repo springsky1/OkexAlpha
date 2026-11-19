@@ -21,9 +21,18 @@ import com.okexalpha.domain.Bar;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.error.ConflictException;
 import com.okexalpha.error.NotFoundException;
+import com.okexalpha.domain.FundingRateRow;
+import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.repository.BacktestRepository;
+import com.okexalpha.repository.FundingRateRepository;
+import com.okexalpha.repository.MinOrderRepository;
+import com.okexalpha.repository.PositionTierRepository;
 import com.okexalpha.strategy.engine.BacktestMetrics;
 import com.okexalpha.strategy.engine.BacktestOutcome;
+import com.okexalpha.strategy.engine.ContractSpec;
+import com.okexalpha.strategy.engine.EngineConfig;
+import com.okexalpha.strategy.engine.FundingPoint;
+import com.okexalpha.strategy.engine.MarginTier;
 import com.okexalpha.strategy.engine.MartingaleBacktester;
 import com.okexalpha.strategy.engine.ParamRanges;
 import com.okexalpha.strategy.engine.ParamSampler;
@@ -83,14 +92,22 @@ public class BacktestService {
     private final ObjectMapper objectMapper;
     private final OkxProperties properties;
     private final AsyncTaskExecutor executor;
+    private final FundingRateRepository fundingRepository;
+    private final MinOrderRepository minOrderRepository;
+    private final PositionTierRepository positionTierRepository;
 
     public BacktestService(BacktestRepository repository, BacktestSeriesLoader loader, ObjectMapper objectMapper,
-            OkxProperties properties, @Qualifier("strategyBacktestExecutor") AsyncTaskExecutor executor) {
+            OkxProperties properties, @Qualifier("strategyBacktestExecutor") AsyncTaskExecutor executor,
+            FundingRateRepository fundingRepository, MinOrderRepository minOrderRepository,
+            PositionTierRepository positionTierRepository) {
         this.repository = repository;
         this.loader = loader;
         this.objectMapper = objectMapper;
         this.properties = properties;
         this.executor = executor;
+        this.fundingRepository = fundingRepository;
+        this.minOrderRepository = minOrderRepository;
+        this.positionTierRepository = positionTierRepository;
     }
 
     // ------------------------------------------------------------------ 提交
@@ -206,6 +223,10 @@ public class BacktestService {
         requestMap.put("topN", topN);
         requestMap.put("marginUsd", marginUsd);
         requestMap.put("accountCapitalUsd", accountCapitalUsd);
+        // 共享账户按币数分摊：每个币的加仓闸门只看自己分到的那一份，否则 N 个币各按全额权益判断，
+        // 加起来的敞口就是账户的 N 倍（这是旧口径下 500 币批次"必爆"的根因之一）。
+        double perCoinBudgetUsd = accountCapitalUsd / Math.max(1, coins.size());
+        requestMap.put("perCoinBudgetUsd", round2(perCoinBudgetUsd));
         requestMap.put("maxHoldHours", maxHoldHours);
         requestMap.put("fundingPer8hPct", fundingPct);
         requestMap.put("feeTaker", properties.strategy().trading().feeTaker());
@@ -218,8 +239,8 @@ public class BacktestService {
             requestMap.put("rangeTruncated", rangeTruncated);
         }
 
-        return new Plan(bar, startMs, endMs, cutMs, marginUsd, accountCapitalUsd, topN, coins, combos, requestMap,
-                request.label(), request.strategyId());
+        return new Plan(bar, startMs, endMs, cutMs, marginUsd, accountCapitalUsd, perCoinBudgetUsd, topN, coins, combos,
+                requestMap, request.label(), request.strategyId());
     }
 
     /** 把自定义范围转成可 JSON 化的 map（写进 requestJson，便于日后对照复现）。 */
@@ -260,6 +281,8 @@ public class BacktestService {
                 totals[i] = new Aggregate();
             }
             AtomicInteger coinDone = new AtomicInteger();
+            // 首层名义够不到最小一手而被跳过的「币×组合」评估数：> 0 说明这批参数的资金假设与真实下单量脱节
+            AtomicInteger untradable = new AtomicInteger();
             // 按波次提交：每个币的 1m 序列要常驻内存，600 个币一次性并发会把堆打爆，
             // 也会顶穿 executor 队列。波大小 = 回测线程数，行为与线程池直接跑等价。
             int wave = Math.max(1, properties.strategy().backtest().threads());
@@ -268,7 +291,7 @@ public class BacktestService {
                 List<CompletableFuture<Void>> futures = new ArrayList<>(wave);
                 for (String instId : coins.subList(from, Math.min(coins.size(), from + wave))) {
                     futures.add(CompletableFuture.runAsync(
-                            () -> coarsePass(runId, plan, instId, combos, totals, coinDone), executor));
+                            () -> coarsePass(runId, plan, instId, combos, totals, coinDone, untradable), executor));
                 }
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
                 if (canceled(runId)) {
@@ -280,8 +303,12 @@ public class BacktestService {
                 return;
             }
 
+            if (untradable.get() > 0) {
+                log.warn("backtest {} skipped {} coin×combo evaluation(s): 首层名义低于最小下单名义，"
+                        + "这类组合在影子/实盘同样开不出首仓", runId, untradable.get());
+            }
             List<Ranked> ranked = rank(combos, totals, plan.accountCapitalUsd());
-            int written = writeAggregates(runId, ranked);
+            int written = writeAggregates(runId, ranked, plan);
             log.info("backtest {} coarse done: {} combo(s) ranked, {} written", runId, ranked.size(), written);
 
             if (canceled(runId)) {
@@ -305,7 +332,7 @@ public class BacktestService {
 
     /** 单个币的粗筛：序列只读一次，样本内/样本外各跑一遍。 */
     private void coarsePass(long runId, Plan plan, String instId, List<StrategyParams> combos, Aggregate[] totals,
-            AtomicInteger coinDone) {
+            AtomicInteger coinDone, AtomicInteger untradable) {
         if (canceled(runId)) {
             return;
         }
@@ -322,16 +349,30 @@ public class BacktestService {
             // 同一段的买入持有基准只算一次：策略与基准都按同一杠杆曝险比较，基准不计手续费/资金费
             double isBenchPct = priceReturnPct(inSample);
             double oosBenchPct = priceReturnPct(outOfSample);
+            // 每币只构造一次执行假设：真实资金费序列 + 合约规格（整手取整）；档位表未同步时引擎回退兜底 MMR
+            CoinCtx ctx = coinCtx(instId, plan);
+            EngineConfig cfg = ctx.config();
+            int runnable = 0;
             for (int i = 0; i < n; i++) {
-                StrategyParams params = combos.get(i);
+                StrategyParams params = ctx.params(combos.get(i));
+                if (!ctx.fillable(params)) {
+                    // 首层名义够不到最小一手：这个组合在该币上根本开不出来，不能算进样本
+                    untradable.incrementAndGet();
+                    continue;
+                }
+                runnable++;
                 if (inSample.size() >= 2) {
-                    local[i].addInSample(MartingaleBacktester.run(inSample, params).metrics(), plan.marginUsd(),
+                    local[i].addInSample(MartingaleBacktester.run(inSample, params, cfg).metrics(), plan.marginUsd(),
                             isBenchPct, params.leverage());
                 }
                 if (outOfSample.size() >= 2) {
-                    local[i].addOutOfSample(MartingaleBacktester.run(outOfSample, params).metrics(),
+                    local[i].addOutOfSample(MartingaleBacktester.run(outOfSample, params, cfg).metrics(),
                             plan.marginUsd(), oosBenchPct, params.leverage());
                 }
+            }
+            if (runnable == 0) {
+                log.warn("backtest coin {} untradable: 最小名义 {} > 首层名义（保证金 {} × 杠杆），该币所有组合都开不出首仓",
+                        instId, ctx.minNotionalUsd(), plan.marginUsd());
             }
         } catch (RuntimeException ex) {
             log.warn("backtest coin {} skipped: {}", instId, ex.toString());
@@ -349,6 +390,78 @@ public class BacktestService {
     }
 
     /** 一段行情的买入持有收益率（%，首根收盘 → 末根收盘）。样本不足 2 根返回 0。 */
+    /**
+     * 构造单币执行上下文（A1/A3 接线）：合约规格来自 okx_min_order 快照，资金费序列来自 okx_funding_rate。
+     *
+     * <p>资金费：窗口内没有真实结算点时返回空列表，引擎自动回退「按 params.fundingPer8hPct 合成 8h 结算点」，
+     * 结果页据此标 funding_fallback —— 不再出现"库里有真实费率却全用常量"的白跑。</p>
+     */
+    private CoinCtx coinCtx(String instId, Plan plan) {
+        MinOrderRow row = null;
+        try {
+            row = minOrderRepository.findById(instId);
+        } catch (RuntimeException ex) {
+            log.warn("min-order lookup failed for {}: {}", instId, ex.toString());
+        }
+        ContractSpec contract = null;
+        if (row != null && row.ctVal() != null && row.ctVal() > 0d) {
+            contract = new ContractSpec(row.ctVal(), row.lotSz() == null ? 1d : row.lotSz(),
+                    row.minSz() == null ? 0d : row.minSz());
+        }
+        return new CoinCtx(contract, loadFundings(instId, plan.startMs(), plan.endMs()), loadTiers(instId),
+                row == null ? null : row.minNotionalUsd(), plan.perCoinBudgetUsd());
+    }
+
+    /**
+     * 该合约的仓位档位表（按张数升序）；未同步过档位数据时返回空列表，引擎回退 {@code DEFAULT_MMR}。
+     *
+     * <p>档位数据来自 OKX {@code /api/v5/public/position-tiers}，靠 {@code PositionTierService} 定时或手动
+     * {@code POST /api/v1/sync/position-tiers/run} 落库。库里没有数据时不会编造档位 —— 回退值会如实体现在
+     * 回放的强平价上（比真实分档更宽松，属已知乐观偏置）。</p>
+     */
+    private List<MarginTier> loadTiers(String instId) {
+        try {
+            String family = instId.endsWith("-SWAP") ? instId.substring(0, instId.length() - 5) : instId;
+            List<PositionTierRepository.TierRow> rows = positionTierRepository.findByFamily(family);
+            if (rows == null || rows.isEmpty()) {
+                return List.of();
+            }
+            List<MarginTier> tiers = new ArrayList<>(rows.size());
+            for (PositionTierRepository.TierRow row : rows) {
+                if (row.mmr() == null || !(row.mmr() > 0d) || row.mmr() >= 1d) {
+                    continue;
+                }
+                tiers.add(new MarginTier(row.minSz() == null ? 0d : row.minSz(),
+                        row.maxSz() == null ? 0d : row.maxSz(), row.mmr()));
+            }
+            return tiers;
+        } catch (RuntimeException ex) {
+            log.warn("position-tier lookup failed for {}: {}", instId, ex.toString());
+            return List.of();
+        }
+    }
+
+    /** 窗口内的真实资金费结算点（升序）；异常/无数据时返回空列表，由引擎回退合成费率。 */
+    private List<FundingPoint> loadFundings(String instId, long startMs, long endMs) {
+        try {
+            List<FundingRateRow> rows = fundingRepository.query(instId, startMs, endMs, 20_000, false);
+            if (rows == null || rows.isEmpty()) {
+                return List.of();
+            }
+            List<FundingPoint> points = new ArrayList<>(rows.size());
+            for (FundingRateRow row : rows) {
+                Double rate = row.realizedRate() != null ? row.realizedRate() : row.fundingRate();
+                if (rate != null && row.fundingTimeMs() > 0L) {
+                    points.add(new FundingPoint(row.fundingTimeMs(), rate));
+                }
+            }
+            return points;
+        } catch (RuntimeException ex) {
+            log.warn("funding lookup failed for {}: {}", instId, ex.toString());
+            return List.of();
+        }
+    }
+
     private static double priceReturnPct(List<PriceBar> bars) {
         if (bars == null || bars.size() < 2) {
             return 0d;
@@ -400,15 +513,20 @@ public class BacktestService {
     }
 
     /** 全部排名结果一次落库（不再截断）：批量 INSERT，几千行也只是几次 round-trip。 */
-    private int writeAggregates(long runId, List<Ranked> ranked) {
+    private int writeAggregates(long runId, List<Ranked> ranked, Plan plan) {
         List<BacktestRepository.ResultInsert> rows = new ArrayList<>(ranked.size());
         int rank = 0;
         for (Ranked item : ranked) {
             rank++;
             Summary s = item.summary();
-            rows.add(new BacktestRepository.ResultInsert(item.params().key(),
-                    objectMapper.writeValueAsString(item.params()), null, "ALL",
-                    objectMapper.writeValueAsString(metricsJson(s)), s.coins(), s.inSampleTrades(), s.winRate(),
+            // 落库参数必须是「模拟时真正用的那份」：引擎按币分摊权益（A4）跑，
+            // 这里若照抄批次级总额，promote 会拿一个从未参与计算的值去配资金。
+            StrategyParams stored = plan.perCoinBudgetUsd() > 0d
+                    ? item.params().withAccountCapital(plan.perCoinBudgetUsd())
+                    : item.params();
+            rows.add(new BacktestRepository.ResultInsert(stored.key(),
+                    objectMapper.writeValueAsString(stored), null, "ALL",
+                    objectMapper.writeValueAsString(metricsJson(s, plan)), s.coins(), s.inSampleTrades(), s.winRate(),
                     round2(s.netPnl()), round2(s.meanInSampleReturnPct()), round2(s.meanInSampleDrawdownPct()),
                     round2(s.meanInSampleSharpe()), s.liquidations(), round2(s.meanOutOfSampleReturnPct()),
                     s.verdict(), rank));
@@ -417,7 +535,7 @@ public class BacktestService {
         return rows.size();
     }
 
-    private Map<String, Object> metricsJson(Summary s) {
+    private Map<String, Object> metricsJson(Summary s, Plan plan) {
         Map<String, Object> metrics = new LinkedHashMap<>();
         metrics.put("score", round2(s.score()));
         metrics.put("coinWinRatePct", round2(s.coinWinRatePct()));
@@ -448,7 +566,11 @@ public class BacktestService {
         // 共享账户：各币峰值保证金之和 vs 账户权益 × 95%（同时满仓的上界，保守）
         Map<String, Object> portfolio = new LinkedHashMap<>();
         portfolio.put("peakMarginUsd", round2(s.portfolioPeakMarginUsd()));
-        portfolio.put("note", "各币峰值已用保证金之和（同时满仓上界），需 <= 账户权益 × 95% 才够格上影子");
+        // 两个口径都要留在证据里：账户总额 = 判定闸门的分母；每币预算 = 引擎 allowsLayer 的入参
+        portfolio.put("accountCapitalUsd", round2(plan.accountCapitalUsd()));
+        portfolio.put("perCoinBudgetUsd", round2(plan.perCoinBudgetUsd()));
+        portfolio.put("note", "各币峰值已用保证金之和（同时满仓上界），需 <= 账户权益 × 95% 才够格上影子；"
+                + "每币预算 = 账户权益 / 币数，是单币加仓闸门的分母");
         metrics.put("portfolio", portfolio);
         metrics.put("scoreFormula", "score = 0.6*ISexcess + 0.4*OOSexcess - 0.3*ISdd");
         metrics.put("verdictRule",
@@ -472,14 +594,19 @@ public class BacktestService {
                 bestResultId = aggregateId(runId, item.params().key());
             }
             for (String instId : plan.coins()) {
+                CoinCtx ctx = coinCtx(instId, plan);
+                StrategyParams params = ctx.params(item.params());
+                if (!ctx.fillable(params)) {
+                    continue;
+                }
                 List<PriceBar> bars = loader.load(instId, plan.bar(), plan.startMs(), plan.endMs());
                 if (bars.size() < 2) {
                     continue;
                 }
-                BacktestOutcome out = MartingaleBacktester.run(bars, item.params());
+                BacktestOutcome out = MartingaleBacktester.run(bars, params, ctx.config());
                 BacktestMetrics m = out.metrics();
                 long resultId = repository.insertResult(runId, new BacktestRepository.ResultInsert(
-                        item.params().key(), objectMapper.writeValueAsString(item.params()), instId, "COIN",
+                        params.key(), objectMapper.writeValueAsString(params), instId, "COIN",
                         objectMapper.writeValueAsString(Map.of("metrics", m)), 1, m.trades(), m.winRate(),
                         // net_pnl 是美元列：直接用引擎的已实现盈亏，不再用 returnPct 反推
                         // （F6 之后 returnPct 的分母是峰值已用保证金，反推会随层数失真）。
@@ -713,8 +840,33 @@ public class BacktestService {
     // ---------------------------------------------------------------- 值类型
 
     private record Plan(String bar, long startMs, long endMs, long cutMs, double marginUsd, double accountCapitalUsd,
-            int topN, List<String> coins, List<StrategyParams> combos, Map<String, Object> request, String label,
-            Long strategyId) {
+            double perCoinBudgetUsd, int topN, List<String> coins, List<StrategyParams> combos,
+            Map<String, Object> request, String label, Long strategyId) {
+    }
+
+    /**
+     * 单币回放上下文：合约规格（按整手取整）、真实资金费序列、档位表（可空）、最小名义（可开性预检）、
+     * 该币分到的权益预算。
+     */
+    private record CoinCtx(ContractSpec contract, List<FundingPoint> fundings, List<MarginTier> tiers,
+            Double minNotionalUsd, double budgetUsd) {
+
+        EngineConfig config() {
+            EngineConfig cfg = EngineConfig.standard().withContract(contract).withFundings(fundings);
+            return tiers.isEmpty() ? cfg : cfg.withMarginTiers(tiers);
+        }
+
+        StrategyParams params(StrategyParams base) {
+            return base.withAccountCapital(budgetUsd);
+        }
+
+        /** 首层名义（保证金 × 杠杆）都够不到平台最小名义时，这个组合在该币上根本开不出首仓。 */
+        boolean fillable(StrategyParams params) {
+            if (minNotionalUsd == null || !(minNotionalUsd > 0d)) {
+                return true;
+            }
+            return params.initialMarginUsd() * params.leverage() >= minNotionalUsd;
+        }
     }
 
     /** 跨币聚合（样本内 + 样本外）。 */

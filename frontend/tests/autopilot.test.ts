@@ -5,6 +5,7 @@ import {
   AP_DEFAULTS,
   AP_INTERVALS,
   apBuildPayload,
+  apOrderDesc,
   apClockValid,
   apDetailLines,
   apErrText,
@@ -328,6 +329,11 @@ describe('开单类型 NONE / SHADOW / REAL / BOTH', () => {
       expect(built.payload.autoShadow).toBe(true)
       expect(built.payload.autoReal).toBe(true)
     }
+  })
+
+  it('真实单文案点明「最小张数探针」，双轨名义差异属预期（B1 口径）', () => {
+    expect(apOrderDesc('REAL')).toContain('最小张数')
+    expect(apOrderDesc('BOTH')).toContain('名义')
   })
 
   it('选真实单但门禁未放行时保存前就报错', () => {

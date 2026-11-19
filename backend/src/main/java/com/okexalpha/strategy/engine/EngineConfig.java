@@ -10,15 +10,19 @@ import java.util.List;
  * @param fillMode               成交时点：NEXT_OPEN（默认）/ SIGNAL_CLOSE
  * @param entryRule              首仓入场规则
  * @param entryLookback          BREAKOUT 的回看根数
- * @param maintenanceMarginRate  维持保证金率（逐仓强平价用；分档数据到位后按仓位取真实值）
+ * @param maintenanceMarginRate  维持保证金率兜底值（分档表未命中时用）
  * @param fundings               真实资金费结算序列（按时间升序）；空 = 用 params 的常量费率合成 8h 结算点
+ * @param contract               合约规格（面值/最小变动张数/最小张数）；null = 不做取整（纯理论回放）
+ * @param marginTiers            仓位档位表（按张数区间取 MMR）；空 = 全局用 maintenanceMarginRate
  */
 public record EngineConfig(
         FillMode fillMode,
         EntryRule entryRule,
         int entryLookback,
         double maintenanceMarginRate,
-        List<FundingPoint> fundings) {
+        List<FundingPoint> fundings,
+        ContractSpec contract,
+        List<MarginTier> marginTiers) {
 
     public static final double DEFAULT_MMR = 0.005d;
     public static final int DEFAULT_LOOKBACK = 20;
@@ -31,6 +35,13 @@ public record EngineConfig(
                 ? DEFAULT_MMR
                 : maintenanceMarginRate;
         fundings = fundings == null ? List.of() : List.copyOf(fundings);
+        marginTiers = marginTiers == null ? List.of() : List.copyOf(marginTiers);
+    }
+
+    /** 兼容老调用点（无合约规格、无档位表）。 */
+    public EngineConfig(FillMode fillMode, EntryRule entryRule, int entryLookback, double maintenanceMarginRate,
+            List<FundingPoint> fundings) {
+        this(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, null, List.of());
     }
 
     /** NEXT_OPEN + ALWAYS_IN + 0.5% MMR + 合成资金费：与旧实现的对照基线。 */
@@ -39,23 +50,50 @@ public record EngineConfig(
     }
 
     public EngineConfig withFillMode(FillMode mode) {
-        return new EngineConfig(mode, entryRule, entryLookback, maintenanceMarginRate, fundings);
+        return new EngineConfig(mode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers);
     }
 
     public EngineConfig withEntryRule(EntryRule rule) {
-        return new EngineConfig(fillMode, rule, entryLookback, maintenanceMarginRate, fundings);
+        return new EngineConfig(fillMode, rule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers);
     }
 
     public EngineConfig withEntryLookback(int lookback) {
-        return new EngineConfig(fillMode, entryRule, lookback, maintenanceMarginRate, fundings);
+        return new EngineConfig(fillMode, entryRule, lookback, maintenanceMarginRate, fundings, contract, marginTiers);
     }
 
     public EngineConfig withMaintenanceMarginRate(double mmr) {
-        return new EngineConfig(fillMode, entryRule, entryLookback, mmr, fundings);
+        return new EngineConfig(fillMode, entryRule, entryLookback, mmr, fundings, contract, marginTiers);
     }
 
     public EngineConfig withFundings(List<FundingPoint> points) {
-        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, points);
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, points, contract, marginTiers);
+    }
+
+    public EngineConfig withContract(ContractSpec spec) {
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, spec, marginTiers);
+    }
+
+    public EngineConfig withMarginTiers(List<MarginTier> tiers) {
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, tiers);
+    }
+
+    /**
+     * 按当前持仓张数取维持保证金率：命中档位表用该档 MMR，否则回退兜底值。
+     *
+     * <p>档位表来自 OKX {@code /api/v5/public/position-tiers}，同一合约的 MMR 随持仓变大而上升，
+     * 用固定 0.5% 会把大仓位的强平价算得过于宽松（该爆仓的时候回测还在扛）。</p>
+     */
+    public double mmrFor(double contracts) {
+        if (marginTiers.isEmpty() || !(contracts > 0d)) {
+            return maintenanceMarginRate;
+        }
+        for (MarginTier tier : marginTiers) {
+            if (tier.covers(contracts)) {
+                return tier.mmr();
+            }
+        }
+        // 超过最高档：用最高档的 MMR（不会因为"没档位"退回宽松值）
+        return marginTiers.get(marginTiers.size() - 1).mmr();
     }
 
     /**

@@ -108,4 +108,18 @@ public record StrategyParams(
                 layerStepPct * factor, layerScale, takeProfitPct * factor, stopLoss,
                 maxHoldHours, feeTaker, feeMaker, fundingPer8hPct, slippageBps, accountCapitalUsd);
     }
+
+    /**
+     * 换一份可动用权益（同一组合按币数分摊共享账户时用）。
+     *
+     * <p>组合回测里所有币共用同一个账户，单个币的加仓闸门必须按"自己分到的那一份"算，
+     * 否则每个币都按全额权益判断，加起来的敞口就是账户的 N 倍。</p>
+     */
+    public StrategyParams withAccountCapital(double capitalUsd) {
+        if (!(capitalUsd > 0d) || !Double.isFinite(capitalUsd)) {
+            throw new IllegalArgumentException("accountCapitalUsd must be a positive finite number: " + capitalUsd);
+        }
+        return new StrategyParams(side, initialMarginUsd, leverage, maxLayers, layerStepPct, layerScale,
+                takeProfitPct, stopLossPct, maxHoldHours, feeTaker, feeMaker, fundingPer8hPct, slippageBps, capitalUsd);
+    }
 }

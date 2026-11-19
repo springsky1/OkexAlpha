@@ -40,6 +40,7 @@ public class OkxApiClient {
     public static final String PATH_TAKER_VOLUME_CONTRACT = "/api/v5/rubik/stat/taker-volume-contract";
     public static final String PATH_TICKERS = "/api/v5/market/tickers";
     public static final String PATH_MARK_PRICE = "/api/v5/public/mark-price";
+    public static final String PATH_POSITION_TIERS = "/api/v5/public/position-tiers";
 
     private final OkxProperties properties;
     private final HttpTransport transport;
@@ -177,6 +178,27 @@ public class OkxApiClient {
             query.put("instFamily", instFamily);
         }
         return elements(fetchData(PATH_MARK_PRICE, null, query));
+    }
+
+    // ---------------------------------------------------------------- position tiers
+
+    /**
+     * 仓位档位（阶梯维持保证金率 / 最高杠杆）。
+     *
+     * <p>2026-11-19 实测：返回的 data 是「每档一行」的扁平数组（tier 为 1 起的档号），
+     * 不是 `[{instFamily, tier:[...]}]` 的嵌套形态；两者解析在 PositionTierService 里兼容。</p>
+     *
+     * @param instType   SWAP
+     * @param instFamily 不带结算货币后缀的品种族，如 BTC-USDT
+     */
+    public List<JsonNode> getPositionTiers(String instType, String instFamily) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("instType", instType);
+        if (instFamily != null && !instFamily.isBlank()) {
+            query.put("instFamily", instFamily);
+        }
+        query.put("tdMode", "cross");
+        return elements(fetchData(PATH_POSITION_TIERS, instFamily, query));
     }
 
     // ---------------------------------------------------------------- core

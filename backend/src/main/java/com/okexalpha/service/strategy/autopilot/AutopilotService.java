@@ -514,6 +514,10 @@ public class AutopilotService {
     /**
      * 自动真实开仓：只开首层（最低可开张数），任一条闸门失败即整批跳过。
      *
+     * <p>B1 口径：真实单是<b>探针单</b> —— 名义 = minSz × 一张面值（BTC 约 7U），而影子按目标名义
+     * （保证金 × 杠杆）下单，两者名义天然差一到两个数量级。双轨比对因此只看方向、价格与时机，
+     * 数量差异记 informational，不作为降级依据（要按名义对齐，得先有真实侧加仓/止盈闭环）。</p>
+     *
      * @return 实际下单笔数
      */
     private int placeRealOrders(long strategyId, int maxOrders, Map<String, Object> detail) {

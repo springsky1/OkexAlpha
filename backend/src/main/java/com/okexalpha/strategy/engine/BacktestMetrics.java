@@ -15,6 +15,8 @@ package com.okexalpha.strategy.engine;
  * @param avgHoldHours    平均持仓小时数
  * @param worstTradePct   最差单笔收益率（%，负数）
  * @param maxConsecutiveLosses 最长连续亏损笔数
+ * @param fundingPoints   本段窗口内的真实资金费结算点数量（数据来自 okx_funding_rate）
+ * @param syntheticFunding true = 窗口内没有真实费率，资金费按 params.fundingPer8hPct 合成（结果偏乐观/偏悲观都无从判断）
  */
 public record BacktestMetrics(
         double returnPct,
@@ -28,9 +30,11 @@ public record BacktestMetrics(
         int liquidations,
         double avgHoldHours,
         double worstTradePct,
-        int maxConsecutiveLosses) {
+        int maxConsecutiveLosses,
+        int fundingPoints,
+        boolean syntheticFunding) {
 
     public static BacktestMetrics empty() {
-        return new BacktestMetrics(0d, 0d, 0d, 0d, 0d, 0d, null, 0, 0, 0d, 0d, 0);
+        return new BacktestMetrics(0d, 0d, 0d, 0d, 0d, 0d, null, 0, 0, 0d, 0d, 0, 0, true);
     }
 }
