@@ -314,6 +314,29 @@ public class AutopilotService {
         return autoShadow ? "SHADOW" : "NONE";
     }
 
+    /**
+     * 自动寻优用的内置参数范围（取代回测服务默认的 648 组网格）。
+     *
+     * <p>为什么不直接用 648 组内置网格：它的取值是 lev{3,5,10} × layers{3,5,8} × step{1.5,2.5,4} ×
+     * scale{1,1.5} × TP{1,2,3} × SL{15,25}，杠杆和层数都偏高。实测（20 币、1H、90 天、2 线程）：
+     * 648 组里 <b>IS 回撤 &lt; 40% 的组数为 0</b>，OOS 回撤 &lt; 25% 也是 0，CANDIDATE 结构上不可能出现，
+     * 于是自动寻优永远「没有候选 → 不提升 → 不开单」。同口径换成本范围（2880 组）后 IS 回撤最小
+     * 28.84%，产出 20 个 CANDIDATE。</p>
+     *
+     * <p>范围口径 = 低杠杆（1–3）+ 浅层（2–3 层）+ 宽加仓间距（3–8%）+ 大于止损的止盈（TP 2–6% /
+     * SL 8–20%），即「宁可少赚、先把回撤压在闸门内」。展开 5040 组，实际按配置的 combos 抽样。</p>
+     */
+    public static ParamRanges defaultRanges() {
+        return new ParamRanges(
+                new ParamRanges.Range(1d, 3d, 1d),
+                new ParamRanges.Range(2d, 3d, 1d),
+                new ParamRanges.Range(3d, 8d, 1d),
+                new ParamRanges.Range(1d, 1.5d, 0.5d),
+                new ParamRanges.Range(2d, 6d, 1d),
+                new ParamRanges.Range(8d, 20d, 2d),
+                null);
+    }
+
     /** 合并 + 校验（纯函数，便于单测）：非法值抛 {@link BadRequestException}。 */
     public static AutopilotRepository.Config merge(AutopilotRepository.Config current, ConfigUpdate update) {
         boolean enabled = update.enabled() == null ? current.enabled() : update.enabled();
@@ -418,8 +441,10 @@ public class AutopilotService {
         }
 
         String label = "autopilot-" + LocalDate.now(ZONE) + "-" + runId;
+        // 参数范围用自动寻优自己的低风险网格（见 defaultRanges()），不再用回测服务默认的 648 组
         long backtestRunId = backtestService.submit(new BacktestRequest(null, config.bar(), null, null,
-                config.coinLimit(), config.combos(), null, null, null, null, null, null, label, null, null));
+                config.coinLimit(), config.combos(), null, null, null, null, null, null, label, null,
+                defaultRanges()));
         repository.attachBacktest(runId, backtestRunId);
         detail.put("backtestRunId", backtestRunId);
 

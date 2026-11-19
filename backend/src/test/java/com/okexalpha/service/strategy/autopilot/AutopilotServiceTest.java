@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.repository.AutopilotRepository;
+import com.okexalpha.strategy.engine.ParamRanges;
+import com.okexalpha.strategy.engine.StrategyParams;
 
 /** 自动寻优的纯计算部分：到期时刻与配置合并校验（不连库、不起 Spring）。 */
 class AutopilotServiceTest {
@@ -219,6 +221,26 @@ class AutopilotServiceTest {
         assertThat(AutopilotService.withinSkipCooldown("FAILED", now - 1_000L, now)).isFalse();
         assertThat(AutopilotService.withinSkipCooldown("SKIPPED", null, now)).isFalse();
         assertThat(AutopilotService.withinSkipCooldown(null, now - 1_000L, now)).isFalse();
+    }
+
+    @Test
+    void defaultRangesAreLowLeverageAndShallow() {
+        ParamRanges ranges = AutopilotService.defaultRanges();
+        ranges.validate();
+        // 3 杠杆 × 2 层数 × 6 间隔 × 2 倍数 × 5 止盈 × 7 止损 × 2 方向 = 5040
+        assertThat(ranges.combos()).isEqualTo(5040);
+
+        StrategyParams base = new StrategyParams(StrategyParams.LONG, 100d, 3, 3, 4d, 1d, 2d, 20d, 48,
+                0.0005d, 0.0002d, 0.01d, 2d, 800d);
+        var grid = ranges.expand(base);
+        assertThat(grid).hasSize(5040);
+        assertThat(grid.stream().map(StrategyParams::key).distinct().count()).isEqualTo(5040);
+        // 反证内置 648 网格的结构问题：自动寻优的网格不允许出现 5 倍以上杠杆或 5 层以上加仓
+        assertThat(grid).allSatisfy(p -> {
+            assertThat(p.leverage()).isBetween(1, 3);
+            assertThat(p.maxLayers()).isBetween(2, 3);
+            assertThat(p.stopLossPct()).isBetween(8d, 20d);
+        });
     }
 
     @Test
