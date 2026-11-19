@@ -288,6 +288,32 @@ public class AutopilotService {
             String actor) {
     }
 
+    /** 开单类型（页面下拉）：NONE=仅回测、SHADOW=只开影子、REAL=只开真实、BOTH=影子和真实都开。 */
+    public static final java.util.List<String> ORDER_TYPES = java.util.List.of("NONE", "SHADOW", "REAL", "BOTH");
+
+    /** 开单类型 → {autoShadow, autoReal}；未知值抛 400。纯函数，页面与接口共用同一口径。 */
+    public static boolean[] orderTypeFlags(String orderType) {
+        String type = orderType == null ? "" : orderType.trim().toUpperCase(java.util.Locale.ROOT);
+        return switch (type) {
+            case "NONE" -> new boolean[] {false, false};
+            case "", "SHADOW" -> new boolean[] {true, false};
+            case "REAL" -> new boolean[] {false, true};
+            case "BOTH" -> new boolean[] {true, true};
+            default -> throw new BadRequestException("order_type 必须是 NONE/SHADOW/REAL/BOTH，收到：" + orderType);
+        };
+    }
+
+    /** 两个开关 → 开单类型（状态回显，与 {@link #orderTypeFlags(String)} 互逆）。 */
+    public static String orderTypeOf(boolean autoShadow, boolean autoReal) {
+        if (autoShadow && autoReal) {
+            return "BOTH";
+        }
+        if (autoReal) {
+            return "REAL";
+        }
+        return autoShadow ? "SHADOW" : "NONE";
+    }
+
     /** 合并 + 校验（纯函数，便于单测）：非法值抛 {@link BadRequestException}。 */
     public static AutopilotRepository.Config merge(AutopilotRepository.Config current, ConfigUpdate update) {
         boolean enabled = update.enabled() == null ? current.enabled() : update.enabled();
@@ -642,6 +668,7 @@ public class AutopilotService {
         out.put("autoPromote", config.autoPromote());
         out.put("autoShadow", config.autoShadow());
         out.put("autoReal", config.autoReal());
+        out.put("orderType", orderTypeOf(config.autoShadow(), config.autoReal()));
         out.put("maxRealOrders", config.maxRealOrders());
         out.put("updatedBy", config.updatedBy());
         out.put("updatedAt", config.updatedAt() == null ? null : config.updatedAt().toString());

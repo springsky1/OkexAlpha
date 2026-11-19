@@ -27,6 +27,7 @@ function formKey(config: AutopilotConfig): string {
     config.autoPromote,
     config.autoShadow,
     config.autoReal,
+    config.orderType,
     config.maxRealOrders
   ])
 }
@@ -123,7 +124,8 @@ export function createApSession(): ApSession {
 
   async function save(): Promise<boolean> {
     if (state.saving) return false
-    const built = apBuildPayload(state.config, 'web')
+    // 选真实单时把当前交易门禁一起交给校验，避免保存后才被后端拒绝
+    const built = apBuildPayload(state.config, 'web', state.status ? state.status.trading : undefined)
     if (!built.ok) {
       ui.toast(built.error, 'err')
       return false

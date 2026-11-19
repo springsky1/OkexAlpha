@@ -18,6 +18,42 @@ export const AP_LIMITS = {
   maxRealOrdersMax: 500
 }
 
+/* 开单类型：页面下拉是两个开关的唯一真源，口径与后端 AutopilotService.orderTypeFlags 一致。
+   NONE = 仅回测不开单；SHADOW = 只开影子单；REAL = 只开真实单；BOTH = 影子 + 真实（双轨）。 */
+export type ApOrderType = 'NONE' | 'SHADOW' | 'REAL' | 'BOTH'
+
+export const AP_ORDER_TYPES: { value: ApOrderType; label: string; desc: string }[] = [
+  { value: 'NONE', label: '仅回测（不开单）', desc: '只跑回测与候选筛选，不提升、不开任何单' },
+  { value: 'SHADOW', label: '只开影子单', desc: '提升候选后跑影子 tick，只记虚拟账本，不碰交易所' },
+  { value: 'REAL', label: '只开真实单', desc: '提升候选后下真实首层单；要求 REAL 模式 + 门禁放行' },
+  { value: 'BOTH', label: '影子 + 真实（双轨）', desc: '影子账本与真实首层单同时下，便于逐笔比对偏差' }
+]
+
+export function apOrderTypeOf(autoShadow: boolean, autoReal: boolean): ApOrderType {
+  if (autoShadow && autoReal) return 'BOTH'
+  if (autoReal) return 'REAL'
+  return autoShadow ? 'SHADOW' : 'NONE'
+}
+
+export function apOrderFlags(type: ApOrderType | string): { autoShadow: boolean; autoReal: boolean } {
+  switch (String(type || '').toUpperCase()) {
+    case 'NONE': return { autoShadow: false, autoReal: false }
+    case 'REAL': return { autoShadow: false, autoReal: true }
+    case 'BOTH': return { autoShadow: true, autoReal: true }
+    default: return { autoShadow: true, autoReal: false }
+  }
+}
+
+export function apOrderLabel(type: ApOrderType | string): string {
+  const hit = AP_ORDER_TYPES.find((t) => t.value === String(type || '').toUpperCase())
+  return hit ? hit.label : '只开影子单'
+}
+
+export function apOrderDesc(type: ApOrderType | string): string {
+  const hit = AP_ORDER_TYPES.find((t) => t.value === String(type || '').toUpperCase())
+  return hit ? hit.desc : ''
+}
+
 /* 回测耗时预估的标定值（2026-11-19 生产机实测，线程 2，1m，90 天窗口，648 组组合）：
    run 896：6 币 = 18.92s；run 897：24 币 = 46.93s；run 899：543 币（全市场）= 1196.1s。
    以 run 899 为准的边际成本 = (1196.1 − 10) / 543 ≈ 2.19s/币，取 2.4s/币（约 10% 安全垫）；
@@ -64,6 +100,8 @@ export interface AutopilotConfig {
   autoPromote: boolean
   autoShadow: boolean
   autoReal: boolean
+  /* 开单类型（派生自上面两个开关，也是页面下拉的绑定值） */
+  orderType: ApOrderType
   maxRealOrders: number
   updatedBy?: string | null
   updatedAt?: string | null
@@ -122,6 +160,7 @@ export interface AutopilotPayload {
   autoPromote: boolean
   autoShadow: boolean
   autoReal: boolean
+  orderType: ApOrderType
   maxRealOrders: number
   actor: string
 }
@@ -139,6 +178,7 @@ export const AP_DEFAULTS: AutopilotConfig = {
   autoPromote: true,
   autoShadow: true,
   autoReal: false,
+  orderType: 'SHADOW',
   maxRealOrders: 3,
   updatedBy: null,
   updatedAt: null
@@ -170,6 +210,7 @@ export function apNormalizeConfig(raw: unknown): AutopilotConfig {
     autoPromote: bool(src.autoPromote, AP_DEFAULTS.autoPromote),
     autoShadow: bool(src.autoShadow, AP_DEFAULTS.autoShadow),
     autoReal: bool(src.autoReal, AP_DEFAULTS.autoReal),
+    orderType: apOrderTypeOf(bool(src.autoShadow, AP_DEFAULTS.autoShadow), bool(src.autoReal, AP_DEFAULTS.autoReal)),
     maxRealOrders: num(src.maxRealOrders, AP_DEFAULTS.maxRealOrders),
     updatedBy: typeof src.updatedBy === 'string' ? src.updatedBy : null,
     updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : null
@@ -185,8 +226,9 @@ export function apIntervalLabel(days: number): string {
   return Number(days) === 1 ? '每天' : '每 ' + Number(days) + ' 天'
 }
 
-/** 与后端 merge 一致的边界校验，返回空串表示通过。 */
-export function apValidate(config: AutopilotConfig): string {
+/** 与后端 merge 一致的边界校验，返回空串表示通过。
+ *  trading 传入时额外校验「选真实单」的前提（REAL 模式 + trading.enabled），未传则只校验静态边界。 */
+export function apValidate(config: AutopilotConfig, trading?: AutopilotTrading | null): string {
   if (!Number.isInteger(config.intervalDays) || config.intervalDays < AP_LIMITS.intervalDaysMin ||
     config.intervalDays > AP_LIMITS.intervalDaysMax) {
     return 'interval_days 必须在 ' + AP_LIMITS.intervalDaysMin + '~' + AP_LIMITS.intervalDaysMax + ' 之间'
@@ -204,13 +246,27 @@ export function apValidate(config: AutopilotConfig): string {
     config.maxRealOrders > AP_LIMITS.maxRealOrdersMax) {
     return 'maxRealOrders 必须在 ' + AP_LIMITS.maxRealOrdersMin + '~' + AP_LIMITS.maxRealOrdersMax + ' 之间'
   }
-  if (config.autoReal && !config.autoPromote) return '打开 autoReal 前必须打开 autoPromote（真实单要挂在提升后的策略上）'
+  if (!AP_ORDER_TYPES.some((t) => t.value === config.orderType)) {
+    return 'orderType 不是支持的开单类型：' + config.orderType
+  }
+  if (config.orderType !== 'NONE' && !config.autoPromote) {
+    return '开单类型不是「仅回测」时，必须打开 autoPromote（影子/真实单都挂在提升后的策略上）'
+  }
+  if (trading !== undefined) {
+    const flags = apOrderFlags(config.orderType)
+    if (flags.autoReal) {
+      const gate = apRealGate(trading)
+      if (!gate.allowed) return gate.reason
+    }
+  }
   return ''
 }
 
-export function apBuildPayload(config: AutopilotConfig, actor: string): ApPayloadResult {
-  const error = apValidate(config)
+export function apBuildPayload(config: AutopilotConfig, actor: string,
+  trading?: AutopilotTrading | null): ApPayloadResult {
+  const error = apValidate(config, trading)
   if (error) return { ok: false, error }
+  const flags = apOrderFlags(config.orderType)
   return {
     ok: true,
     payload: {
@@ -221,8 +277,9 @@ export function apBuildPayload(config: AutopilotConfig, actor: string): ApPayloa
       coinLimit: config.coinLimit,
       combos: config.combos,
       autoPromote: config.autoPromote,
-      autoShadow: config.autoShadow,
-      autoReal: config.autoReal,
+      autoShadow: flags.autoShadow,
+      autoReal: flags.autoReal,
+      orderType: config.orderType,
       maxRealOrders: config.maxRealOrders,
       actor: String(actor || '').trim() || 'web'
     }

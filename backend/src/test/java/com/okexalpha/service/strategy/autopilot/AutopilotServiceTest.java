@@ -186,6 +186,18 @@ class AutopilotServiceTest {
     // ------------------------------------------------------------ SKIPPED 重试冷却
 
     @Test
+    void orderTypeFlagsAndOrderTypeOfAreInverse() {
+        for (String type : AutopilotService.ORDER_TYPES) {
+            boolean[] flags = AutopilotService.orderTypeFlags(type);
+            assertThat(AutopilotService.orderTypeOf(flags[0], flags[1])).isEqualTo(type);
+        }
+        assertThat(AutopilotService.orderTypeFlags(null)).containsExactly(true, false);
+        assertThat(AutopilotService.orderTypeFlags("both")).containsExactly(true, true);
+        assertThatThrownBy(() -> AutopilotService.orderTypeFlags("WAT"))
+                .isInstanceOf(BadRequestException.class).hasMessageContaining("order_type");
+    }
+
+    @Test
     void skippedWithinCooldownBlocksRetry() {
         long now = ms("2026-11-18T02:00:00Z");
         assertThat(AutopilotService.withinSkipCooldown("SKIPPED", now - 60_000L, now)).isTrue();

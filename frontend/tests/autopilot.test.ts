@@ -14,6 +14,9 @@ import {
   apIntervalLabel,
   apNextRunLabel,
   apNormalizeConfig,
+  apOrderFlags,
+  apOrderLabel,
+  apOrderTypeOf,
   apRealGate,
   apRunStatusClass,
   apRunStatusLabel,
@@ -53,6 +56,7 @@ const config = {
   autoPromote: true,
   autoShadow: true,
   autoReal: false,
+  orderType: 'SHADOW',
   maxRealOrders: 3,
   updatedBy: 'web',
   updatedAt: '2026-11-18T01:30:00Z'
@@ -153,7 +157,9 @@ describe('autopilotLogic 配置收敛与校验', () => {
     expect(apValidate({ ...base, coinLimit: 601 })).toContain('coinLimit')
     expect(apValidate({ ...base, combos: 100001 })).toContain('combos')
     expect(apValidate({ ...base, maxRealOrders: 501 })).toContain('maxRealOrders')
-    expect(apValidate({ ...base, autoPromote: false, autoReal: true })).toContain('autoPromote')
+    expect(apValidate({ ...base, autoPromote: false, orderType: 'REAL' })).toContain('autoPromote')
+    // 仅回测不受 autoPromote 约束
+    expect(apValidate({ ...base, autoPromote: false, orderType: 'NONE' })).toBe('')
   })
 
   it('apBuildPayload 成功时给全后端字段、失败时带错误', () => {
@@ -170,6 +176,7 @@ describe('autopilotLogic 配置收敛与校验', () => {
         autoPromote: true,
         autoShadow: true,
         autoReal: false,
+        orderType: 'SHADOW',
         maxRealOrders: 3,
         actor: 'web'
       })
@@ -277,11 +284,13 @@ describe('BtAutopilotCard 交互', () => {
     expect(wrapper.text()).toContain('已完成')
     expect(wrapper.text()).toContain('下次 2026-11-20 09:30')
 
-    // 真实单开关：SHADOW 模式下禁用并给出原因
-    const realBox = wrapper.findAll('input[type="checkbox"]')[3]
-    expect(realBox).toBeTruthy()
-    expect(realBox!.attributes('disabled')).toBeDefined()
+    // 开单类型下拉：默认 SHADOW，切到真实会给出不可用原因
+    const orderSelect = wrapper.find('#ap-order-type')
+    expect(orderSelect.exists()).toBe(true)
+    expect((orderSelect.element as HTMLSelectElement).value).toBe('SHADOW')
+    await orderSelect.setValue('REAL')
     expect(wrapper.text()).toContain('需切到 REAL')
+    await orderSelect.setValue('SHADOW')
 
     await wrapper.find('#ap-coins').setValue(20)
     await wrapper.findAll('button')[0]!.trigger('click')
@@ -296,6 +305,63 @@ describe('BtAutopilotCard 交互', () => {
       actor: 'web'
     }))
     expect(toast).toHaveBeenCalledWith('自动寻优配置已保存', 'ok')
+    wrapper.unmount()
+  })
+})
+
+describe('开单类型 NONE / SHADOW / REAL / BOTH', () => {
+  it('apOrderTypeOf 与 apOrderFlags 互逆，未知值回退到影子', () => {
+    for (const type of ['NONE', 'SHADOW', 'REAL', 'BOTH'] as const) {
+      const flags = apOrderFlags(type)
+      expect(apOrderTypeOf(flags.autoShadow, flags.autoReal)).toBe(type)
+    }
+    expect(apOrderFlags('???')).toEqual({ autoShadow: true, autoReal: false })
+    expect(apOrderLabel('BOTH')).toContain('影子')
+    expect(apOrderLabel('REAL')).toContain('真实')
+  })
+
+  it('payload 以 orderType 为准，覆盖同时提交的两个开关', () => {
+    const built = apBuildPayload({ ...AP_DEFAULTS, orderType: 'BOTH', autoShadow: false, autoReal: false }, 'tester')
+    expect(built.ok).toBe(true)
+    if (built.ok) {
+      expect(built.payload.orderType).toBe('BOTH')
+      expect(built.payload.autoShadow).toBe(true)
+      expect(built.payload.autoReal).toBe(true)
+    }
+  })
+
+  it('选真实单但门禁未放行时保存前就报错', () => {
+    const blocked = apBuildPayload({ ...AP_DEFAULTS, orderType: 'REAL' }, 'tester',
+      { mode: 'SHADOW', tradingEnabled: true })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) expect(blocked.error).toContain('REAL')
+  })
+})
+
+describe('BtAutopilotCard 开单类型下拉 → payload', () => {
+  it('切到「仅回测」后保存，两个开关都落成 false', async () => {
+    vi.mocked(apiGet).mockImplementation(async (path: string) => {
+      if (path === EP.strategyAutopilotRuns) return { items: [statusPayload.lastRun] }
+      return statusPayload as any
+    })
+    vi.mocked(apiPost).mockImplementation(async (path: string) => {
+      if (path === EP.strategyAutopilotConfig) return statusPayload as any
+      return { autopilotRunId: 9 }
+    })
+
+    const BtAutopilotCard = (await import('../src/views/strategy-backtest/BtAutopilotCard.vue')).default
+    const wrapper = mount(BtAutopilotCard, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+
+    await wrapper.find('#ap-order-type').setValue('NONE')
+    await wrapper.findAll('button')[0]!.trigger('click')
+    await flushPromises()
+
+    expect(apiPost).toHaveBeenCalledWith(EP.strategyAutopilotConfig, expect.objectContaining({
+      orderType: 'NONE',
+      autoShadow: false,
+      autoReal: false
+    }))
     wrapper.unmount()
   })
 })

@@ -14,8 +14,9 @@ package com.okexalpha.web.dto;
  * @param autoReal      是否下真实单（要求已切 REAL 且 trading.enabled=true）
  * @param maxRealOrders 单次最多真实下单笔数 1~500（金额受日名义额上限与已有持仓约束）
  * @param actor         操作人（审计列）
+ * @param orderType     开单类型 NONE / SHADOW / REAL / BOTH（给了就以它为准，覆盖 autoShadow / autoReal）
  */
 public record AutopilotConfigRequest(Boolean enabled, Integer intervalDays, String runAt, String bar,
         Integer coinLimit, Integer combos, Boolean autoPromote, Boolean autoShadow, Boolean autoReal,
-        Integer maxRealOrders, String actor) {
+        Integer maxRealOrders, String actor, String orderType) {
 }

@@ -6,14 +6,18 @@ import {
   AP_BARS,
   AP_INTERVALS,
   AP_LIMITS,
+  AP_ORDER_TYPES,
   apDetailLines,
   apEstimateLabel,
   apFmtLocal,
   apIntervalLabel,
   apNextRunLabel,
+  apOrderDesc,
+  apOrderFlags,
   apRealGate,
   apRunStatusLabel,
-  apSummary
+  apSummary,
+  type ApOrderType
 } from './autopilotLogic'
 import { apPageSession, AP_POLL_MS } from './autopilotSession'
 
@@ -23,13 +27,27 @@ const { state, dirty, active } = session
 const cfg = computed(() => state.config)
 const trading = computed(() => (state.status ? state.status.trading : null))
 const realGate = computed(() => apRealGate(trading.value))
-const realAllowed = computed(() => realGate.value.allowed || cfg.value.autoReal)
+/* 选真实单是否可行只看门禁：不能用「配置里已经是真实单」兜底，否则选了 REAL 却看不到不可用原因 */
+const realAllowed = computed(() => realGate.value.allowed)
 const nextLabel = computed(() => apNextRunLabel(state.status, Date.now()))
 const lastRun = computed(() => (state.status ? state.status.lastRun : null))
 const lastLines = computed(() => apDetailLines(lastRun.value))
 const statusText = computed(() => apSummary(lastRun.value))
 /* 单批回测耗时预估：按 2026-11-19 生产机 2 线程 1m 实测线性标定（见 autopilotLogic 顶部注释） */
 const estimateLabel = computed(() => apEstimateLabel(cfg.value))
+
+/* 开单类型下拉：改类型时同步两个开关（后端以 orderType 为准，这里同步只为状态自洽） */
+const orderType = computed<ApOrderType>({
+  get: () => cfg.value.orderType,
+  set: (value: ApOrderType) => {
+    cfg.value.orderType = value
+    const flags = apOrderFlags(value)
+    cfg.value.autoShadow = flags.autoShadow
+    cfg.value.autoReal = flags.autoReal
+  }
+})
+const orderDesc = computed(() => apOrderDesc(orderType.value))
+const wantsReal = computed(() => apOrderFlags(orderType.value).autoReal)
 
 const updatedLabel = computed(() => {
   const at = cfg.value.updatedAt
@@ -155,11 +173,15 @@ onUnmounted(stopPolling)
       <span class="check-group-title">自动动作</span>
       <div class="check-grid">
         <label class="check"><input v-model="cfg.autoPromote" type="checkbox"><span>自动提升最优候选为策略</span></label>
-        <label class="check"><input v-model="cfg.autoShadow" type="checkbox"><span>自动跑影子 tick 开仓</span></label>
-        <label class="check"><input v-model="cfg.autoReal" type="checkbox" :disabled="!realAllowed"><span>自动下真实首层单</span></label>
+        <label class="check ap-order"><span>开单类型</span>
+          <select id="ap-order-type" v-model="orderType">
+            <option v-for="o in AP_ORDER_TYPES" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+        </label>
       </div>
-      <p v-if="!realAllowed" class="hint">勾不了：{{ realGate.reason }}</p>
-      <p v-else class="hint">
+      <p class="hint">{{ orderDesc }}</p>
+      <p v-if="wantsReal && !realAllowed" class="hint">现在下不了真实单：{{ realGate.reason }}</p>
+      <p v-else-if="wantsReal" class="hint">
         真实单只开首层、各币按最低可开张数下单，受单日名义上限约束；任一门禁失败整批跳过（fail-closed）。
       </p>
       <p class="hint">{{ onTradingHint() }}</p>
@@ -223,6 +245,12 @@ onUnmounted(stopPolling)
 
 <style scoped>
 .ap-card { margin-bottom: 16px; }
+.ap-order {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ap-order select { min-width: 150px; }
 .ap-actions {
   display: flex;
   flex-wrap: wrap;

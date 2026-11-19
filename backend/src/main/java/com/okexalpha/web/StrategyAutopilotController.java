@@ -43,10 +43,17 @@ public class StrategyAutopilotController {
 
     @PostMapping("/config")
     public ApiResponse<Map<String, Object>> updateConfig(@RequestBody AutopilotConfigRequest request) {
+        // 开单类型是页面的唯一真源：给了 orderType 就换算成两个开关，覆盖同时带来的 autoShadow / autoReal
+        Boolean autoShadow = request.autoShadow();
+        Boolean autoReal = request.autoReal();
+        if (request.orderType() != null && !request.orderType().isBlank()) {
+            boolean[] flags = AutopilotService.orderTypeFlags(request.orderType());
+            autoShadow = flags[0];
+            autoReal = flags[1];
+        }
         AutopilotService.ConfigUpdate update = new AutopilotService.ConfigUpdate(request.enabled(),
                 request.intervalDays(), request.runAt(), request.bar(), request.coinLimit(), request.combos(),
-                request.autoPromote(), request.autoShadow(), request.autoReal(), request.maxRealOrders(),
-                request.actor());
+                request.autoPromote(), autoShadow, autoReal, request.maxRealOrders(), request.actor());
         return ApiResponse.ok(service.updateConfig(update));
     }
 
