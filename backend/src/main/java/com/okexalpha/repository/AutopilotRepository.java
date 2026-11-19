@@ -183,6 +183,7 @@ public class AutopilotRepository {
                 SELECT COALESCE(SUM(notional_usd), 0)
                 FROM okx_shadow_order
                 WHERE reason LIKE 'LIVE_ORDER:%'
+                  AND status = 'FILLED'
                   AND decided_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')) AT TIME ZONE 'Asia/Shanghai'
                 """, Double.class);
         return sum == null ? 0d : sum;
