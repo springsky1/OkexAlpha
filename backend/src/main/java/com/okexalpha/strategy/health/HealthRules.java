@@ -51,6 +51,7 @@ public final class HealthRules {
     public static final String API_ERROR_RATE = "API_ERROR_RATE";
     public static final String SHADOW_SCHEDULER = "SHADOW_SCHEDULER";
     public static final String UTILIZATION = "UTILIZATION";
+    public static final String OBJECT_COVERAGE = "OBJECT_COVERAGE";
 
     private HealthRules() {
     }
@@ -161,6 +162,11 @@ public final class HealthRules {
                 new HealthRule(UTILIZATION, HealthObjectKind.SYSTEM, "DATA",
                         "保证金使用率",
                         "使用率过低说明资金闲置、过高说明缓冲不足。这条只提示不阻断：现有口径把全账户保证金与策略权益混算，尚不足以据此拦单。",
+                        HealthAction.NOTIFY, false, false),
+                new HealthRule(OBJECT_COVERAGE, HealthObjectKind.SYSTEM, "DATA",
+                        "检测覆盖完整性",
+                        "应检对象与实际产出结论的对象对不上时报警（M2/M3）：漏检在页面上表现为「无事发生」，"
+                                + "这比误报危险得多——所以必须由体检自己声明「我少看了几个」。",
                         HealthAction.NOTIFY, false, false));
     }
 

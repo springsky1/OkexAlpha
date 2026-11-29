@@ -29,6 +29,8 @@ import com.okexalpha.web.dto.ApiResponse;
  *   <li>GET  /api/v1/strategy/health/bots             按机器人视图</li>
  *   <li>GET  /api/v1/strategy/health/bots/{algoId}    单机器人详情</li>
  *   <li>GET  /api/v1/strategy/health/system           组合层 + 系统层</li>
+ *   <li>POST /api/v1/strategy/health/pin              人工静音某对象/某规则若干小时</li>
+ *   <li>POST /api/v1/strategy/health/unpin            取消静音</li>
  *   <li>GET  /api/v1/strategy/health/verdicts         判定流水（含事后回填结果）</li>
  *   <li>GET  /api/v1/strategy/health/accuracy         规则准确率</li>
  *   <li>POST /api/v1/strategy/health/run              手动跑一轮 V3 体检</li>
@@ -84,6 +86,38 @@ public class HealthController {
     @GetMapping("/accuracy")
     public ApiResponse<List<Map<String, Object>>> accuracy(@RequestParam(defaultValue = "30") int days) {
         return ApiResponse.ok(queryService.accuracy(days));
+    }
+
+    /**
+     * 人工静音：把该对象（或该对象下的某条规则）压制到 WATCH 为止，直到指定小时数之后。
+     *
+     * <p>hours 必须 > 0：静音没有永久档，永久静音等于删掉这条规则。</p>
+     */
+    @PostMapping("/pin")
+    public ApiResponse<Map<String, Object>> pin(@RequestParam String objectKind, @RequestParam String objectId,
+            @RequestParam(required = false) String rule, @RequestParam(defaultValue = "24") int hours,
+            @RequestParam(required = false) String by) {
+        int pinned = queryService.pin(objectKind, objectId, rule, hours, by);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("objectKind", objectKind);
+        body.put("objectId", objectId);
+        body.put("rule", rule);
+        body.put("hours", hours);
+        body.put("pinned", pinned);
+        return ApiResponse.ok(body);
+    }
+
+    /** 取消静音。rule 为空时清掉该对象下全部规则的静音。 */
+    @PostMapping("/unpin")
+    public ApiResponse<Map<String, Object>> unpin(@RequestParam String objectKind, @RequestParam String objectId,
+            @RequestParam(required = false) String rule) {
+        int cleared = queryService.unpin(objectKind, objectId, rule);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("objectKind", objectKind);
+        body.put("objectId", objectId);
+        body.put("rule", rule);
+        body.put("cleared", cleared);
+        return ApiResponse.ok(body);
     }
 
     @PostMapping("/run")

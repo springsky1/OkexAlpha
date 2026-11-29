@@ -735,3 +735,29 @@ COMMENT ON COLUMN okx_dca_bot.params_snapshot IS
     '建仓时刻提交给 OKX 的完整参数；与交易所实际参数不一致即 DCA_PARAM_DRIFT';
 COMMENT ON COLUMN okx_dca_bot.source IS
     'CREATE = 本系统下单后落库；DISCOVERED = 对账时从交易所发现（网页手工建、历史遗留）';
+
+-- 32. 健康度处置动作流水：动作后冷却（G4）与「这个仓位被自动平过几次」的唯一依据。
+-- 与 db/migrations/021_health_action_log.sql 等价。
+CREATE TABLE IF NOT EXISTS okx_health_action_log (
+    id           bigserial   PRIMARY KEY,
+    acted_at     timestamptz NOT NULL DEFAULT now(),
+    object_kind  text        NOT NULL,
+    object_id    text        NOT NULL,
+    rule         text        NOT NULL,
+    action       text        NOT NULL,
+    reason       text,
+    metric       jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    operator     text
+);
+
+CREATE INDEX IF NOT EXISTS idx_okx_health_action_object
+    ON okx_health_action_log (object_kind, object_id, acted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_okx_health_action_rule
+    ON okx_health_action_log (rule, acted_at DESC);
+
+COMMENT ON TABLE okx_health_action_log IS
+    '健康度处置动作流水：动作后冷却（G4）与「这个仓位被自动平过几次」的唯一依据';
+COMMENT ON COLUMN okx_health_action_log.action IS
+    'NOTIFY / BLOCK_NEW / REDUCE_HALF / CLOSE_ALL，取值来自 HealthAction';
+COMMENT ON COLUMN okx_health_action_log.operator IS
+    'SYSTEM = 体检自动执行；其它值为人工操作的标识';

@@ -19,11 +19,15 @@ import com.okexalpha.config.TradingModeHolder;
 import com.okexalpha.service.strategy.live.TradingGate;
 import com.okexalpha.domain.PortfolioSnapshotRow;
 import com.okexalpha.domain.ShadowPositionRow;
+import com.okexalpha.repository.HealthActionLogRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.repository.ShadowRepository.ShadowStrategyRow;
 import com.okexalpha.security.OkxCredentials;
 import com.okexalpha.service.strategy.health.HealthRunService;
 import com.okexalpha.strategy.engine.StrategyParams;
+import com.okexalpha.strategy.health.ActionCooldown;
+import com.okexalpha.strategy.health.HealthAction;
+import com.okexalpha.strategy.health.HealthObjectKind;
 
 import tools.jackson.databind.ObjectMapper;
 
@@ -63,6 +67,8 @@ public class HealthCheckEngine {
     private final AtomicBoolean running = new AtomicBoolean();
     /** V3 的按币 / 按机器人 / 组合 / 系统全量体检；为 null 表示未接入（单测与最小部署）。 */
     private final HealthRunService healthRunService;
+    /** 处置动作流水；为 null 表示未接入（单测），此时不冷却、也不记流水。 */
+    private final HealthActionLogRepository actionLog;
 
     private volatile long lastCheckAtMs;
     /** 上次清理体检明细的时刻（0 表示本进程还没清过）。 */
@@ -74,26 +80,35 @@ public class HealthCheckEngine {
 
     public HealthCheckEngine(ShadowRepository repository, ShadowEngine shadowEngine, OkxProperties properties,
             OkxCredentials credentials, ObjectMapper objectMapper) {
-        this(repository, shadowEngine, properties, credentials, objectMapper, null);
+        this(repository, shadowEngine, properties, credentials, objectMapper, null, null);
     }
 
     /**
-     * 完整构造：额外接入 V3 体检编排。
+     * 兼容构造：只接 V3 体检编排，不接动作流水（无冷却）。
      *
-     * <p>保留 5 参重载是硬约束——{@code HealthCheckEngineAutoExitTest} 用 5 参构造并把 7 参
+     * <p>保留这条重载是硬约束——{@code HealthCheckEngineAutoExitTest} 用 5 参构造并把 7 参
      * {@code insertHealth} 的调用签名钉死，改签名会直接破坏自动平仓的回归保护。</p>
      */
+    public HealthCheckEngine(ShadowRepository repository, ShadowEngine shadowEngine, OkxProperties properties,
+            OkxCredentials credentials, ObjectMapper objectMapper, HealthRunService healthRunService) {
+        this(repository, shadowEngine, properties, credentials, objectMapper, healthRunService, null);
+    }
+
+    /** 完整构造：V3 体检编排 + 处置动作流水（动作后冷却 G4 的依据）。 */
     @org.springframework.beans.factory.annotation.Autowired
     public HealthCheckEngine(ShadowRepository repository, ShadowEngine shadowEngine, OkxProperties properties,
             OkxCredentials credentials, ObjectMapper objectMapper,
             @org.springframework.beans.factory.annotation.Autowired(required = false)
-            HealthRunService healthRunService) {
+            HealthRunService healthRunService,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            HealthActionLogRepository actionLog) {
         this.repository = repository;
         this.shadowEngine = shadowEngine;
         this.properties = properties;
         this.credentials = credentials;
         this.objectMapper = objectMapper;
         this.healthRunService = healthRunService;
+        this.actionLog = actionLog;
     }
 
     @Scheduled(fixedDelayString = "${okx.strategy.health.interval-ms:60000}",
@@ -286,7 +301,7 @@ public class HealthCheckEngine {
                 List<ShadowPositionRow> targets = "REDUCE".equals(autoExitMode)
                         ? imminentOnly(nearExitPositions)
                         : nearExitPositions;
-                autoExited = autoExit(targets, paramsById, batch);
+                autoExited = autoExit(targets, paramsById, batch, System.currentTimeMillis());
             }
 
             // 10) V3 全量体检：按币 / 按机器人 / 组合 / 系统（规则与仲裁在 HealthRunService 里）
@@ -395,11 +410,25 @@ public class HealthCheckEngine {
      * <p>旧实现遍历 {@code repository.openPositions()} 全平，且用上一 tick 的 {@code unrealizedPnl} 入账，
      * 一次误报就把所有正常持仓清零并留下过期盈亏。现在改为：只平目标持仓、按当前标记价重算（含手续费/资金费）。</p>
      */
-    private int autoExit(List<ShadowPositionRow> targets, Map<Long, StrategyParams> paramsById, OffsetDateTime batch) {
+    private int autoExit(List<ShadowPositionRow> targets, Map<Long, StrategyParams> paramsById, OffsetDateTime batch,
+            long nowMs) {
         int closed = 0;
+        long cooldownMs = properties.strategy().health().actionCooldownMs();
         for (ShadowPositionRow pos : targets) {
             double mark = pos.markPx() == null ? (pos.entryPx() == null ? 0d : pos.entryPx()) : pos.markPx();
             if (mark <= 0d) {
+                continue;
+            }
+            long lastActionAtMs = lastActionAtMs(pos.instId());
+            if (ActionCooldown.active(lastActionAtMs, nowMs, cooldownMs)) {
+                // 冷却期内不重复动手。注意这里记 OK 而不是 WARN：风险本身每轮仍由 V3 的 POS_ 规则独立上报，
+                // 被压住的只是「动作」这一层；记 WARN 会让一个持续走弱的仓位每轮都刷一条告警，稀释真正的告警。
+                count(record(batch, "AUTO_EXIT_SKIPPED", LEVEL_OK, "STRATEGY:" + pos.strategyId(), pos.instId(),
+                        String.format(java.util.Locale.ROOT,
+                                "冷却中不重复平仓：上次动作 %.1f 分钟前，冷却 %.1f 分钟，解除于 %s",
+                                (nowMs - lastActionAtMs) / 60_000d, cooldownMs / 60_000d,
+                                java.time.Instant.ofEpochMilli(ActionCooldown.untilMs(lastActionAtMs, cooldownMs))),
+                        map("positionId", pos.id(), "lastActionAtMs", lastActionAtMs, "cooldownMs", cooldownMs)));
                 continue;
             }
             StrategyParams params = pos.strategyId() == null ? shadowEngine.defaultParams()
@@ -410,9 +439,47 @@ public class HealthCheckEngine {
             count(record(batch, "AUTO_EXIT", LEVEL_WARN, "STRATEGY:" + pos.strategyId(), pos.instId(),
                     String.format(java.util.Locale.ROOT, "自动平仓（距强平过近）mark=%.6f", mark),
                     map("positionId", pos.id(), "markPx", mark, "sz", pos.sz())));
+            logAction(pos, mark);
             closed++;
         }
         return closed;
+    }
+
+    /**
+     * 该币上次被自动平仓的时刻；查不到（无流水表 / 从未动作 / 查询失败）一律按 0 处理。
+     *
+     * <p>查询失败时返回 0 会让冷却失效、退回旧行为（每轮都可能再平），这是刻意的：
+     * 宁可重复平仓也不要因为一次数据库抖动把该平的仓位放着不动。</p>
+     */
+    private long lastActionAtMs(String instId) {
+        if (actionLog == null || instId == null) {
+            return 0L;
+        }
+        try {
+            return actionLog.lastActedAt(HealthObjectKind.COIN, instId, "POS_LIQ_PROXIMITY")
+                    .map(at -> at.toInstant().toEpochMilli())
+                    .orElse(0L);
+        } catch (RuntimeException ex) {
+            log.warn("查动作流水失败，本轮不冷却 instId={}：{}", instId, ex.toString());
+            return 0L;
+        }
+    }
+
+    /** 把这次真实处置落到动作流水；写失败只记日志，不影响已经完成的平仓。 */
+    private void logAction(ShadowPositionRow pos, double mark) {
+        if (actionLog == null || pos.instId() == null) {
+            return;
+        }
+        try {
+            actionLog.insert(HealthObjectKind.COIN, pos.instId(), "POS_LIQ_PROXIMITY",
+                    HealthAction.CLOSE_ALL,
+                    String.format(java.util.Locale.ROOT, "距强平过近自动平仓 mark=%.6f", mark),
+                    map("positionId", pos.id(), "markPx", mark, "liqPx", pos.liqPx(), "sz", pos.sz(),
+                            "strategyId", pos.strategyId()),
+                    "SYSTEM");
+        } catch (RuntimeException ex) {
+            log.warn("写动作流水失败 instId={}：{}", pos.instId(), ex.toString());
+        }
     }
 
     private static long seconds(long millis) {

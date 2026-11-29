@@ -49,7 +49,7 @@ public final class HealthPlanMath {
         double pxSteps = numOr(params, "pxSteps", 0d);
         double pxStepsMult = numOr(params, "pxStepsMult", 1d);
         double volMult = numOr(params, "volMult", 1d);
-        double tpPct = numOr(params, "tpPct", 0d);
+        double tpPct = tpPct(params, anchorPx);
         double slPct = numOr(params, "slPct", 0d);
         return new StressEngine.Plan(instId, longSide, leverage, initMargin, safetyMargin, maxSafetyOrds,
                 pxSteps, pxStepsMult <= 0d ? 1d : pxStepsMult, volMult <= 0d ? 1d : volMult,
@@ -116,5 +116,34 @@ public final class HealthPlanMath {
             return "";
         }
         return node.asString("").trim();
+    }
+
+    /**
+     * 止盈换算成价格百分比小数。
+     *
+     * <p>两种来源，两种口径，必须分清：</p>
+     * <ul>
+     *   <li>{@code tpPct}：本地建仓时写的<b>比例</b>（0.02 = 2%），直接用；</li>
+     *   <li>{@code tpPrice}：官方 ongoing-list 回传的 {@code tpPriceRange}，是<b>价格</b>。
+     *       按官方定义 {@code tpPriceRange ≈ 持仓均价 × (1 ± tpPct)}（多减空加），
+     *       所以 {@code tpPct = |tpPrice / anchorPx - 1|}。</li>
+     * </ul>
+     *
+     * <p>为什么不能把 tpPrice 直接当 tpPct 用：价格量级（0.83 / 2.12 / 1365）与比例量级（0.003 / 0.02）
+     * 之间差着好几个数量级，混用会让「止盈盖不住成本」这条规则永远判定安全——静默失明。</p>
+     *
+     * <p>两侧都缺时返回 0（规则层把 0 视为「没有止盈」，判 OK 而不是猜一个）。</p>
+     */
+    public static double tpPct(JsonNode params, double anchorPx) {
+        Double ratio = num(params, "tpPct");
+        if (ratio != null) {
+            return ratio > 0d ? ratio : 0d;
+        }
+        Double price = num(params, "tpPrice");
+        if (price == null || !(price > 0d) || !(anchorPx > 0d) || !Double.isFinite(anchorPx)) {
+            return 0d;
+        }
+        double fraction = Math.abs(price / anchorPx - 1d);
+        return Double.isFinite(fraction) ? fraction : 0d;
     }
 }

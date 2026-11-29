@@ -17,6 +17,7 @@ import com.okexalpha.domain.CoinProfile;
 import com.okexalpha.domain.DcaBotRow;
 import com.okexalpha.domain.HealthStateRow;
 import com.okexalpha.domain.HealthVerdictRow;
+import com.okexalpha.error.NotFoundException;
 import com.okexalpha.repository.DcaBotRepository;
 import com.okexalpha.repository.HealthStateRepository;
 import com.okexalpha.repository.HealthVerdictRepository;
@@ -213,6 +214,80 @@ public class HealthQueryService {
     /** 触发一轮 V3 体检并返回统计。 */
     public HealthRunService.RunResult run() {
         return healthRunService.run();
+    }
+
+    /**
+     * 人工静音：把某个对象的某条规则（或整个对象）压制到 WATCH 为止，直到 {@code until}。
+     *
+     * <p>为什么必须有人工入口：仲裁器只能根据历史判断「这次是不是真风险」，判断错了它自己不会知道。
+     * 没有静音按钮，人的处置就只能是把体检整体关掉或改阈值——前者失去全部监控，后者影响所有币。</p>
+     *
+     * <p>为什么必须带过期时间：静音一旦永久，就等于悄悄删掉了这条规则。24 小时之后要么风险自己消失，
+     * 要么它还在，那时必须重新出现在页面上。</p>
+     *
+     * @param rule 为 null 或空表示静音该对象下<strong>所有</strong>规则
+     * @return 实际被静音的行数；对象下没有任何状态行时为 0（不代表出错，见 {@link #requireObject}）
+     */
+    public int pin(String objectKind, String objectId, String rule, int hours, String by) {
+        if (hours <= 0) {
+            throw new IllegalArgumentException("静音时长必须大于 0 小时");
+        }
+        String kind = requireKind(objectKind);
+        requireObject(kind, objectId);
+        OffsetDateTime until = OffsetDateTime.now(ZoneOffset.UTC).plusHours(hours);
+        String operator = (by == null || by.isBlank()) ? "manual" : by.trim();
+        if (rule == null || rule.isBlank()) {
+            int pinned = 0;
+            for (HealthStateRow state : stateRepository.forObject(kind, objectId)) {
+                pinned += stateRepository.pin(kind, objectId, state.rule(), until, operator);
+            }
+            return pinned;
+        }
+        if (HealthRules.find(rule) == null) {
+            throw new IllegalArgumentException("未知的规则 id：" + rule);
+        }
+        return stateRepository.pin(kind, objectId, rule, until, operator);
+    }
+
+    /** 取消静音：清掉该对象（或该规则）的过期时间。 */
+    public int unpin(String objectKind, String objectId, String rule) {
+        String kind = requireKind(objectKind);
+        if (rule == null || rule.isBlank()) {
+            int cleared = 0;
+            for (HealthStateRow state : stateRepository.forObject(kind, objectId)) {
+                cleared += stateRepository.pin(kind, objectId, state.rule(), null, null);
+            }
+            return cleared;
+        }
+        if (HealthRules.find(rule) == null) {
+            throw new IllegalArgumentException("未知的规则 id：" + rule);
+        }
+        return stateRepository.pin(kind, objectId, rule, null, null);
+    }
+
+    /** 对象种类必须是已知的四种之一，否则前端一个拼写错误会静默写进一张空表。 */
+    private static String requireKind(String objectKind) {
+        String kind = objectKind == null ? "" : objectKind.trim().toUpperCase(Locale.ROOT);
+        if (!HealthObjectKind.COIN.equals(kind) && !HealthObjectKind.BOT.equals(kind)
+                && !HealthObjectKind.PORTFOLIO.equals(kind) && !HealthObjectKind.SYSTEM.equals(kind)) {
+            throw new IllegalArgumentException("未知的对象种类：" + objectKind);
+        }
+        return kind;
+    }
+
+    /** 币和机器人必须是真实存在的对象；组合/系统是单例，不需要存在性校验。 */
+    private void requireObject(String kind, String objectId) {
+        if (objectId == null || objectId.isBlank()) {
+            throw new IllegalArgumentException("缺少对象 id");
+        }
+        if (HealthObjectKind.COIN.equals(kind) && coinProfileService.latest(objectId).isEmpty()
+                && stateRepository.forObject(kind, objectId).isEmpty()) {
+            throw new NotFoundException("没有这个币的画像或体检记录：" + objectId);
+        }
+        if (HealthObjectKind.BOT.equals(kind) && dcaBotRepository.find(objectId) == null
+                && stateRepository.forObject(kind, objectId).isEmpty()) {
+            throw new NotFoundException("没有这个机器人的记录：" + objectId);
+        }
     }
 
     private ObjectView object(String kind, String id) {

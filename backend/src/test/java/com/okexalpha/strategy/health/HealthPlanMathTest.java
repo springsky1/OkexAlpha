@@ -86,4 +86,33 @@ class HealthPlanMathTest {
         assertThat(HealthPlanMath.planFromSnapshot("X-USDT-SWAP", null, 10d)).isNull();
         assertThat(HealthPlanMath.planFromSnapshot("X-USDT-SWAP", json("{}"), 10d)).isNull();
     }
+
+    @Test
+    @DisplayName("官方 tpPriceRange 是价格，按锚点价折成止盈比例")
+    void derivesTpPctFromTpPrice() {
+        // O-USDT 实测：均价 0.82827、tpPriceRange 0.8307570388888888 → 约 0.3% 的止盈。
+        JsonNode params = json("""
+                {"direction":"long","leverage":"5","initOrdAmt":"3","ctVal":"10",
+                 "tpPrice":"0.8307570388888888"}
+                """);
+        StressEngine.Plan plan = HealthPlanMath.planFromSnapshot("O-USDT-SWAP", params, 0.82827d);
+        assertThat(plan).isNotNull();
+        assertThat(plan.tpPct()).isCloseTo(0.003d, org.assertj.core.data.Offset.offset(0.0005d));
+    }
+
+    @Test
+    @DisplayName("同时有 tpPct 与 tpPrice 时以本地建的 tpPct 为准")
+    void prefersLocalTpPct() {
+        JsonNode params = json("{\"leverage\":\"2\",\"initOrdAmt\":\"5\",\"ctVal\":\"1\","
+                + "\"tpPct\":\"0.02\",\"tpPrice\":\"1.5\"}");
+        assertThat(HealthPlanMath.tpPct(params, 1d)).isEqualTo(0.02d);
+    }
+
+    @Test
+    @DisplayName("没有止盈字段时按 0 处理，规则层判不适用而不是猜")
+    void noBothTpFieldsMeansZero() {
+        JsonNode params = json("{\"leverage\":\"2\",\"initOrdAmt\":\"5\",\"ctVal\":\"1\"}");
+        assertThat(HealthPlanMath.tpPct(params, 100d)).isZero();
+        assertThat(HealthPlanMath.tpPct(json("{\"tpPrice\":\"1.2\"}"), 0d)).isZero();
+    }
 }

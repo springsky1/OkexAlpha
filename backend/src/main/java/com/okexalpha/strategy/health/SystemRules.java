@@ -37,7 +37,21 @@ public final class SystemRules {
     public record SystemContext(double worstMarketLagRatio, long apiMarketTotal, long apiMarketFail,
             long apiTradeTotal, long apiTradeFail, long runningBackfills, long schedulerLagMs,
             long schedulerIntervalMs, double utilizationPct, double minUtilizationPct, double maxUtilizationPct,
-            String dataQuality, long nowMs) {
+            String dataQuality, long nowMs,
+            /** 本轮「应该」产出结论的对象数（持仓币 + 在册机器人）。 */
+            int expectedObjects,
+            /** 本轮「实际」产出结论的对象数（至少有一条规则落库）。 */
+            int checkedObjects) {
+
+        /** 兼容构造：不传覆盖统计时按「全覆盖」处理，不让老调用方凭空报警。 */
+        public SystemContext(double worstMarketLagRatio, long apiMarketTotal, long apiMarketFail,
+                long apiTradeTotal, long apiTradeFail, long runningBackfills, long schedulerLagMs,
+                long schedulerIntervalMs, double utilizationPct, double minUtilizationPct,
+                double maxUtilizationPct, String dataQuality, long nowMs) {
+            this(worstMarketLagRatio, apiMarketTotal, apiMarketFail, apiTradeTotal, apiTradeFail,
+                    runningBackfills, schedulerLagMs, schedulerIntervalMs, utilizationPct, minUtilizationPct,
+                    maxUtilizationPct, dataQuality, nowMs, 0, 0);
+        }
 
         public double marketFailRate() {
             return apiMarketTotal <= 0L ? 0d : (double) apiMarketFail / apiMarketTotal;
@@ -46,16 +60,57 @@ public final class SystemRules {
         public double tradeFailRate() {
             return apiTradeTotal <= 0L ? 0d : (double) apiTradeFail / apiTradeTotal;
         }
+
+        /** 漏检数量；没有声明应检对象时返回 0（表示「不知道」，不当作漏检）。 */
+        public int missingObjects() {
+            if (expectedObjects <= 0) {
+                return 0;
+            }
+            return Math.max(0, expectedObjects - checkedObjects);
+        }
     }
 
-    /** 跑完四条系统层规则。 */
+    /** 跑完五条系统层规则。 */
     public static List<RuleResult> evaluate(SystemContext ctx) {
         List<RuleResult> out = new ArrayList<>();
         out.add(marketDataFresh(ctx));
         out.add(apiErrorRate(ctx));
         out.add(scheduler(ctx));
         out.add(utilization(ctx));
+        out.add(objectCoverage(ctx));
         return out;
+    }
+
+    /**
+     * M2/M3 覆盖自检：应检对象与实际产出结论的对象对不上就报。
+     *
+     * <p>为什么单独成一条规则：其余所有规则都只能证明「我看到的这些是好的」，没有任何一条能证明
+     * 「我没有漏看」。一个币因为采集异常被整轮跳过时，页面上表现为「它没有问题」——这是这套设计里
+     * 唯一会安静地骗人的失败模式。这里把它变成一条显式的结论。</p>
+     *
+     * <p>只到 WARN，不阻断：漏检意味着「可能有风险没被发现」，而不是「确认有风险」。</p>
+     */
+    static RuleResult objectCoverage(SystemContext ctx) {
+        String id = HealthRules.OBJECT_COVERAGE;
+        String kind = HealthObjectKind.SYSTEM;
+        int expected = Math.max(0, ctx.expectedObjects());
+        int checked = Math.max(0, ctx.checkedObjects());
+        int missing = Math.max(0, expected - checked);
+        Map<String, Object> metric = RuleResult.map("expectedObjects", expected, "checkedObjects", checked,
+                "missingObjects", missing);
+        if (expected <= 0) {
+            return RuleResult.ok(id, kind, "COVERAGE", "本轮没有需要检查的对象", metric);
+        }
+        if (missing <= 0) {
+            return RuleResult.ok(id, kind, "COVERAGE",
+                    String.format(java.util.Locale.ROOT, "应检 %d 个对象，全部产出结论", expected), metric);
+        }
+        double missingRatio = (double) missing / expected;
+        String level = missingRatio >= 0.20d ? HealthLevel.WARN : HealthLevel.WATCH;
+        return RuleResult.of(id, kind, "COVERAGE", level, ctx.dataQuality(), Double.NaN, Double.NaN,
+                String.format(java.util.Locale.ROOT, "应检 %d 个对象，只有 %d 个产出结论，漏检 %d 个（%.0f%%）",
+                        expected, checked, missing, missingRatio * 100d),
+                metric);
     }
 
     /**

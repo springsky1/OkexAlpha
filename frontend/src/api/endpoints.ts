@@ -52,6 +52,8 @@ export const EP = {
   strategyHealthVerdicts: '/api/v1/strategy/health/verdicts',
   strategyHealthAccuracy: '/api/v1/strategy/health/accuracy',
   strategyHealthRun: '/api/v1/strategy/health/run',
+  strategyHealthPin: '/api/v1/strategy/health/pin',
+  strategyHealthUnpin: '/api/v1/strategy/health/unpin',
 
   strategyHealthChecks: '/api/v1/strategy/health/checks',
   strategyHealthLatest: '/api/v1/strategy/health/latest',

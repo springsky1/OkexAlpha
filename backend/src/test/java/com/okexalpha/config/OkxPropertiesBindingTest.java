@@ -51,6 +51,7 @@ class OkxPropertiesBindingTest {
             "okx.strategy.health.auto-exit=false",
             "okx.strategy.health.auto-exit-mode=OFF",
             "okx.strategy.health.horizon-hours=4",
+            "okx.strategy.health.action-cooldown-ms=1800000",
             "okx.strategy.health.min-utilization-pct=20",
             "okx.strategy.health.max-utilization-pct=60",
             "okx.strategy.backtest.threads=2",

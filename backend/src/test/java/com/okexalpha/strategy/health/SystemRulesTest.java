@@ -64,9 +64,39 @@ class SystemRulesTest {
     }
 
     @Test
-    @DisplayName("四条系统规则全部产出结果")
+    @DisplayName("五条系统规则全部产出结果")
     void alwaysEmitsEveryRule() {
         List<RuleResult> results = SystemRules.evaluate(ctx(1d, 10, 0, 10, 0, 60_000L, 30d));
-        assertThat(results).hasSize(4);
+        assertThat(results).hasSize(5);
+    }
+
+    @Test
+    @DisplayName("M2/M3：没声明应检对象时不报漏检，声明了才按漏检比例报警")
+    void coverageReportsMissingObjects() {
+        // 什么都不声明：不知道就等于没漏检，不能凭空报警
+        RuleResult unknown = rule(SystemRules.evaluate(ctx(1d, 10, 0, 10, 0, 60_000L, 30d)),
+                HealthRules.OBJECT_COVERAGE);
+        assertThat(unknown.level()).isEqualTo(HealthLevel.OK);
+        assertThat(unknown.message()).contains("没有需要检查");
+
+        // 应检 10 个、只产出 10 个：全覆盖
+        RuleResult full = rule(SystemRules.evaluate(coverage(10, 10)), HealthRules.OBJECT_COVERAGE);
+        assertThat(full.level()).isEqualTo(HealthLevel.OK);
+
+        // 漏 1/10：只是提示
+        RuleResult minor = rule(SystemRules.evaluate(coverage(10, 9)), HealthRules.OBJECT_COVERAGE);
+        assertThat(minor.level()).isEqualTo(HealthLevel.WATCH);
+        assertThat(minor.blocking()).isFalse();
+
+        // 漏 30%：升级成 WARN，但仍不阻断（漏检 ≠ 确认有风险）
+        RuleResult severe = rule(SystemRules.evaluate(coverage(10, 7)), HealthRules.OBJECT_COVERAGE);
+        assertThat(severe.level()).isEqualTo(HealthLevel.WARN);
+        assertThat(severe.blocking()).isFalse();
+        assertThat(severe.message()).contains("漏检 3");
+    }
+
+    private static SystemRules.SystemContext coverage(int expected, int checked) {
+        return new SystemRules.SystemContext(1d, 10, 0, 10, 0, 0L, 0L, 60_000L, 30d, 20d, 60d,
+                DataQuality.GOOD, NOW, expected, checked);
     }
 }

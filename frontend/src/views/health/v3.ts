@@ -192,6 +192,40 @@ export function verdictCols(): Col[] {
   ]
 }
 
+/* 规则准确率：这一列回答「这套阈值到底准不准」——命中率低的规则不是噪声，是阈值该调了。
+ * 分母为 0 时显示「样本不足」而不是 0%：0% 会被误读成「这条规则总是错」。 */
+export function accuracyCols(): Col[] {
+  return [
+    {
+      title: '规则',
+      render: (r: any) =>
+        '<span class="mono">' + esc(r.rule) + '</span><br /><span class="muted">' +
+        esc(isNil(r.title) ? '' : r.title) + '</span>'
+    },
+    { title: '维度', render: (r: any) => esc(tagText(r.tag)) },
+    { title: '命中率', num: true, render: (r: any) => accuracyText(r.accuracy) },
+    { title: '命中', num: true, render: (r: any) => fmtInt(r.hits) },
+    { title: '已兑现', num: true, render: (r: any) => fmtInt(r.total) },
+    { title: '样本', render: (r: any) => sampleHint(r) }
+  ]
+}
+
+function accuracyText(v: unknown): string {
+  if (isNil(v)) return '<span class="muted">样本不足</span>'
+  const n = Number(v)
+  if (!isFinite(n)) return '<span class="muted">样本不足</span>'
+  // 命中率高＝这条规则报得准；低＝阈值太松（总报但没有后果）或需要重标定
+  const cls = n >= 0.8 ? 'ok' : n >= 0.5 ? 'warn' : 'danger'
+  return '<span class="health-pill ' + cls + '">' + (n * 100).toFixed(0) + '%</span>'
+}
+
+function sampleHint(r: any): string {
+  const total = Number(r?.total)
+  if (!isFinite(total) || total <= 0) return '<span class="muted">还没有满 24h 的兑现</span>'
+  if (total < 10) return '<span class="muted">只有 ' + fmtInt(total) + ' 条，参考意义有限</span>'
+  return '<span class="muted">' + fmtInt(total) + ' 条已满 24h</span>'
+}
+
 /* 画像一行摘要：接在币详情标题下面 */
 export function profileSummary(p: any): string {
   if (!p) return '暂无画像：波动/流动性阈值缺失，距离类规则只能给出 UNKNOWN'

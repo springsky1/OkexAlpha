@@ -103,19 +103,19 @@ public class DcaBotRepository {
      * 空快照表示「我们确实不知道它当初的参数」，这才是事实。</p>
      */
     public void upsertDiscovered(String algoId, String instId, String algoOrdType, String side, String state,
-            Long createdAtMs, OffsetDateTime seenAt) {
+            String paramsSnapshot, Long createdAtMs, OffsetDateTime seenAt) {
         jdbcTemplate.update("""
                 INSERT INTO okx_dca_bot (
                     algo_id, inst_id, algo_ord_type, side, state, state_since, params_snapshot, params_version,
                     created_at_ms, discovered_at, last_seen_at, source
-                ) VALUES (?, ?, ?, ?, ?, ?, '{}'::jsonb, 1, ?, now(), ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, 1, ?, now(), ?, ?)
                 ON CONFLICT (algo_id) DO UPDATE SET
                     state = EXCLUDED.state,
                     last_seen_at = EXCLUDED.last_seen_at,
                     closed_at = NULL,
                     stop_reason = NULL
                 """,
-                algoId, instId, algoOrdType, side, state, seenAt, createdAtMs, seenAt,
+                algoId, instId, algoOrdType, side, state, seenAt, paramsSnapshot, createdAtMs, seenAt,
                 DcaBotRow.SOURCE_DISCOVERED);
     }
 

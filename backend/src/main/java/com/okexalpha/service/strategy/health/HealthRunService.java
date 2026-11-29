@@ -7,6 +7,7 @@ import com.okexalpha.domain.CoinProfile;
 import com.okexalpha.domain.DcaBotRow;
 import com.okexalpha.domain.FundingRateRow;
 import com.okexalpha.domain.HealthStateRow;
+import com.okexalpha.domain.KlineRow;
 import com.okexalpha.domain.KlineType;
 import com.okexalpha.domain.PortfolioSnapshotRow;
 import com.okexalpha.domain.ShadowPositionRow;
@@ -75,6 +76,9 @@ public class HealthRunService {
 
     /** 单轮最多拉多少台机器人的子订单（每台一次上游调用，防止体检把限速吃光）。 */
     private static final int MAX_SUB_ORDER_BOTS = 10;
+
+    /** 单轮最多拉多少台机器人的实时持仓（同上，独立预算：子订单与持仓各拉一次）。 */
+    private static final int MAX_BOT_POSITION_BOTS = 10;
 
     /** 参数漂移比对的相对容差：交易所侧字符串精度有限，浮点直比会全员误报。 */
     private static final double DRIFT_TOLERANCE = 1e-6;
@@ -271,29 +275,47 @@ public class HealthRunService {
                         "该持仓的健康度采集异常，本轮跳过：" + ex.getMessage(), Map.of())));
             }
         }
+        // M3 覆盖自检：应该产出结论的对象 = 持仓币 + 在册机器人；实际产出的在这里累加。
+        // 采集异常被整轮跳过的对象只能靠这个差额被发现——它在页面上否则表现为「无事发生」。
+        int expectedObjects = byCoin.size() + liveBots.size();
+        int checkedObjects = 0;
         for (List<RuleResult> raw : byCoin.values()) {
             persist(raw, batch, nowMs, tally);
+            if (raw != null && !raw.isEmpty()) {
+                checkedObjects++;
+            }
         }
 
         List<ExPos> exchangePositions = exchangePositions();
         List<BotFacts> botFacts = new ArrayList<>();
         Map<String, JsonNode> ongoingById = indexByAlgoId(ongoingQuietly());
         int subOrderBudget = MAX_SUB_ORDER_BOTS;
+        int botPositionBudget = MAX_BOT_POSITION_BOTS;
         for (DcaBotRow bot : liveBots) {
             List<Double> fills = subOrderBudget > 0 ? subOrderFills(bot.algoId()) : List.of();
             if (subOrderBudget > 0 && !fills.isEmpty()) {
                 subOrderBudget--;
             }
+            // 账户持仓接口有延迟且不保证覆盖机器人仓位，所以机器人仓位优先以它自己那条线为准；
+            // 拿不到再退回账户持仓。单轮设预算是因为每台一次上游调用，不能把限速吃光。
+            List<ExPos> botPositions = List.of();
+            if (botPositionBudget > 0) {
+                botPositions = botPositions(bot, ongoingById.get(bot.algoId()));
+                if (!botPositions.isEmpty()) {
+                    botPositionBudget--;
+                }
+            }
             BotFacts facts;
             try {
                 facts = botFacts(bot, ongoingById.get(bot.algoId()), profiles.get(bot.instId()), fills,
-                        exchangePositions, prices, nowMs);
+                        exchangePositions, botPositions, prices, nowMs);
             } catch (RuntimeException ex) {
                 log.warn("机器人 {} 采集异常，本轮跳过：{}", bot.algoId(), ex.toString());
                 continue;
             }
             botFacts.add(facts);
             persist(DcaRules.evaluate(facts.context()), batch, nowMs, tally);
+            checkedObjects++;
         }
 
         try {
@@ -301,8 +323,9 @@ public class HealthRunService {
         } catch (RuntimeException ex) {
             log.warn("组合层健康度计算失败：{}", ex.toString());
         }
+        // 系统层最后跑：OBJECT_COVERAGE 要等按币/按机器人的实际产出都统计完才有意义。
         try {
-            persist(systemRules(klineLagMs, nowMs), batch, nowMs, tally);
+            persist(systemRules(klineLagMs, nowMs, expectedObjects, checkedObjects), batch, nowMs, tally);
         } catch (RuntimeException ex) {
             log.warn("系统层健康度计算失败：{}", ex.toString());
         }
@@ -363,14 +386,9 @@ public class HealthRunService {
     }
 
     private BotFacts botFacts(DcaBotRow bot, JsonNode ongoing, CoinProfile profile, List<Double> fills,
-            List<ExPos> exchangePositions, Map<String, Double> prices, long nowMs) {
+            List<ExPos> exchangePositions, List<ExPos> botPositions, Map<String, Double> prices, long nowMs) {
         String instId = bot.instId();
-        List<ExPos> positions = new ArrayList<>();
-        for (ExPos p : exchangePositions) {
-            if (instId != null && instId.equals(p.instId())) {
-                positions.add(p);
-            }
-        }
+        List<ExPos> positions = positionsOf(instId, botPositions, exchangePositions);
         List<BotContext.Position> current = new ArrayList<>();
         double contracts = 0d;
         double anchorPx = 0d;
@@ -391,7 +409,19 @@ public class HealthRunService {
             // 没仓位只有两种情况：还没成交，或者已经止盈走完。都用层位锚点价代替——只影响「距离类」展示。
             anchorPx = prices.getOrDefault(instId, 0d);
         }
-        StressEngine.Plan plan = HealthPlanMath.planFromSnapshot(instId, paramsNode(bot), anchorPx);
+        if (!(anchorPx > 0d)) {
+            // 影子价只覆盖持仓币：机器人挂在一个既无交易所持仓、也无影子仓位的币上时（O 就是这样），
+            // 锚点为 0 会让 planFromSnapshot 直接返回 null，于是这台机器人的生存推演、层位适配、
+            // 预算校验一起退成 UNKNOWN——本来能算的规则集体失明。退回最新 1m 收盘价即可。
+            anchorPx = lastClose(instId);
+        }
+        JsonNode params = paramsNode(bot);
+        if (positions.isEmpty()) {
+            // 没有持仓时锚点是现价，而 tpPrice 是上一轮按建仓均价算出来的绝对价：
+            // 拿现价折算会把 0.3% 的止盈读成 18%，DCA_TP_FIT 于是永远说「覆盖成本」——静默失明。
+            params = withoutTpPrice(params);
+        }
+        StressEngine.Plan plan = HealthPlanMath.planFromSnapshot(instId, params, anchorPx);
         double mmr = plan == null ? StressEngine.DEFAULT_MMR : mmrOf(instId, contracts);
         double investment = investmentOf(bot, plan);
         double equity = equityUsd();
@@ -407,6 +437,32 @@ public class HealthRunService {
                 stateStuck, vanished, drift != null, drift == null ? "" : drift, feeTaker(), mmr, quality,
                 profile == null ? Double.NaN : safe(profile.er4h()), nowMs);
         return new BotFacts(ctx, investment);
+    }
+
+    /**
+     * 该机器人当前的持仓：机器人自己的持仓明细优先，账户持仓接口只作兜底。
+     *
+     * <p>两条来源的口径不一样：账户持仓（{@code /account/positions}）是用户手动仓与机器人仓的混合视图，
+     * 且不保证实时把机器人仓位列出来——实测多台机器人在它里面完全看不到，于是「有仓位」被判成
+     * 「无仓位」，依赖均价的止盈适配规则集体退化成「不适用」。机器人自己的明细里带 avgPx / liqPx /
+     * notionalUsd，正是层位与生存推演要用的口径，所以它以第一条优先。</p>
+     */
+    private static List<ExPos> positionsOf(String instId, List<ExPos> botPositions, List<ExPos> exchangePositions) {
+        List<ExPos> out = new ArrayList<>();
+        for (ExPos p : botPositions) {
+            if (instId != null && instId.equals(p.instId())) {
+                out.add(p);
+            }
+        }
+        if (!out.isEmpty()) {
+            return out;
+        }
+        for (ExPos p : exchangePositions) {
+            if (instId != null && instId.equals(p.instId())) {
+                out.add(p);
+            }
+        }
+        return out;
     }
 
     /** 全成交所需的保证金总额：有本地快照就用层位重算，否则退回机器人登记的名义额。 */
@@ -536,7 +592,8 @@ public class HealthRunService {
 
     // ------------------------------------------------------------------ 系统层
 
-    private List<RuleResult> systemRules(Map<String, Long> klineLagMs, long nowMs) {
+    private List<RuleResult> systemRules(Map<String, Long> klineLagMs, long nowMs, int expectedObjects,
+            int checkedObjects) {
         double worstLagRatio = 0d;
         boolean anyLag = false;
         for (Long lag : klineLagMs.values()) {
@@ -561,7 +618,7 @@ public class HealthRunService {
                 api[0], api[1], api[2], api[3], runningBackfills(), schedulerLagMs, intervalMs, utilization,
                 properties.strategy().health().minUtilizationPct(),
                 properties.strategy().health().maxUtilizationPct(),
-                DataQuality.GOOD, nowMs);
+                DataQuality.GOOD, nowMs, expectedObjects, checkedObjects);
         return SystemRules.evaluate(ctx);
     }
 
@@ -718,6 +775,67 @@ public class HealthRunService {
     /** 交易所侧的一笔真实持仓（SWAP）。 */
     private record ExPos(String instId, boolean longSide, double avgPx, double markPx, double liqPx,
             double contracts, double notionalUsd, double leverage) {
+    }
+
+    /**
+     * 某台机器人自己那条线上的持仓。
+     *
+     * <p>优先用 {@code /tradingBot/dca/position-details}：它回传的 avgPx 是该机器人这一轮加仓后的
+     * 持仓均价，与 tpPx、liqPx 同口径；账户持仓接口不保证把这些仓位列出来。取不到再退回按
+     * instId 在账户持仓里找。两处都拿不到就是「看不见仓位」，规则按无持仓处理，不猜。</p>
+     */
+    private List<ExPos> botPositions(DcaBotRow bot, JsonNode ongoing) {
+        String algoId = bot == null ? null : bot.algoId();
+        if (algoId == null || algoId.isBlank()) {
+            return List.of();
+        }
+        List<JsonNode> nodes;
+        try {
+            nodes = martingaleBotService.positions(algoId);
+        } catch (RuntimeException ex) {
+            log.debug("读取机器人 {} 持仓明细失败：{}", algoId, ex.toString());
+            return List.of();
+        }
+        if (nodes == null || nodes.isEmpty()) {
+            return List.of();
+        }
+        List<ExPos> out = new ArrayList<>();
+        for (JsonNode node : nodes) {
+            if (node == null) {
+                continue;
+            }
+            String instId = node.path("instId").asString("").trim();
+            if (instId.isEmpty()) {
+                instId = bot.instId();
+            }
+            double contracts = absNum(node, "sz");
+            double avgPx = absNum(node, "avgPx");
+            double notional = absNum(node, "notionalUsd");
+            if (!(notional > 0d) && avgPx > 0d && contracts > 0d) {
+                notional = contracts * avgPx;
+            }
+            if (!(avgPx > 0d) && !(notional > 0d)) {
+                continue;
+            }
+            double markPx = absNum(ongoing, "markPx");
+            if (!(markPx > 0d)) {
+                markPx = lastClose(instId);
+            }
+            if (!(markPx > 0d)) {
+                markPx = avgPx;
+            }
+            JsonNode params = paramsNode(bot);
+            double leverage = absNum(node, "lever");
+            if (!(leverage > 0d)) {
+                Double fromSnapshot = HealthPlanMath.num(params, "leverage");
+                leverage = fromSnapshot == null || !(fromSnapshot > 0d) ? 0d : fromSnapshot;
+            }
+            String side = HealthPlanMath.text(params, "direction");
+            boolean longSide = !"short".equalsIgnoreCase(side);
+            out.add(new ExPos(instId, longSide, avgPx, markPx, absNum(node, "liqPx"), contracts, notional,
+                    leverage));
+        }
+        return out;
     }
 
     /** 标记价：优先影子引擎本轮抓到的价，其次用持仓行自带的 markPx。 */
@@ -915,6 +1033,54 @@ public class HealthRunService {
             return DataQuality.DELAYED;
         }
         return DataQuality.GOOD;
+    }
+
+    /**
+     * 去掉快照里的绝对止盈价 tpPrice，只保留比例口径的 tpPct。
+     *
+     * <p>tpPrice 必须配一个可对标的均价才有意义：没有持仓就没有那个均价，硬折算出来的比例
+     * 会随现价漂移（现价比建仓价低 15% 时，0.3% 的止盈会被算成 18%），让 DCA_TP_FIT 得出
+     * 「止盈远远覆盖成本」的假安全结论。宁可让规则按「止盈不可知」处理，也不编一个比例。</p>
+     */
+    private JsonNode withoutTpPrice(JsonNode params) {
+        if (params == null || !params.isObject() || !params.has("tpPrice")) {
+            return params;
+        }
+        try {
+            Map<String, Object> fields = objectMapper.convertValue(params, Map.class);
+            if (fields == null || fields.remove("tpPrice") == null) {
+                return params;
+            }
+            fields.put("tpPriceOmitted", "NO_POSITION");
+            return objectMapper.readTree(objectMapper.writeValueAsString(fields));
+        } catch (RuntimeException ex) {
+            log.debug("快照去掉 tpPrice 失败，按原样使用：{}", ex.toString());
+            return params;
+        }
+    }
+
+    /**
+     * 该币最新一根已收盘 1m K 线的收盘价；取不到返回 0。
+     *
+     * <p>只用于给「没有持仓、也没有影子价」的机器人补一个层位锚点：锚点必须是价格，
+     * 而这里用最新成交价而不是标记价——层位是按成交价挂的，锚点对不上会让层距算错一整档。</p>
+     */
+    private double lastClose(String instId) {
+        if (instId == null || instId.isBlank()) {
+            return 0d;
+        }
+        try {
+            List<KlineRow> rows = klineRepository.query(instId, "1m", KlineType.CANDLE.name(), null, null, 1,
+                    true);
+            if (rows == null || rows.isEmpty()) {
+                return 0d;
+            }
+            Double close = rows.get(0).close();
+            return close == null || !(close > 0d) || !Double.isFinite(close) ? 0d : close;
+        } catch (RuntimeException ex) {
+            log.debug("读取 {} 最新收盘价失败：{}", instId, ex.toString());
+            return 0d;
+        }
     }
 
     private long lastKlineTs(String instId) {

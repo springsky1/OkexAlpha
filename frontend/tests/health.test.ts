@@ -97,26 +97,36 @@ describe('health/logic 纯函数', () => {
   })
 })
 
+/* apiGet 的统一桩：各 tab 只拉自己的数据，这里按 path 分派。
+ * accuracy 默认给空数组——v-show 隐藏的 tab 仍然渲染在 DOM 里，
+ * 给它喂数据会让「原始明细」那条 .health-pill 计数断言莫名多出来。 */
+function mockGet(accuracyRows: any[] = [], coinRows: any[] = []): void {
+  vi.mocked(apiGet).mockImplementation((path: string) => {
+    if (path === EP.strategyHealthRules) {
+      return Promise.resolve([
+        { id: 'POS_LIQ_PROXIMITY', objectKind: 'COIN', tag: 'MARGIN', title: '强平距离', description: 'd', defaultAction: 'BLOCK_NEW', blocking: true, immediate: false },
+        { id: 'DCA_UNPROTECTED', objectKind: 'BOT', tag: 'MARGIN', title: '无止损保护', description: 'd', defaultAction: 'NOTIFY', blocking: true, immediate: true },
+        { id: 'COIN_EXPOSURE', objectKind: 'PORTFOLIO', tag: 'CONCENTRATION', title: '单币敞口', description: 'd', defaultAction: 'NOTIFY', blocking: true, immediate: false },
+        { id: 'MARKET_DATA_FRESH', objectKind: 'SYSTEM', tag: 'DATA', title: '行情新鲜度', description: 'd', defaultAction: 'NOTIFY', blocking: false, immediate: false }
+      ] as never)
+    }
+    if (path === EP.strategyHealthCoins) return Promise.resolve(coinRows as never)
+    if (path === EP.strategyHealthBots) return Promise.resolve([] as never)
+    if (path === EP.strategyHealthSystem)
+      return Promise.resolve({ lastRunAtMs: 0, portfolio: { rules: [] }, system: { rules: [] } } as never)
+    if (path === EP.strategyHealthVerdicts) return Promise.resolve([] as never)
+    if (path === EP.strategyHealthAccuracy) return Promise.resolve(accuracyRows as never)
+    if (path === EP.strategyHealthLatest) return Promise.resolve(rows as never)
+    if (path === EP.strategyHealthChecks) return Promise.resolve(rows as never)
+    return Promise.resolve(null as never)
+  })
+}
+
 describe('HealthView 组件', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
-    vi.mocked(apiGet).mockImplementation((path: string) => {
-      if (path === EP.strategyHealthRules) {
-        return Promise.resolve([
-          { id: 'POS_LIQ_PROXIMITY', objectKind: 'COIN', tag: 'MARGIN', title: '强平距离', description: 'd', defaultAction: 'BLOCK_NEW', blocking: true, immediate: false },
-          { id: 'DCA_UNPROTECTED', objectKind: 'BOT', tag: 'MARGIN', title: '无止损保护', description: 'd', defaultAction: 'NOTIFY', blocking: true, immediate: true },
-          { id: 'COIN_EXPOSURE', objectKind: 'PORTFOLIO', tag: 'CONCENTRATION', title: '单币敞口', description: 'd', defaultAction: 'NOTIFY', blocking: true, immediate: false },
-          { id: 'MARKET_DATA_FRESH', objectKind: 'SYSTEM', tag: 'DATA', title: '行情新鲜度', description: 'd', defaultAction: 'NOTIFY', blocking: false, immediate: false }
-        ] as never)
-      }
-      if (path === EP.strategyHealthCoins || path === EP.strategyHealthBots) return Promise.resolve([] as never)
-      if (path === EP.strategyHealthSystem) return Promise.resolve({ lastRunAtMs: 0, portfolio: { rules: [] }, system: { rules: [] } } as never)
-      if (path === EP.strategyHealthVerdicts) return Promise.resolve([] as never)
-      if (path === EP.strategyHealthLatest) return Promise.resolve(rows as never)
-      if (path === EP.strategyHealthChecks) return Promise.resolve(rows as never)
-      return Promise.resolve(null as never)
-    })
+    mockGet()
     vi.mocked(apiPost).mockResolvedValue({
       coins: 3, bots: 1, rules: 26, critical: 0, warn: 1, watch: 2, unknown: 0, blocking: false, durationMs: 394,
       summary: '币 3 · 机器人 1 · 结论 26'
@@ -179,6 +189,54 @@ describe('HealthView 组件', () => {
     const pagerInfo = w.find('.pager-info')
     expect(pagerInfo.exists()).toBe(true)
     expect(pagerInfo.text()).toBe('第 1–4 条')
+    w.unmount()
+  })
+
+  it('规则准确率 tab：命中率与样本不足分开表达', async () => {
+    mockGet([
+      { rule: 'POS_LIQ_PROXIMITY', title: '强平距离', tag: 'MARGIN', hits: 8, total: 10, accuracy: 0.8 },
+      { rule: 'DCA_SURVIVAL', title: '生存推演', tag: 'MARGIN', hits: 0, total: 0, accuracy: null }
+    ])
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const tab = w.findAll('button.tab').find((b) => b.text().includes('规则准确率'))
+    expect(tab).toBeTruthy()
+    await tab!.trigger('click')
+    await flushPromises()
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthAccuracy, { days: 30 })
+    const text = w.text()
+    expect(text).toContain('80%')
+    /* 分母为 0 显示「样本不足」而不是 0%：0% 会被误读成「这条规则总是错」 */
+    expect(text).toContain('样本不足')
+    w.unmount()
+  })
+
+  it('按币详情能静音 24 小时', async () => {
+    mockGet([], [
+      {
+        objectKind: 'COIN',
+        objectId: 'BTC-USDT-SWAP',
+        worstLevel: 'WATCH',
+        tags: ['MARGIN'],
+        rules: [],
+        profile: { sigma1hPct: 0.45, thresholdSource: 'SELF' },
+        lastCheckedAt: '2024-01-02T03:04:05Z'
+      }
+    ])
+    vi.mocked(apiPost).mockResolvedValue({ pinned: 7 } as never)
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const mute = w.findAll('button').find((b) => b.text().includes('静音 24h'))
+    expect(mute).toBeTruthy()
+    await mute!.trigger('click')
+    await flushPromises()
+    expect(apiPost).toHaveBeenCalledWith(EP.strategyHealthPin, null, {
+      objectKind: 'COIN',
+      objectId: 'BTC-USDT-SWAP',
+      hours: 24,
+      by: 'ui'
+    })
+    expect(toast).toHaveBeenCalledWith('已静音 24 小时（命中 7 条规则）', 'ok')
     w.unmount()
   })
 })

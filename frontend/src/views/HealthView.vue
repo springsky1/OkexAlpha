@@ -20,6 +20,7 @@ import {
 } from './health/logic'
 import {
   V3_POLL_MS,
+  accuracyCols,
   botCols,
   coinCols,
   profileSummary,
@@ -44,6 +45,7 @@ const TABS = [
   { name: 'bots', label: '按机器人', title: '按机器人：马丁层位、强平投影与状态机' },
   { name: 'system', label: '组合与系统', title: '组合层敞口/回撤与系统层数据健康' },
   { name: 'verdicts', label: '判定流水', title: '每条结论及其 1h/4h/24h 事后兑现' },
+  { name: 'accuracy', label: '规则准确率', title: '每条规则的事后命中率：阈值该调就调' },
   { name: 'checks', label: '原始明细', title: '旧口径九类规则的历史明细' }
 ]
 
@@ -74,6 +76,11 @@ const verdictsFailed = ref(false)
 const verdictsError = ref('')
 const verdictRule = ref('')
 
+const accuracy = ref<any[]>([])
+const accuracyLoading = ref(true)
+const accuracyFailed = ref(false)
+const accuracyError = ref('')
+
 /* 旧口径明细 */
 const latestRows = ref<any[]>([])
 const latestLoading = ref(true)
@@ -91,6 +98,7 @@ const coinTableCols = coinCols()
 const botTableCols = botCols()
 const ruleTableCols = ruleCols()
 const verdictTableCols = verdictCols()
+const accuracyTableCols = accuracyCols()
 const checkCols = healthChecksCols()
 
 const knownRuleIds = computed(() => rules.value.map((r) => r.id))
@@ -187,6 +195,21 @@ async function loadVerdicts(): Promise<void> {
   }
 }
 
+async function loadAccuracy(): Promise<void> {
+  if (!accuracy.value.length) accuracyLoading.value = true
+  try {
+    const data = await apiGet<any[]>(EP.strategyHealthAccuracy, { days: 30 })
+    accuracy.value = Array.isArray(data) ? data : []
+    accuracyFailed.value = false
+  } catch (err: any) {
+    accuracyFailed.value = true
+    accuracyError.value = '规则准确率加载失败：' + errText(err)
+    throw err
+  } finally {
+    accuracyLoading.value = false
+  }
+}
+
 async function loadLatest(): Promise<void> {
   if (!latestRows.value.length) latestLoading.value = true
   try {
@@ -235,6 +258,7 @@ async function loadActive(manual: boolean): Promise<void> {
   if (active.value === 'bots') tasks.push(loadBots().catch((e: unknown) => e))
   if (active.value === 'system') tasks.push(loadSystem().catch((e: unknown) => e))
   if (active.value === 'verdicts') tasks.push(loadVerdicts().catch((e: unknown) => e))
+  if (active.value === 'accuracy') tasks.push(loadAccuracy().catch((e: unknown) => e))
   if (active.value === 'checks') {
     tasks.push(loadLatest().catch((e: unknown) => e))
     tasks.push(loadChecks().catch((e: unknown) => e))
@@ -277,6 +301,33 @@ function prevPage(): void {
 function nextPage(): void {
   offset.value = offset.value + HEALTH_PAGE_LIMIT
   void loadChecks().catch(() => undefined)
+}
+
+/* 人工静音：这套设计里唯一由人直接压住判定的通道。
+ * 静音只压到 WATCH，且必须带过期时间——永久静音等于把这条规则删掉。 */
+async function muteObject(kind: string, id: string, hours: number): Promise<void> {
+  try {
+    const r = await apiPost<any>(EP.strategyHealthPin, null, {
+      objectKind: kind,
+      objectId: id,
+      hours,
+      by: 'ui'
+    })
+    ui.toast('已静音 ' + hours + ' 小时（命中 ' + fmtInt(r?.pinned) + ' 条规则）', 'ok')
+    await loadActive(false)
+  } catch (err: any) {
+    ui.toast('静音失败：' + errText(err), 'err')
+  }
+}
+
+async function unmuteObject(kind: string, id: string): Promise<void> {
+  try {
+    const r = await apiPost<any>(EP.strategyHealthUnpin, null, { objectKind: kind, objectId: id })
+    ui.toast('已取消静音（清除 ' + fmtInt(r?.cleared) + ' 条）', 'ok')
+    await loadActive(false)
+  } catch (err: any) {
+    ui.toast('取消静音失败：' + errText(err), 'err')
+  }
 }
 
 /* 手动跑一轮 V3 体检：这是唯一会写库的动作，按钮要防重入 */
@@ -383,6 +434,12 @@ onMounted(() => {
           <select v-model="coinPick" class="health-pick">
             <option v-for="c in coins" :key="c.objectId" :value="c.objectId">{{ c.objectId }}</option>
           </select>
+          <button class="btn btn-sm" type="button" @click="muteObject('COIN', pickedCoin.objectId, 24)">
+            静音 24h
+          </button>
+          <button class="btn btn-sm" type="button" @click="unmuteObject('COIN', pickedCoin.objectId)">
+            取消静音
+          </button>
         </div>
         <p class="muted">{{ profileSummary(pickedCoin.profile) }}</p>
         <p v-if="pickedCoin.note" class="muted">{{ pickedCoin.note }}</p>
@@ -409,6 +466,12 @@ onMounted(() => {
           <select v-model="botPick" class="health-pick">
             <option v-for="b in bots" :key="b.objectId" :value="b.objectId">{{ b.objectId }}</option>
           </select>
+          <button class="btn btn-sm" type="button" @click="muteObject('BOT', pickedBot.objectId, 24)">
+            静音 24h
+          </button>
+          <button class="btn btn-sm" type="button" @click="unmuteObject('BOT', pickedBot.objectId)">
+            取消静音
+          </button>
         </div>
         <p class="muted">{{ survivalText(pickedBot.rules) }}</p>
         <p v-if="pickedBot.note" class="muted">{{ pickedBot.note }}</p>
@@ -455,6 +518,22 @@ onMounted(() => {
         <StateBlock v-if="verdictsLoading && !verdicts.length" kind="loading" text="加载中…" />
         <StateBlock v-else-if="verdictsFailed && !verdicts.length" kind="error" :text="verdictsError" />
         <DataTable v-else :cols="verdictTableCols" :rows="verdicts" empty-text="还没有判定流水" />
+      </div>
+    </div>
+
+    <!-- 规则准确率 -->
+    <div v-show="active === 'accuracy'" class="card">
+      <div class="card-head">
+        <h2>规则准确率</h2>
+        <span class="muted">
+          每条规则在 24h 之后回填「到底发生了没有」；命中率低的规则说明阈值偏离，而不是市场太吵。
+          分母为 0 时显示「样本不足」，不显示 0%。
+        </span>
+      </div>
+      <div class="table-wrap">
+        <StateBlock v-if="accuracyLoading && !accuracy.length" kind="loading" text="加载中…" />
+        <StateBlock v-else-if="accuracyFailed && !accuracy.length" kind="error" :text="accuracyError" />
+        <DataTable v-else :cols="accuracyTableCols" :rows="accuracy" empty-text="还没有任何规则跑满 24h 兑现窗口" />
       </div>
     </div>
 

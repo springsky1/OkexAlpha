@@ -48,7 +48,8 @@ class MigrationScriptsTest {
                 "017_health_coin_profile",
                 "018_dca_bot",
                 "019_health_state_release",
-                "020_health_check_p_value");
+                "020_health_check_p_value",
+                "021_health_action_log");
     }
 
     @Test

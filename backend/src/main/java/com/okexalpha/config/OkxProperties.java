@@ -90,9 +90,14 @@ public record OkxProperties(
          * @param maxUtilizationPct 资金利用率上限（高于则 WARN）
          * @param autoExitMode      自动处置档位：OFF 只提示 / REDUCE 减半 / FULL 全平；空值按 autoExit 折算
          * @param horizonHours      概率折算的时间窗（小时）：P 表示这么多小时内被击穿的概率
+         * @param actionCooldownMs  同一对象一次处置之后的冷却窗口：窗口内不再重复动手（G4），<=0 表示不冷却
          */
         public record Health(long intervalMs, boolean autoExit, int minUtilizationPct, int maxUtilizationPct,
-                String autoExitMode, double horizonHours) {
+                String autoExitMode, double horizonHours, long actionCooldownMs) {
+
+            // 刻意不提供少一个参数的便捷构造：record 有两条构造器时 Spring 的绑定会挑错那条，
+            // 整个 strategy.health 绑成 null（实测 OkxPropertiesBindingTest 会红）。少写 action-cooldown-ms
+            // 时由 yml 的默认值兜底，而不是靠 Java 重载。
 
             /** 规范化后的处置档位：只认 OFF / REDUCE / FULL，其余一律 OFF（宁可不动手）。 */
              public String effectiveAutoExitMode() {
@@ -159,7 +164,7 @@ public record OkxProperties(
                 new Db(true, true, true, 5),
                 new Strategy(true,
                         new Strategy.Shadow(5000L),
-                        new Strategy.Health(60000L, true, 20, 60, "FULL", 4d),
+                        new Strategy.Health(60000L, true, 20, 60, "FULL", 4d, 1_800_000L),
                         new Strategy.Backtest(2, 400, 0, 6.3d),
                         new Strategy.Trading(false, "SHADOW", null, null, null, 0.0005d, 0.0002d, 2d, 50, 50, 0d,
                                 500d, false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *"))));

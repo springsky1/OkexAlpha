@@ -41,7 +41,9 @@ public class SchemaInitializer implements ApplicationRunner {
             // 订单中心本地镜像（平台真实订单 / 已平仓仓位 / 逐笔成交）
             "okx_exchange_order", "okx_exchange_position", "okx_exchange_fill",
             // 健康度 V3（按币画像 / 跨轮状态机 / 判定流水 / 马丁机器人注册表），见 017、018 迁移
-            "okx_coin_profile", "okx_health_state", "okx_health_verdict", "okx_dca_bot");
+            "okx_coin_profile", "okx_health_state", "okx_health_verdict", "okx_dca_bot",
+            // 健康度处置动作流水（G4 动作后冷却），见 021 迁移
+            "okx_health_action_log");
 
     private final DataSource dataSource;
     private final JdbcTemplate jdbcTemplate;

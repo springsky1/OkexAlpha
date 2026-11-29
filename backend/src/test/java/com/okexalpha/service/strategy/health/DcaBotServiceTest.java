@@ -101,6 +101,143 @@ class DcaBotServiceTest {
                 + "\",\"state\":\"" + state + "\",\"direction\":\"long\",\"createTime\":\"1700000000000\"}");
     }
 
+    /** 官方 ongoing-list 里的一整行（数字全是字符串，与真实响应一致）。 */
+    private static JsonNode fullNode(String algoId, String instId) {
+        return MAPPER.readTree("{\"algoId\":\"" + algoId + "\",\"instId\":\"" + instId + "\""
+                + ",\"algoOrdType\":\"contract_dca\",\"state\":\"running\",\"direction\":\"long\""
+                + ",\"lever\":\"5\",\"initOrdAmt\":\"20\",\"safetyOrdAmt\":\"20\""
+                + ",\"maxSafetyOrds\":\"4\",\"pxSteps\":\"0.01\",\"pxStepsMult\":\"1\""
+                + ",\"volMult\":\"1.5\",\"tpPriceRange\":\"0.021\",\"slPct\":\"0.1\""
+                + ",\"slMode\":\"market\",\"ctVal\":\"0.01\",\"investmentAmt\":\"50\""
+                + ",\"tradeQuoteCcy\":\"USDT\",\"createTime\":\"1700000000000\"}");
+    }
+
+    @Test
+    @DisplayName("补登 DISCOVERED 时从官方 ongoing 抽出建仓参数，而不是写空快照")
+    void discoveredBotKeepsOngoingSnapshot() {
+        given(botService.ongoing(anyString())).willReturn(List.of(fullNode("999", INST)));
+        given(repository.touch(anyString(), anyString(), any(), any())).willReturn(0);
+        given(repository.liveBots()).willReturn(List.of());
+
+        service().reconcile();
+
+        ArgumentCaptor<String> snapshot = ArgumentCaptor.forClass(String.class);
+        verify(repository).upsertDiscovered(eq("999"), eq(INST), eq(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA),
+                eq("long"), eq("running"), snapshot.capture(), eq(1_700_000_000_000L), any());
+        // lever -> leverage：键名必须跟建仓时写的一致，HealthPlanMath 才认。
+        assertThat(snapshot.getValue()).contains("\"leverage\":\"5\"").contains("\"initOrdAmt\":\"20\"")
+                .contains("\"maxSafetyOrds\":\"4\"").contains("\"pxSteps\":\"0.01\"")
+                .contains("\"snapshotSource\":\"ONGOING\"");
+        // 官方回传的 tpPriceRange 是价格不是比例；当成 tpPct 写进快照会让 DCA_TP_FIT 永远判安全。
+        assertThat(snapshot.getValue()).contains("\"tpPrice\":\"0.021\"").doesNotContain("\"tpPct\"");
+    }
+
+    @Test
+    @DisplayName("official 行里没有杠杆或首单金额时不猜参数，保持空快照")
+    void discoveredBotWithoutPlanFieldsKeepsEmptySnapshot() {
+        given(botService.ongoing(anyString())).willReturn(List.of(node("999", INST, "running")));
+        given(repository.touch(anyString(), anyString(), any(), any())).willReturn(0);
+        given(repository.liveBots()).willReturn(List.of());
+
+        service().reconcile();
+
+        verify(repository).upsertDiscovered(eq("999"), eq(INST), eq(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA),
+                eq("long"), eq("running"), eq("{}"), any(), any());
+    }
+
+    @Test
+    @DisplayName("历史机器人快照为空时，本轮对账顺手回填一次")
+    void existingEmptySnapshotIsBackfilled() {
+        DcaBotRow empty = new DcaBotRow(ALGO, INST, MartingaleBotService.ALGO_TYPE_CONTRACT_DCA, "long",
+                DcaBotRow.STATE_RUNNING, OffsetDateTime.parse("2026-11-29T03:00:00Z"), "{}", 1, null, null, null,
+                1_700_000_000_000L, OffsetDateTime.parse("2026-11-29T03:00:00Z"),
+                OffsetDateTime.parse("2026-11-29T03:00:00Z"), null, null, DcaBotRow.SOURCE_DISCOVERED);
+        given(botService.ongoing(anyString())).willReturn(List.of(fullNode(ALGO, INST)));
+        given(repository.touch(anyString(), anyString(), any(), any())).willReturn(1);
+        given(repository.find(ALGO)).willReturn(empty);
+        given(repository.liveBots()).willReturn(List.of(empty));
+        given(repository.bumpParams(anyString(), anyString())).willReturn(1);
+
+        service().reconcile();
+
+        ArgumentCaptor<String> snapshot = ArgumentCaptor.forClass(String.class);
+        verify(repository).bumpParams(eq(ALGO), snapshot.capture());
+        assertThat(snapshot.getValue()).contains("\"leverage\":\"5\"");
+    }
+
+    /** 生产 18080 实测的一整行（AR-USDT-SWAP，字段与官方响应一字不差）。 */
+    private static JsonNode realArRow() {
+        return MAPPER.readTree("{\"algoClOrdId\":\"\",\"algoId\":\"4129661658878853120\""
+                + ",\"algoOrdType\":\"contract_dca\",\"cTime\":\"1795575908127\""
+                + ",\"ctVal\":\"0.1000\",\"direction\":\"short\",\"initOrdAmt\":\"2\""
+                + ",\"instId\":\"AR-USDT-SWAP\",\"investmentAmt\":\"9.5\",\"lever\":\"1\""
+                + ",\"maxSafetyOrds\":\"2\",\"pxSteps\":\"0.05\",\"pxStepsMult\":\"1\""
+                + ",\"safetyOrdAmt\":\"3\",\"slMode\":\"market\",\"slPct\":\"0.2\""
+                + ",\"state\":\"running\",\"tpPriceRange\":\"2.116631\",\"volMult\":\"1.5\"}");
+    }
+
+    @Test
+    @DisplayName("真实官方行能抽出完整快照，止盈按价格口径保存")
+    void realOngoingRowProducesCompleteSnapshot() {
+        String snapshot = service().snapshotFromOngoing(realArRow());
+
+        assertThat(snapshot).contains("\"leverage\":\"1\"").contains("\"initOrdAmt\":\"2\"")
+                .contains("\"safetyOrdAmt\":\"3\"").contains("\"maxSafetyOrds\":\"2\"")
+                .contains("\"pxSteps\":\"0.05\"").contains("\"volMult\":\"1.5\"")
+                .contains("\"slPct\":\"0.2\"").contains("\"ctVal\":\"0.1000\"")
+                .contains("\"tpPrice\":\"2.116631\"").doesNotContain("\"tpPct\"");
+        assertThat(DcaBotService.createdAtMs(realArRow())).isEqualTo(1_795_575_908_127L);
+    }
+
+    @Test
+    @DisplayName("官方 ongoing 只带 cTime 时也能落建仓时刻")
+    void discoveredBotUsesCTimeAsCreatedAt() {
+        given(botService.ongoing(anyString())).willReturn(List.of(fullNode("999", INST)));
+        given(repository.touch(anyString(), anyString(), any(), any())).willReturn(0);
+        given(repository.liveBots()).willReturn(List.of());
+
+        service().reconcile();
+
+        verify(repository).upsertDiscovered(eq("999"), eq(INST), eq(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA),
+                eq("long"), eq("running"), anyString(), eq(1_700_000_000_000L), any());
+    }
+
+    @Test
+    @DisplayName("ONGOING 快照缺止盈时只补 tpPrice，不动其它参数")
+    void ongoingSnapshotWithoutTpGetsTpPriceMerged() {
+        DcaBotRow legacy = new DcaBotRow(ALGO, INST, MartingaleBotService.ALGO_TYPE_CONTRACT_DCA, "long",
+                DcaBotRow.STATE_RUNNING, OffsetDateTime.parse("2026-11-29T03:00:00Z"),
+                "{\"leverage\":\"5\",\"pxSteps\":\"0.01\",\"snapshotSource\":\"ONGOING\"}", 1, 100d,
+                500d, 7, 1_700_000_000_000L, OffsetDateTime.parse("2026-11-29T03:00:00Z"),
+                OffsetDateTime.parse("2026-11-29T03:00:00Z"), null, null, DcaBotRow.SOURCE_DISCOVERED);
+        given(botService.ongoing(anyString())).willReturn(List.of(fullNode(ALGO, INST)));
+        given(repository.touch(anyString(), anyString(), any(), any())).willReturn(1);
+        given(repository.find(ALGO)).willReturn(legacy);
+        given(repository.liveBots()).willReturn(List.of(legacy));
+        given(repository.bumpParams(anyString(), anyString())).willReturn(1);
+
+        service().reconcile();
+
+        ArgumentCaptor<String> snapshot = ArgumentCaptor.forClass(String.class);
+        verify(repository).bumpParams(eq(ALGO), snapshot.capture());
+        // 只补止盈价：层距等权威字段保持原样。
+        assertThat(snapshot.getValue()).contains("\"tpPrice\":\"0.021\"")
+                .contains("\"pxSteps\":\"0.01\"").contains("\"tpPriceSource\":\"ONGOING\"");
+    }
+
+    @Test
+    @DisplayName("已有权威快照（建仓时记的）绝不被 ongoing 回读覆盖")
+    void existingCreateSnapshotIsNotOverwritten() {
+        given(botService.ongoing(anyString())).willReturn(List.of(fullNode(ALGO, INST)));
+        given(repository.touch(anyString(), anyString(), any(), any())).willReturn(1);
+        given(repository.find(ALGO)).willReturn(bot(ALGO, INST));
+        given(repository.liveBots()).willReturn(List.of(bot(ALGO, INST)));
+
+        service().reconcile();
+
+        verify(repository, never()).bumpParams(anyString(), anyString());
+    }
+
     @Test
     @DisplayName("官方接口不可用时本轮跳过，绝不把本地账本判死")
     void skippedWhenOngoingFetchFails() {
@@ -193,7 +330,7 @@ class DcaBotServiceTest {
 
         assertThat(result.discovered()).isEqualTo(1);
         verify(repository).upsertDiscovered(eq("999"), eq(INST), eq(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA),
-                eq("long"), eq("running"), eq(1_700_000_000_000L), any());
+                eq("long"), eq("running"), eq("{}"), eq(1_700_000_000_000L), any());
         verify(repository, never()).upsertCreate(any());
     }
 

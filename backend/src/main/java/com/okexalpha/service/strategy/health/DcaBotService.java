@@ -52,6 +52,9 @@ public class DcaBotService {
 
     private static final Logger log = LoggerFactory.getLogger(DcaBotService.class);
 
+    /** 空快照的规范写法（判定层把它当作「参数未知」，相关规则报 UNKNOWN）。 */
+    static final String EMPTY_SNAPSHOT = "{}";
+
     /** 对账轮询间隔默认值（properties 可用 okx.strategy.health.dca-reconcile-interval-ms 覆盖）。 */
     public static final long RECONCILE_INTERVAL_MS = 300_000L;
 
@@ -188,9 +191,11 @@ public class DcaBotService {
             int rows = instId.isBlank() ? 0 : repository.touch(algoId, instId, blankToNull(state), now);
             if (rows > 0) {
                 updated++;
+                backfillSnapshotIfMissing(algoId, node);
             } else {
                 repository.upsertDiscovered(algoId, instId, MartingaleBotService.ALGO_TYPE_CONTRACT_DCA,
-                        blankToNull(side), blankToNull(state), longOrNull(node.path("createTime")), now);
+                        blankToNull(side), blankToNull(state), snapshotFromOngoing(node),
+                        createdAtMs(node), now);
                 discovered++;
             }
         }
@@ -267,6 +272,158 @@ public class DcaBotService {
 
     // ------------------------------------------------------------------ 工具
 
+    /**
+     * 从官方 {@code ongoing-list} 的一行里抽出建仓参数，作为 DISCOVERED 机器人的快照。
+     *
+     * <p>为什么能这么做：官方 {@code /api/v5/tradingBot/dca/ongoing-list} 回传的对象本身就带全部建仓参数
+     * （direction / lever / initOrdAmt / safetyOrdAmt / maxSafetyOrds / pxSteps / pxStepsMult / volMult
+     * / tpPxRange / slPct / slMode / ctVal / investmentAmt），不必再调 position-details，也不必从成交价反推。</p>
+     *
+     * <p>写回时用与建仓时 paramsMap 一致的键名（initOrdAmt、pxSteps…），
+     * 这样 HealthPlanMath.planFromSnapshot 对两条来源一视同仁，无需分支。</p>
+     *
+     * <p>抽不全时返回 {} 而不是猜一个：空快照在判定层等价于「不知道」，相关规则报 UNKNOWN；
+     * 而猜出来的假参数会让 DCA_UNPROTECTED 这类规则给出「安全」的假结论——静默失明比未知更危险。</p>
+     */
+    /**
+     * 已有行但快照是空的（改造前登记的历史机器人），本轮顺手补一次。
+     *
+     * <p>只补「空快照」，不覆盖已有快照：CREATE 路径记的是当时真正提交的参数，比 ongoing 回读更权威；
+     * 参数被改动的识别交给 DCA_PARAM_DRIFT，不在这里偷偷改写历史。</p>
+     */
+    private void backfillSnapshotIfMissing(String algoId, JsonNode node) {
+        String snapshot = snapshotFromOngoing(node);
+        if (EMPTY_SNAPSHOT.equals(snapshot)) {
+            return;
+        }
+        DcaBotRow bot = repository.find(algoId);
+        if (bot == null) {
+            return;
+        }
+        if (isEmptySnapshot(bot.paramsSnapshot())) {
+            int rows = repository.bumpParams(algoId, snapshot);
+            if (rows > 0) {
+                log.info("马丁机器人参数快照已从官方 ongoing 回填 algoId={} instId={}", algoId, bot.instId());
+            }
+            return;
+        }
+        // 已有快照里缺止盈：旧版本把官方 tpPriceRange 当成 tpPct 写入（口径错），再往后干脆没写。
+        // 这里只补「止盈」这一个字段，不动 CREATE 路径记下的其它权威参数（层距、杠杆等）。
+        String patched = withTpPrice(bot.paramsSnapshot(), snapshot);
+        if (patched == null) {
+            return;
+        }
+        int rows = repository.bumpParams(algoId, patched);
+        if (rows > 0) {
+            log.info("马丁机器人参数快照补上止盈价 algoId={} instId={}", algoId, bot.instId());
+        }
+    }
+
+    /**
+     * 给已有快照补 {@code tpPrice}（官方 tpPriceRange）。
+     *
+     * <p>三条边界：已有 tpPct（本地建仓写的比例）就不动——它比回读更权威；
+     * 已有 tpPrice 也不动——已经补过；官方这轮没给止盈（O-USDT 这种空值）也不动，绝不猜。</p>
+     *
+     * @return 合并后的 JSON；无需改动或无法合并时返回 null
+     */
+    private String withTpPrice(String existingSnapshot, String ongoingSnapshot) {
+        try {
+            Map<String, Object> existing = objectMapper.readValue(existingSnapshot, Map.class);
+            if (existing == null || existing.isEmpty()) {
+                return null;
+            }
+            if (existing.get("tpPct") != null || existing.get("tpPrice") != null) {
+                return null;
+            }
+            // 只补「从 ongoing 回读来的」快照：CREATE 路径记的是当时真正提交的参数，比回读权威，
+            // 缺字段也不该被回读改写（那是 DCA_PARAM_DRIFT 的活，不是这里的静默修订）。
+            if (!"ONGOING".equals(asText(existing.get("snapshotSource")))) {
+                return null;
+            }
+            Map<String, Object> ongoing = objectMapper.readValue(ongoingSnapshot, Map.class);
+            Object tpPrice = ongoing == null ? null : ongoing.get("tpPrice");
+            if (tpPrice == null || asText(tpPrice).isBlank()) {
+                return null;
+            }
+            Map<String, Object> merged = new LinkedHashMap<>(existing);
+            merged.put("tpPrice", asText(tpPrice));
+            merged.put("tpPriceSource", "ONGOING");
+            return toJson(merged);
+        } catch (RuntimeException ex) {
+            log.warn("马丁机器人参数快照补止盈失败，保持原样：{}", ex.toString());
+            return null;
+        }
+    }
+
+    private static boolean isEmptySnapshot(String paramsSnapshot) {
+        if (paramsSnapshot == null || paramsSnapshot.isBlank()) {
+            return true;
+        }
+        String compact = paramsSnapshot.replaceAll("\\s+", "");
+        return compact.isEmpty() || EMPTY_SNAPSHOT.equals(compact);
+    }
+    String snapshotFromOngoing(JsonNode node) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return "{}";
+        }
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        copyField(snapshot, "direction", node, "direction");
+        copyField(snapshot, "leverage", node, "lever");
+        copyField(snapshot, "initOrdAmt", node, "initOrdAmt");
+        copyField(snapshot, "safetyOrdAmt", node, "safetyOrdAmt");
+        copyField(snapshot, "maxSafetyOrds", node, "maxSafetyOrds");
+        copyField(snapshot, "pxSteps", node, "pxSteps");
+        copyField(snapshot, "pxStepsMult", node, "pxStepsMult");
+        copyField(snapshot, "volMult", node, "volMult");
+        // 官方回传的是 tpPriceRange（止盈<b>价格</b>），不是 tpPct（价格百分比小数）。
+        // 两者口径差着好几个数量级：当成比例塞进 tpPct，DCA_TP_FIT 会把「0.3% 的止盈」读成「211% 的止盈」
+        // 从而永远判定「止盈远高于成本」——又是一次静默失明。所以这里原样保留成 tpPrice，
+        // 由 HealthPlanMath 用锚点价折算成 tpPct（官方定义：tpPriceRange = 当前持仓均价 × (1 ± tpPct)）。
+        copyField(snapshot, "tpPrice", node, "tpPriceRange");
+        copyField(snapshot, "slPct", node, "slPct");
+        copyField(snapshot, "slMode", node, "slMode");
+        copyField(snapshot, "ctVal", node, "ctVal");
+        copyField(snapshot, "algoOrdType", node, "algoOrdType");
+        copyField(snapshot, "tradeQuoteCcy", node, "tradeQuoteCcy");
+        copyField(snapshot, "investmentUsd", node, "investmentAmt");
+        if (!usableSnapshot(snapshot)) {
+            return "{}";
+        }
+        snapshot.put("snapshotSource", "ONGOING");
+        return toJson(snapshot);
+    }
+
+    /** 至少要有杠杆与首单金额，层位计划才搭得起来；缺一个就当没抽到。 */
+    private static boolean usableSnapshot(Map<String, Object> snapshot) {
+        return positive(numberOrNull(snapshot.get("leverage")))
+                && positive(numberOrNull(snapshot.get("initOrdAmt")));
+    }
+
+    private static boolean positive(Double value) {
+        return value != null && value > 0d && Double.isFinite(value);
+    }
+
+    /**
+     * 拷一个字段。官方把数字全写成字符串，这里原样保留文本，由 HealthPlanMath 负责解析；
+     * 对象/数组（如 triggerParams）序列化成 JSON 文本，避免下游误当数字。
+     */
+    private static boolean copyField(Map<String, Object> target, String targetKey, JsonNode node, String sourceKey) {
+        JsonNode value = node.get(sourceKey);
+        if (value == null || value.isNull() || value.isMissingNode()) {
+            return false;
+        }
+        if (value.isObject() || value.isArray()) {
+            target.put(targetKey, value.toString());
+            return true;
+        }
+        String text = value.asString("");
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        target.put(targetKey, text.trim());
+        return true;
+    }
     private String toJson(Map<String, Object> params) {
         try {
             return objectMapper.writeValueAsString(params);
@@ -316,5 +473,14 @@ public class DcaBotService {
         } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    /**
+     * 建仓时刻。官方 ongoing-list 用的是 {@code cTime}（实测），个别版本/文档写作 {@code createTime}，
+     * 两个都认；都缺时才返回 null（判定层按「首次发现时间」兜底）。
+     */
+    static Long createdAtMs(JsonNode node) {
+        Long fromCTime = longOrNull(node == null ? null : node.get("cTime"));
+        return fromCTime != null ? fromCTime : longOrNull(node == null ? null : node.get("createTime"));
     }
 }

@@ -21,6 +21,8 @@ import com.okexalpha.config.OkxProperties;
 import com.okexalpha.domain.CoinProfile;
 import com.okexalpha.domain.DcaBotRow;
 import com.okexalpha.domain.HealthStateRow;
+import com.okexalpha.domain.KlineRow;
+import com.okexalpha.domain.KlineType;
 import com.okexalpha.domain.PortfolioSnapshotRow;
 import com.okexalpha.domain.ShadowPositionRow;
 import com.okexalpha.repository.FundingRateRepository;
@@ -337,6 +339,110 @@ class HealthRunServiceTest {
 
     // ------------------------------------------------------------------ 夹具
 
+
+    // ------------------------------------------------------------ 锚点价兜底
+
+    @Test
+    @DisplayName("机器人挂在既无持仓也无影子价的币上时，用最新收盘价补锚点，不让整组规则失明")
+    void botWithoutPositionFallsBackToLastClose() {
+        given(coinProfileService.latestAll(anyList())).willReturn(Map.of(INST, profile(3.0d)));
+        given(dcaBotService.liveBots()).willReturn(List.of(bot(
+                "{\"direction\":\"long\",\"leverage\":\"5\",\"initOrdAmt\":\"3\","
+                        + "\"ctVal\":\"10\",\"maxSafetyOrds\":\"15\",\"safetyOrdAmt\":\"3\","
+                        + "\"pxSteps\":\"0.03\",\"volMult\":\"1.1\",\"tpPrice\":\"0.83\"}")));
+        // 交易所持仓与影子价都拿不到（真实场景：机器人空仓在挂单，或该币不在影子账本里）。
+        given(tradeClient.positions("SWAP")).willReturn(List.of());
+        given(shadowEngine.lastPrice(anyString())).willReturn(0d);
+        given(klineRepository.query(eq(INST), eq("1m"), eq(KlineType.CANDLE.name()), any(), any(), anyInt(),
+                anyBoolean())).willReturn(List.of(kline(0.8d)));
+
+        service.run();
+
+        // 锚点有了，计划就能建起来：三块依赖计划的规则不再「缺少层位计划」。
+        assertThat(ruleOf(HealthRules.DCA_SURVIVAL).level()).isNotEqualTo(HealthLevel.UNKNOWN);
+        assertThat(ruleOf(HealthRules.DCA_SURVIVAL).message()).doesNotContain("缺少层位计划");
+        assertThat(ruleOf(HealthRules.DCA_LAYER_FIT).level()).isNotEqualTo(HealthLevel.UNKNOWN);
+        assertThat(ruleOf(HealthRules.DCA_BUDGET).level()).isNotEqualTo(HealthLevel.UNKNOWN);
+        // 该机器人没设止损，止损相关的两条必须走「不适用」而不是编一个结论。
+        assertThat(ruleOf(HealthRules.DCA_UNPROTECTED).message()).contains("未设止损");
+    }
+
+    @Test
+    @DisplayName("连收盘价都取不到时仍然只报 UNKNOWN，不猜一个锚点")
+    void missingLastCloseKeepsPlanUnknown() {
+        given(dcaBotService.liveBots()).willReturn(List.of(bot(
+                "{\"direction\":\"long\",\"leverage\":\"5\",\"initOrdAmt\":\"3\","
+                        + "\"ctVal\":\"10\",\"maxSafetyOrds\":\"2\",\"pxSteps\":\"0.03\"}")));
+        given(klineRepository.query(anyString(), anyString(), anyString(), any(), any(), anyInt(), anyBoolean()))
+                .willReturn(List.of());
+
+        service.run();
+
+        Saved survival = ruleOf(HealthRules.DCA_SURVIVAL);
+        assertThat(survival.level()).isEqualTo(HealthLevel.UNKNOWN);
+        assertThat(survival.message()).contains("缺少层位计划");
+    }
+
+
+    @Test
+    @DisplayName("空仓时快照里的绝对止盈价不拿来对现价折算，宁可判「无止盈」")
+    void tpPriceIsNotRescaledAgainstCurrentPrice() {
+        given(coinProfileService.latestAll(anyList())).willReturn(Map.of(INST, profile(3.0d)));
+        given(dcaBotService.liveBots()).willReturn(List.of(bot(
+                "{\"direction\":\"long\",\"leverage\":\"5\",\"initOrdAmt\":\"3\","
+                        + "\"ctVal\":\"10\",\"maxSafetyOrds\":\"2\",\"pxSteps\":\"0.03\","
+                        + "\"tpPrice\":\"0.997\"}")));
+        given(klineRepository.query(anyString(), anyString(), anyString(), any(), any(), anyInt(), anyBoolean()))
+                .willReturn(List.of(kline(0.8d)));
+
+        service.run();
+
+        // 建仓均价 1.0 时的 0.3% 止盈，对现价 0.8 会折算成 24.6%——那是假安全，必须不出现。
+        Saved tp = ruleOf(HealthRules.DCA_TP_FIT);
+        assertThat(tp.message()).contains("不适用");
+        assertThat(tp.message()).doesNotContain("覆盖成本");
+        assertThat(tp.level()).isEqualTo(HealthLevel.OK);
+    }
+
+    @Test
+    @DisplayName("有持仓时按加权均价折算绝对止盈价，0.3% 的止盈就是 30bps")
+    void tpPriceUsesPositionAverageWhenPresent() throws Exception {
+        given(coinProfileService.latestAll(anyList())).willReturn(Map.of(INST, profile(3.0d)));
+        given(dcaBotService.liveBots()).willReturn(List.of(bot(
+                "{\"direction\":\"long\",\"leverage\":\"5\",\"initOrdAmt\":\"3\","
+                        + "\"ctVal\":\"10\",\"maxSafetyOrds\":\"2\",\"pxSteps\":\"0.03\","
+                        + "\"tpPrice\":\"0.997\"}")));
+        given(tradeClient.positions("SWAP")).willReturn(List.of(exchangePosition(1.0d, 0.5d, 5d, 1_000d)));
+
+        service.run();
+
+        Saved tp = ruleOf(HealthRules.DCA_TP_FIT);
+        assertThat(tp.message()).contains("30.0 bps").doesNotContain("不适用");
+    }
+
+    @Test
+    @DisplayName("账户持仓接口看不到机器人仓位时，用机器人自己的持仓均价折算止盈")
+    void botPositionsArePreferredOverAccountPositions() throws Exception {
+        given(coinProfileService.latestAll(anyList())).willReturn(Map.of(INST, profile(3.0d)));
+        given(dcaBotService.liveBots()).willReturn(List.of(bot(
+                "{\"direction\":\"long\",\"leverage\":\"5\",\"initOrdAmt\":\"3\","
+                        + "\"ctVal\":\"10\",\"maxSafetyOrds\":\"2\",\"pxSteps\":\"0.03\","
+                        + "\"tpPrice\":\"0.997\"}")));
+        // 账户持仓接口返回空表——实测多台机器人在这里看不到，不能因此判成「无仓位」。
+        given(tradeClient.positions("SWAP")).willReturn(List.of());
+        given(martingaleBotService.positions(ALGO)).willReturn(List.of(botPosition(1.0d, 5d, 1_000d)));
+
+        service.run();
+
+        Saved tp = ruleOf(HealthRules.DCA_TP_FIT);
+        assertThat(tp.message()).contains("30.0 bps").doesNotContain("不适用");
+    }
+
+    private static KlineRow kline(double close) {
+        return new KlineRow(KlineType.CANDLE.name(), INST, "1m", nowMs() - 60_000L, "SWAP", close, close, close,
+                close, 1d, 1d, close, true);
+    }
+
     private static long nowMs() {
         return Instant.now().toEpochMilli();
     }
@@ -356,6 +462,13 @@ class HealthRunServiceTest {
                 DcaBotRow.STATE_RUNNING, at(nowMs() - 600_000L), paramsJson, 1, 100d, 1_000d, 1,
                 nowMs() - 3_600_000L, at(nowMs() - 3_600_000L), at(nowMs()), null, null,
                 DcaBotRow.SOURCE_CREATE);
+    }
+
+    /** 机器人自己那条线的持仓（/tradingBot/dca/position-details 的字段形状）。 */
+    private static JsonNode botPosition(double avgPx, double leverage, double notionalUsd) throws Exception {
+        return MAPPER.readTree("{\"algoId\":\"" + ALGO + "\",\"instId\":\"" + INST + "\","
+                + "\"avgPx\":\"" + avgPx + "\",\"sz\":\"1\",\"liqPx\":\"0.5\","
+                + "\"notionalUsd\":\"" + notionalUsd + "\",\"lever\":\"" + leverage + "\"}");
     }
 
     private static JsonNode exchangePosition(double avgPx, double liqPx, double leverage, double notionalUsd)
