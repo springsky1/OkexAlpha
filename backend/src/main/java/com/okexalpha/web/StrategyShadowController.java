@@ -35,6 +35,8 @@ import com.okexalpha.web.dto.ShadowOpenRequest;
  *   <li>GET  /api/v1/strategy/shadow/open-preflight?instId=     复制开仓预检（最小张数/最新价/建议值）</li>
  *   <li>POST /api/v1/strategy/shadow/open                       复制一笔真实订单进影子账本（不发单）</li>
  *   <li>POST /api/v1/strategy/shadow/positions/{id}/close       手动平掉一个影子持仓</li>
+ *   <li>POST /api/v1/strategy/shadow/positions/close-all         一键清空影子账本（逐笔按最新价平仓）</li>
+ *   <li>POST /api/v1/strategy/shadow/ledger/reset                重建账本（停策略 + 清影子账本/回测/寻优历史）</li>
  *   <li>GET  /api/v1/strategy/health/latest                     最近一轮体检结论</li>
  *   <li>GET  /api/v1/strategy/health/checks?level=FAIL          体检历史</li>
  *   <li>POST /api/v1/strategy/health/check                      手动跑一轮体检</li>
@@ -107,6 +109,24 @@ public class StrategyShadowController {
     @PostMapping("/shadow/positions/{id}/close")
     public ApiResponse<Map<String, Object>> closePosition(@PathVariable long id) {
         return ApiResponse.ok(service.closePosition(id));
+    }
+
+    /** 一键清空影子账本：逐笔按最新价平仓（含手续费/资金费/订单流水），用于复盘重建。 */
+    @PostMapping("/shadow/positions/close-all")
+    public ApiResponse<Map<String, Object>> closeAllPositions() {
+        return ApiResponse.ok(service.closeAllPositions());
+    }
+
+    /**
+     * 重建账本：停策略 → 清影子行情账本 → 清回测与寻优历史 → 重设排期基准。
+     *
+     * <p>{@code keepScheduleBase=false} 时不写排期基准记录（比如只想清数据、不关心下次到期时刻）；默认写，
+     * 这样清完历史再提一批新回测时，自动寻优的排期不会因为基准消失而跳到明天。</p>
+     */
+    @PostMapping("/shadow/ledger/reset")
+    public ApiResponse<Map<String, Object>> resetLedger(
+            @RequestParam(defaultValue = "true") boolean keepScheduleBase) {
+        return ApiResponse.ok(service.resetLedger(keepScheduleBase));
     }
 
     @GetMapping("/health/latest")

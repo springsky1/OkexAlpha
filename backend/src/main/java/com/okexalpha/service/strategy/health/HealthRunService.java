@@ -1,0 +1,954 @@
+package com.okexalpha.service.strategy.health;
+
+import com.okexalpha.client.OkxApiClient;
+import com.okexalpha.client.OkxTradeClient;
+import com.okexalpha.config.OkxProperties;
+import com.okexalpha.domain.CoinProfile;
+import com.okexalpha.domain.DcaBotRow;
+import com.okexalpha.domain.FundingRateRow;
+import com.okexalpha.domain.HealthStateRow;
+import com.okexalpha.domain.KlineType;
+import com.okexalpha.domain.PortfolioSnapshotRow;
+import com.okexalpha.domain.ShadowPositionRow;
+import com.okexalpha.repository.FundingRateRepository;
+import com.okexalpha.repository.HealthStateRepository;
+import com.okexalpha.repository.HealthVerdictRepository;
+import com.okexalpha.repository.KlineRepository;
+import com.okexalpha.repository.ShadowRepository;
+import com.okexalpha.service.strategy.bot.MartingaleBotService;
+import com.okexalpha.service.strategy.live.RealAccountSource;
+import com.okexalpha.service.strategy.shadow.ShadowEngine;
+import com.okexalpha.service.sync.PositionTierService;
+import com.okexalpha.strategy.engine.ShadowMath;
+import com.okexalpha.strategy.engine.StrategyParams;
+import com.okexalpha.strategy.health.BotContext;
+import com.okexalpha.strategy.health.CoinContext;
+import com.okexalpha.strategy.health.CoinHealthRules;
+import com.okexalpha.strategy.health.CoinProfileService;
+import com.okexalpha.strategy.health.DataQuality;
+import com.okexalpha.strategy.health.DcaRules;
+import com.okexalpha.strategy.health.HealthArbiter;
+import com.okexalpha.strategy.health.HealthLevel;
+import com.okexalpha.strategy.health.HealthObjectKind;
+import com.okexalpha.strategy.health.HealthPlanMath;
+import com.okexalpha.strategy.health.HealthRules;
+import com.okexalpha.strategy.health.PortfolioRules;
+import com.okexalpha.strategy.health.RuleResult;
+import com.okexalpha.strategy.health.StressEngine;
+import com.okexalpha.strategy.health.SystemRules;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.OptionalDouble;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * 健康度体检的总编排（三轴状态模型的生产入口）。
+ *
+ * <p>本类只做四件事：<b>采集上下文 → 跑规则 → 过仲裁器 → 落三张表</b>。所有判断逻辑都在纯函数里
+ * （{@link CoinHealthRules} / {@link DcaRules} / {@link PortfolioRules} / {@link SystemRules} /
+ * {@link HealthArbiter}），本类不写任何阈值、不做任何降级——规则的正确性因此可以在单测里用固定输入
+ * 钉死，而不用起 Spring、不用连数据库。</p>
+ *
+ * <p>采集失败的语义必须区分清楚：<b>拿不到数据</b>要产出 UNKNOWN（可信度 UNAVAILABLE），
+ * <b>算出来是安全的</b>要产出 OK。二者混同是健康度系统最典型的误杀来源——一次网络抖动让所有币变成
+ * UNKNOWN 尚可接受，但变成 CRITICAL 就会把仓位平在最低点。因此本类里所有上游调用都单独 try/catch，
+ * 失败时降级成「该维度缺失」而不是「该维度告警」。</p>
+ */
+@Service
+public class HealthRunService {
+
+    private static final Logger log = LoggerFactory.getLogger(HealthRunService.class);
+
+    /** 单轮最多拉多少台机器人的子订单（每台一次上游调用，防止体检把限速吃光）。 */
+    private static final int MAX_SUB_ORDER_BOTS = 10;
+
+    /** 参数漂移比对的相对容差：交易所侧字符串精度有限，浮点直比会全员误报。 */
+    private static final double DRIFT_TOLERANCE = 1e-6;
+
+    /** DCA 机器人「状态卡住」的阈值。 */
+    private static final long STATE_STUCK_MS = 30L * 60_000L;
+
+    /** starting 状态的宽限期（比其它状态短：卡在启动通常意味着上游拒单）。 */
+    private static final long STARTING_STUCK_MS = 10L * 60_000L;
+
+    /** 1m K 线滞后超过这个量，可信度降为 DELAYED（高于此值只降级、不升级）。 */
+    private static final long KLINE_DELAYED_MS = 3L * 60_000L;
+
+    private final ShadowRepository shadowRepository;
+    private final ShadowEngine shadowEngine;
+    private final MartingaleBotService martingaleBotService;
+    private final DcaBotService dcaBotService;
+    private final CoinProfileService coinProfileService;
+    private final HealthStateRepository stateRepository;
+    private final HealthVerdictRepository verdictRepository;
+    private final PositionTierService positionTierService;
+    private final KlineRepository klineRepository;
+    private final FundingRateRepository fundingRateRepository;
+    private final OkxApiClient okxApiClient;
+    private final OkxTradeClient tradeClient;
+    private final RealAccountSource realAccountSource;
+    private final OkxProperties properties;
+    private final ObjectMapper objectMapper;
+
+    /** 上一轮体检的开始时刻（SYSTEM.SHADOW_SCHEDULER 用它判「体检自身是否停摆」）。 */
+    private final AtomicLong lastRunAtMs = new AtomicLong(0L);
+
+    public HealthRunService(ShadowRepository shadowRepository, ShadowEngine shadowEngine,
+            MartingaleBotService martingaleBotService, DcaBotService dcaBotService,
+            CoinProfileService coinProfileService, HealthStateRepository stateRepository,
+            HealthVerdictRepository verdictRepository, PositionTierService positionTierService,
+            KlineRepository klineRepository, FundingRateRepository fundingRateRepository,
+            OkxApiClient okxApiClient, OkxTradeClient tradeClient, RealAccountSource realAccountSource,
+            OkxProperties properties, ObjectMapper objectMapper) {
+        this.shadowRepository = shadowRepository;
+        this.shadowEngine = shadowEngine;
+        this.martingaleBotService = martingaleBotService;
+        this.dcaBotService = dcaBotService;
+        this.coinProfileService = coinProfileService;
+        this.stateRepository = stateRepository;
+        this.verdictRepository = verdictRepository;
+        this.positionTierService = positionTierService;
+        this.klineRepository = klineRepository;
+        this.fundingRateRepository = fundingRateRepository;
+        this.okxApiClient = okxApiClient;
+        this.tradeClient = tradeClient;
+        this.realAccountSource = realAccountSource;
+        this.properties = properties;
+        this.objectMapper = objectMapper;
+    }
+
+    /** 一轮体检的结果统计。 */
+    public record RunResult(int coins, int bots, int rules, int critical, int warn, int warnEffective,
+            int watch, int unknown, boolean blocking, long durationMs, String summary) {
+    }
+
+    // ------------------------------------------------------------------ 主流程
+
+    /**
+     * 跑一轮体检。
+     *
+     * <p>对象清单来自两处：影子账本的未平仓持仓（按币）、本地账本里仍活着的马丁机器人（按机器人）。
+     * 组合层与系统层每轮各出一次。任一段抛异常只影响该段，其它段照常落库——体检不该是原子的，
+     * 但也不该因为一个币的脏数据让全账户失明。</p>
+     */
+    public RunResult run() {
+        long startedAtMs = Instant.now().toEpochMilli();
+        OffsetDateTime batch = OffsetDateTime.ofInstant(Instant.ofEpochMilli(startedAtMs), ZoneOffset.UTC);
+        Tally tally = new Tally();
+        int coins = 0;
+        int bots = 0;
+        Map<String, Long> klineLagMs = new LinkedHashMap<>();
+        try {
+            Map<String, Double> prices = prices();
+            List<ShadowPositionRow> positions = shadowRepository.openPositions();
+            List<DcaBotRow> liveBots = dcaBotService.liveBots();
+            Set<String> instIds = new LinkedHashSet<>();
+            for (ShadowPositionRow pos : positions) {
+                if (pos.instId() != null && !pos.instId().isBlank()) {
+                    instIds.add(pos.instId());
+                }
+            }
+            for (DcaBotRow bot : liveBots) {
+                if (bot.instId() != null && !bot.instId().isBlank()) {
+                    instIds.add(bot.instId());
+                }
+            }
+            Map<String, CoinProfile> profiles = instIds.isEmpty()
+                    ? Map.of()
+                    : coinProfileService.latestAll(List.copyOf(instIds));
+
+            projects(positions, liveBots, profiles, prices, klineLagMs, batch, startedAtMs, tally);
+            coins = positions.size();
+            bots = liveBots.size();
+        } catch (RuntimeException ex) {
+            // 整体失败不能伪装成「全绿」，也不能清空上一轮状态：只记一条 UNKNOWN 让门禁看得见。
+            log.warn("健康度体检本轮失败，保留上一轮状态：{}", ex.toString());
+            tally.unknown++;
+        } finally {
+            lastRunAtMs.set(startedAtMs);
+        }
+        long durationMs = Instant.now().toEpochMilli() - startedAtMs;
+        String summary = "体检完成：持仓 " + coins + " 笔、机器人 " + bots + " 台、判定 " + tally.total()
+                + " 条（生效 CRITICAL " + tally.effectiveCritical + " / WARN " + tally.warn
+                + " / WATCH " + tally.watch + " / UNKNOWN " + tally.unknown + "）"
+                + (tally.blocking ? "，已置阻断位" : "");
+        return new RunResult(coins, bots, tally.total(), tally.critical, tally.warn, tally.effectiveCritical,
+                tally.watch, tally.unknown, tally.blocking, durationMs, summary);
+    }
+
+    private void projects(List<ShadowPositionRow> positions, List<DcaBotRow> liveBots,
+            Map<String, CoinProfile> profiles, Map<String, Double> prices, Map<String, Long> klineLagMs,
+            OffsetDateTime batch, long nowMs, Tally tally) {
+        Map<String, List<RuleResult>> byCoin = new LinkedHashMap<>();
+        Map<Long, StrategyParams> paramsById = shadowEngine.strategyParams();
+        for (ShadowPositionRow pos : positions) {
+            try {
+                byCoin.put(pos.instId(), coinRules(pos, paramsById, profiles.get(pos.instId()), prices,
+                        klineLagMs, nowMs));
+            } catch (RuntimeException ex) {
+                byCoin.put(pos.instId(), List.of(RuleResult.unknown(HealthRules.POS_LIQ_PROXIMITY,
+                        HealthObjectKind.COIN, String.valueOf(pos.instId()),
+                        "该持仓的健康度采集异常，本轮跳过：" + ex.getMessage(), Map.of())));
+            }
+        }
+        for (List<RuleResult> raw : byCoin.values()) {
+            persist(raw, batch, nowMs, tally);
+        }
+
+        List<ExPos> exchangePositions = exchangePositions();
+        List<BotFacts> botFacts = new ArrayList<>();
+        Map<String, JsonNode> ongoingById = indexByAlgoId(ongoingQuietly());
+        int subOrderBudget = MAX_SUB_ORDER_BOTS;
+        for (DcaBotRow bot : liveBots) {
+            List<Double> fills = subOrderBudget > 0 ? subOrderFills(bot.algoId()) : List.of();
+            if (subOrderBudget > 0 && !fills.isEmpty()) {
+                subOrderBudget--;
+            }
+            BotFacts facts;
+            try {
+                facts = botFacts(bot, ongoingById.get(bot.algoId()), profiles.get(bot.instId()), fills,
+                        exchangePositions, prices, nowMs);
+            } catch (RuntimeException ex) {
+                log.warn("机器人 {} 采集异常，本轮跳过：{}", bot.algoId(), ex.toString());
+                continue;
+            }
+            botFacts.add(facts);
+            persist(DcaRules.evaluate(facts.context()), batch, nowMs, tally);
+        }
+
+        try {
+            persist(portfolioRules(positions, botFacts, profiles, nowMs), batch, nowMs, tally);
+        } catch (RuntimeException ex) {
+            log.warn("组合层健康度计算失败：{}", ex.toString());
+        }
+        try {
+            persist(systemRules(klineLagMs, nowMs), batch, nowMs, tally);
+        } catch (RuntimeException ex) {
+            log.warn("系统层健康度计算失败：{}", ex.toString());
+        }
+    }
+
+    // ------------------------------------------------------------------ 按币
+
+    private List<RuleResult> coinRules(ShadowPositionRow pos, Map<Long, StrategyParams> paramsById,
+            CoinProfile profile, Map<String, Double> prices, Map<String, Long> klineLagMs, long nowMs) {
+        String instId = pos.instId();
+        boolean longSide = !StrategyParams.SHORT.equalsIgnoreCase(pos.side());
+        double markPx = markOf(pos, prices);
+        if (!(markPx > 0d)) {
+            // 价格拿不到：只产出 UNKNOWN。绝不能按 0 价去算距离——那会同时算出「100% 安全」与「已爆仓」。
+            return List.of(RuleResult.unknown(HealthRules.POS_PRICE_STALE, HealthObjectKind.COIN, instId,
+                    "拿不到该币标记价，本轮无法判断强平/止损距离", RuleResult.map("markPx", markPx)));
+        }
+        double leverage = positive(pos.leverage() == null ? 0d : pos.leverage(), 1d);
+        double entryPx = positive(pos.entryPx() == null ? 0d : pos.entryPx(), markPx);
+        double notionalUsd = positive(pos.notionalUsd() == null ? 0d : pos.notionalUsd(), 0d);
+        double marginUsd = positive(pos.marginUsd() == null ? 0d : pos.marginUsd(),
+                leverage > 0d ? notionalUsd / leverage : 0d);
+        double qty = entryPx > 0d ? notionalUsd / entryPx : 0d;
+        double contracts = contracts(notionalUsd, markPx, profile);
+        double mmr = mmrOf(instId, contracts);
+        double liqPx = positive(pos.liqPx() == null ? 0d : pos.liqPx(),
+                ShadowMath.liqPrice(entryPx, longSide, leverage));
+
+        StrategyParams params = pos.strategyId() == null ? null : paramsById.get(pos.strategyId());
+        double stopPx = 0d;
+        if (params != null && params.stopLossPct() > 0d && qty > 0d) {
+            stopPx = ShadowMath.stopPrice(entryPx, longSide, params.stopLossPct(), marginUsd, qty);
+        }
+        long openedAtMs = pos.openedAt() == null ? 0L : pos.openedAt().toInstant().toEpochMilli();
+        double uPnl = pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl();
+        double pnlPct = marginUsd > 0d
+                ? uPnl / marginUsd * 100d
+                : (longSide ? (markPx - entryPx) / entryPx : (entryPx - markPx) / entryPx) * 100d * leverage;
+
+        long lastKlineTsMs = lastKlineTs(instId);
+        klineLagMs.merge(instId,
+                lastKlineTsMs <= 0L ? Long.MAX_VALUE : Math.max(0L, nowMs - lastKlineTsMs), Math::max);
+        CoinContext ctx = new CoinContext(instId, longSide, markPx, liqPx, stopPx > 0d, stopPx, leverage,
+                notionalUsd, marginUsd, pnlPct, openedAtMs,
+                params == null ? 0d : params.maxHoldHours(), mmr, profile,
+                profile == null ? Double.NaN : safe(profile.er4h()),
+                profile == null ? Double.NaN : safe(profile.er30m()),
+                shadowRepository.latestFundingRate(instId), nextFundingTimeMs(instId), lastKlineTsMs, 60_000L,
+                coinProfileService.currentSpreadBps(instId), coinQuality(profile, lastKlineTsMs, nowMs), nowMs);
+        return CoinHealthRules.evaluate(ctx);
+    }
+
+    // ------------------------------------------------------------------ 按机器人
+
+    /** 采集一台机器人所需的全部事实，连同组装好的 {@link BotContext}。 */
+    private record BotFacts(BotContext context, double investmentUsd) {
+    }
+
+    private BotFacts botFacts(DcaBotRow bot, JsonNode ongoing, CoinProfile profile, List<Double> fills,
+            List<ExPos> exchangePositions, Map<String, Double> prices, long nowMs) {
+        String instId = bot.instId();
+        List<ExPos> positions = new ArrayList<>();
+        for (ExPos p : exchangePositions) {
+            if (instId != null && instId.equals(p.instId())) {
+                positions.add(p);
+            }
+        }
+        List<BotContext.Position> current = new ArrayList<>();
+        double contracts = 0d;
+        double anchorPx = 0d;
+        double anchorNotional = 0d;
+        for (ExPos p : positions) {
+            current.add(new BotContext.Position(p.instId(), p.longSide(), p.avgPx(), p.markPx(), p.liqPx(),
+                    p.contracts(), p.notionalUsd(), p.leverage()));
+            contracts += p.contracts();
+            if (p.avgPx() > 0d && p.notionalUsd() > 0d) {
+                anchorPx += p.avgPx() * p.notionalUsd();
+                anchorNotional += p.notionalUsd();
+            }
+        }
+        if (anchorNotional > 0d) {
+            anchorPx = anchorPx / anchorNotional;
+        }
+        if (!(anchorPx > 0d)) {
+            // 没仓位只有两种情况：还没成交，或者已经止盈走完。都用层位锚点价代替——只影响「距离类」展示。
+            anchorPx = prices.getOrDefault(instId, 0d);
+        }
+        StressEngine.Plan plan = HealthPlanMath.planFromSnapshot(instId, paramsNode(bot), anchorPx);
+        double mmr = plan == null ? StressEngine.DEFAULT_MMR : mmrOf(instId, contracts);
+        double investment = investmentOf(bot, plan);
+        double equity = equityUsd();
+        double cap = profile == null ? PortfolioRules.exposureCap(CoinProfile.TIER_C)
+                : profile.coinExposureLimit();
+
+        boolean vanished = ongoing == null;
+        boolean stateStuck = stateStuck(bot, nowMs);
+        String drift = paramDrift(bot, ongoing, positions);
+        String quality = coinQuality(profile, lastKlineTs(instId), nowMs);
+
+        BotContext ctx = new BotContext(bot, plan, profile, current, fills, investment, equity, cap,
+                stateStuck, vanished, drift != null, drift == null ? "" : drift, feeTaker(), mmr, quality,
+                profile == null ? Double.NaN : safe(profile.er4h()), nowMs);
+        return new BotFacts(ctx, investment);
+    }
+
+    /** 全成交所需的保证金总额：有本地快照就用层位重算，否则退回机器人登记的名义额。 */
+    private static double investmentOf(DcaBotRow bot, StressEngine.Plan plan) {
+        if (plan != null) {
+            double sum = 0d;
+            for (StressEngine.LayerFill layer : StressEngine.layers(plan)) {
+                sum += layer.marginUsd();
+            }
+            if (sum > 0d) {
+                return sum;
+            }
+        }
+        if (bot.investmentUsd() != null && bot.investmentUsd() > 0d) {
+            return bot.investmentUsd();
+        }
+        return 0d;
+    }
+
+    /** 机器人是否卡在某个过渡状态上。starting 的宽限期更短：卡住通常意味着上游一直拒单。 */
+    private static boolean stateStuck(DcaBotRow bot, long nowMs) {
+        String state = bot.state();
+        if (state == null || state.isBlank()) {
+            return false;
+        }
+        boolean transitional = DcaBotRow.STATE_STOPPING.equals(state)
+                || DcaBotRow.STATE_PENDING_SIGNAL.equals(state)
+                || DcaBotRow.STATE_NO_CLOSE_POSITION.equals(state)
+                || DcaBotRow.STATE_STARTING.equals(state);
+        if (!transitional) {
+            return false;
+        }
+        long since = bot.stateSince() != null ? bot.stateSince().toInstant().toEpochMilli()
+                : (bot.lastSeenAt() != null ? bot.lastSeenAt().toInstant().toEpochMilli() : nowMs);
+        long limit = DcaBotRow.STATE_STARTING.equals(state) ? STARTING_STUCK_MS : STATE_STUCK_MS;
+        return nowMs - since > limit;
+    }
+
+    /**
+     * 参数漂移：把建仓快照与「交易所现在看到的现实」逐项比。
+     *
+     * <p>只比能观测到的量——方向、杠杆、合约。官方 ongoing 不回传完整参数，硬去比 pxSteps 这类字段
+     * 只会得到一串「取不到所以不相等」的误报。比不出来的项一律算一致。</p>
+     */
+    private String paramDrift(DcaBotRow bot, JsonNode ongoing, List<ExPos> positions) {
+        JsonNode params = paramsNode(bot);
+        if (params == null || params.isNull() || params.isMissingNode()) {
+            return null;
+        }
+        List<String> drift = new ArrayList<>();
+        String snapshotSide = HealthPlanMath.text(params, "direction");
+        String ongoingSide = ongoing == null ? "" : ongoing.path("direction").asString("").trim();
+        if (!snapshotSide.isBlank() && !ongoingSide.isBlank()
+                && !snapshotSide.equalsIgnoreCase(ongoingSide)) {
+            drift.add("方向 " + snapshotSide + " → " + ongoingSide);
+        }
+        Double snapshotLever = HealthPlanMath.num(params, "leverage");
+        if (snapshotLever != null) {
+            for (ExPos p : positions) {
+                if (p.leverage() > 0d && Math.abs(p.leverage() - snapshotLever) > DRIFT_TOLERANCE) {
+                    drift.add("杠杆 " + fmt(snapshotLever) + " → " + fmt(p.leverage()));
+                    break;
+                }
+            }
+        }
+        return drift.isEmpty() ? null : String.join("；", drift);
+    }
+
+    // ------------------------------------------------------------------ 组合层
+
+    private List<RuleResult> portfolioRules(List<ShadowPositionRow> positions, List<BotFacts> botFacts,
+            Map<String, CoinProfile> profiles, long nowMs) {
+        Map<String, Double> perpetual = new LinkedHashMap<>();
+        for (ShadowPositionRow pos : positions) {
+            if (pos.instId() == null) {
+                continue;
+            }
+            double notional = positive(pos.notionalUsd() == null ? 0d : pos.notionalUsd(), 0d);
+            perpetual.merge(pos.instId(), notional, Double::sum);
+        }
+        Map<String, Double> botsFilled = new LinkedHashMap<>();
+        for (BotFacts facts : botFacts) {
+            String instId = facts.context().instId();
+            if (instId == null) {
+                continue;
+            }
+            botsFilled.merge(instId, facts.context().filledNotionalUsd(), Double::sum);
+        }
+        Set<String> instIds = new LinkedHashSet<>();
+        instIds.addAll(perpetual.keySet());
+        instIds.addAll(botsFilled.keySet());
+        List<PortfolioRules.CoinExposure> exposures = new ArrayList<>();
+        Map<String, String> qualityByInst = new LinkedHashMap<>();
+        for (String instId : instIds) {
+            CoinProfile profile = profiles.get(instId);
+            double perp = perpetual.getOrDefault(instId, 0d);
+            double bots = botsFilled.getOrDefault(instId, 0d);
+            String tier = profile == null || profile.liqTier() == null ? CoinProfile.TIER_C : profile.liqTier();
+            exposures.add(new PortfolioRules.CoinExposure(instId, perp, bots, tier));
+            qualityByInst.put(instId, profile == null ? DataQuality.PARTIAL : DataQuality.GOOD);
+        }
+
+        Map<String, Double> byCluster = new LinkedHashMap<>();
+        Map<String, List<String>> membersOf = new LinkedHashMap<>();
+        for (PortfolioRules.CoinExposure e : exposures) {
+            String cluster = PortfolioRules.clusterOf(e.instId());
+            byCluster.merge(cluster, e.totalNotionalUsd(), Double::sum);
+            membersOf.computeIfAbsent(cluster, k -> new ArrayList<>()).add(e.instId());
+        }
+        List<PortfolioRules.ClusterExposure> clusters = new ArrayList<>();
+        for (Map.Entry<String, Double> entry : byCluster.entrySet()) {
+            clusters.add(new PortfolioRules.ClusterExposure(entry.getKey(),
+                    List.copyOf(membersOf.getOrDefault(entry.getKey(), List.of())), entry.getValue()));
+        }
+
+        ShadowRepository.EquityStats stats = shadowRepository.portfolioEquityStats(nowMs);
+        // 实盘账户权益优先：本机快照表可能因为行情断流停更，而敞口是「现在」的敞口。
+        double equity = equityUsd();
+        if (!(equity > 0d)) {
+            equity = stats.latestEquityUsd();
+        }
+        List<RuleResult> out = new ArrayList<>(PortfolioRules.coinExposure(exposures, equity, qualityByInst));
+        out.addAll(PortfolioRules.clusterExposure(clusters, equity));
+        out.add(PortfolioRules.accountDrawdown(equity, stats.peakEquityUsd(), stats.latestUnrealizedPnlUsd()));
+        return out;
+    }
+
+    // ------------------------------------------------------------------ 系统层
+
+    private List<RuleResult> systemRules(Map<String, Long> klineLagMs, long nowMs) {
+        double worstLagRatio = 0d;
+        boolean anyLag = false;
+        for (Long lag : klineLagMs.values()) {
+            if (lag == null || lag == Long.MAX_VALUE) {
+                continue;
+            }
+            anyLag = true;
+            worstLagRatio = Math.max(worstLagRatio, (double) lag / 60_000d);
+        }
+        if (!anyLag) {
+            // 没有任何币需要校验：不是「一切正常」，而是「本轮无对象」。用 -1 让规则层明确说「没有需要校验的币」。
+            worstLagRatio = klineLagMs.isEmpty() ? -1d : Double.NaN;
+        }
+        long[] api = apiCounts();
+        long last = lastRunAtMs.get();
+        long schedulerLagMs = last <= 0L ? -1L : Math.max(0L, nowMs - last);
+        long intervalMs = properties.strategy().health().intervalMs();
+        double equity = equityUsd();
+        double margin = totalMarginUsd();
+        double utilization = equity > 0d ? margin / equity * 100d : -1d;
+        SystemRules.SystemContext ctx = new SystemRules.SystemContext(worstLagRatio,
+                api[0], api[1], api[2], api[3], runningBackfills(), schedulerLagMs, intervalMs, utilization,
+                properties.strategy().health().minUtilizationPct(),
+                properties.strategy().health().maxUtilizationPct(),
+                DataQuality.GOOD, nowMs);
+        return SystemRules.evaluate(ctx);
+    }
+
+    // ------------------------------------------------------------------ 落库
+
+    /** 本轮计数，顺带记住有没有产生阻断位。 */
+    private static final class Tally {
+        int critical;
+        int warn;
+        int effectiveCritical;
+        int watch;
+        int unknown;
+        boolean blocking;
+
+        /** 本轮是否出现「可信 + 已确认 + 阻断规则」的生效 CRITICAL。门禁与前端只看这个。 */
+        boolean hasBlocking() {
+            return blocking;
+        }
+
+        int total() {
+            return critical + warn + watch + unknown;
+        }
+    }
+
+    /** 上一轮体检的开始时刻（毫秒）；0 表示本进程还没跑过。 */
+    public long lastRunAtMs() {
+        return lastRunAtMs.get();
+    }
+
+    /**
+     * 体检的规则目录（前端与文档的单一来源）。
+     *
+     * <p>前端过去把 9 条规则名硬编码在 logic.ts 里，后端加一条规则前端就静默漏显示——规则目录必须由
+     * 后端给，前端只负责渲染。</p>
+     */
+    public List<Map<String, Object>> ruleCatalog() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (com.okexalpha.strategy.health.HealthRule rule : HealthRules.all()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", rule.id());
+            row.put("objectKind", rule.objectKind());
+            row.put("tag", rule.tag());
+            row.put("title", rule.title());
+            row.put("description", rule.description());
+            row.put("defaultAction", rule.defaultAction());
+            row.put("blocking", rule.blocking());
+            row.put("immediate", rule.immediate());
+            out.add(row);
+        }
+        return out;
+    }
+
+    /**
+     * 把某个对象本轮的规则结果过仲裁器并落库。
+     *
+     * <p>落库路径有两处，<b>必须是同一个事务语义</b>：state 表是「这一轮结论是什么」，
+     * verdict 表是「这一轮为什么这么判」。只写其中一张，下一轮就失去了确认计数（永远升不了级）
+     * 或者失去了事后校准能力（阈值永远调不准）。</p>
+     */
+    private void persist(List<RuleResult> raw, OffsetDateTime batch, long nowMs, Tally tally) {
+        if (raw == null || raw.isEmpty()) {
+            return;
+        }
+        List<RuleResult> gated = HealthArbiter.applyDimensionGate(raw);
+        for (RuleResult r : gated) {
+            HealthStateRow prev = null;
+            try {
+                prev = stateRepository.find(r.objectKind(), r.objectId(), r.ruleId()).orElse(null);
+            } catch (RuntimeException ex) {
+                log.warn("读取健康度状态失败 {} {} {}：{}", r.objectKind(), r.objectId(), r.ruleId(), ex.toString());
+            }
+            HealthArbiter.Decision decision = HealthArbiter.decide(prev, r, nowMs);
+            String level = decision.level();
+            HealthStateRow state = decision.state();
+            HealthStateRow row = new HealthStateRow(state.objectKind(), state.objectId(), state.rule(),
+                    state.level(), state.prevLevel(), state.confirmationCount(), state.releaseCount(),
+                    batch, state.pinnedUntil(), state.pinnedBy(), state.suppressedLevel(),
+                    metricJson(r), state.updatedAt());
+            try {
+                stateRepository.upsert(row);
+            } catch (RuntimeException ex) {
+                log.warn("写健康度状态失败 {} {} {}：{}", row.objectKind(), row.objectId(), row.rule(), ex.toString());
+            }
+            boolean blocking = r.blocking() && HealthLevel.blocksTrading(level);
+            tally.blocking = tally.blocking || blocking;
+            if (HealthLevel.CRITICAL.equals(r.level())) {
+                tally.critical++;
+            } else if (HealthLevel.WARN.equals(r.level())) {
+                tally.warn++;
+            } else if (HealthLevel.WATCH.equals(r.level())) {
+                tally.watch++;
+            } else if (HealthLevel.UNKNOWN.equals(r.level())) {
+                tally.unknown++;
+            }
+            if (HealthLevel.CRITICAL.equals(level)) {
+                tally.effectiveCritical++;
+            }
+            String stored = storageLevel(level);
+            try {
+                shadowRepository.insertHealthDetail(batch, r.ruleId(), stored, r.objectKind(), r.objectId(),
+                        r.message(), metricJson(r), r.objectKind(), r.objectId(), finiteOrNull(r.kValue()),
+                        finiteOrNull(r.pValue()), blocking, decision.state().confirmationCount());
+            } catch (RuntimeException ex) {
+                log.warn("写健康度明细失败 {}：{}", r.ruleId(), ex.toString());
+            }
+            try {
+                verdictRepository.insert(batch, r.objectKind(), r.objectId(), r.ruleId(), level, blocking,
+                        finiteOrNull(r.kValue()), finiteOrNull(r.pValue()), profileVersionOf(r),
+                        botParamsVersionOf(r), r.quality(), r.message(), metricJson(r));
+            } catch (RuntimeException ex) {
+                log.warn("写健康度判定流水失败 {}：{}", r.ruleId(), ex.toString());
+            }
+        }
+    }
+
+    /** okx_health_check.level 的 CHECK 只允许 OK/WARN/FAIL/UNKNOWN，五级要压成四级存。 */
+    static String storageLevel(String level) {
+        if (HealthLevel.CRITICAL.equals(level)) {
+            return "FAIL";
+        }
+        if (HealthLevel.WARN.equals(level) || HealthLevel.WATCH.equals(level)) {
+            return "WARN";
+        }
+        if (HealthLevel.OK.equals(level)) {
+            return "OK";
+        }
+        return "UNKNOWN";
+    }
+
+    private String metricJson(RuleResult r) {
+        try {
+            return objectMapper.writeValueAsString(r.metric());
+        } catch (RuntimeException ex) {
+            return "{}";
+        }
+    }
+
+    private static Double finiteOrNull(double value) {
+        return Double.isFinite(value) ? value : null;
+    }
+
+    private static Integer profileVersionOf(RuleResult r) {
+        Object raw = r.metric().get("profileVersion");
+        return raw instanceof Number n ? n.intValue() : null;
+    }
+
+    private static Integer botParamsVersionOf(RuleResult r) {
+        Object raw = r.metric().get("paramsVersion");
+        return raw instanceof Number n ? n.intValue() : null;
+    }
+
+    // ------------------------------------------------------------------ 采集工具
+
+    /** 交易所侧的一笔真实持仓（SWAP）。 */
+    private record ExPos(String instId, boolean longSide, double avgPx, double markPx, double liqPx,
+            double contracts, double notionalUsd, double leverage) {
+    }
+
+    /** 标记价：优先影子引擎本轮抓到的价，其次用持仓行自带的 markPx。 */
+    private double markOf(ShadowPositionRow pos, Map<String, Double> prices) {
+        Double live = pos.instId() == null ? null : prices.get(pos.instId());
+        if (live != null && live > 0d) {
+            return safe(live);
+        }
+        return pos.markPx() == null ? 0d : safe(pos.markPx());
+    }
+
+    /** 影子引擎本轮已知的标记价快照；拿不到时返回空表（不抛，否则整轮失明）。 */
+    private Map<String, Double> prices() {
+        Map<String, Double> out = new LinkedHashMap<>();
+        try {
+            for (ShadowPositionRow pos : shadowRepository.openPositions()) {
+                if (pos.instId() == null) {
+                    continue;
+                }
+                double px = shadowEngine.lastPrice(pos.instId());
+                if (px > 0d) {
+                    out.put(pos.instId(), px);
+                }
+            }
+        } catch (RuntimeException ex) {
+            log.warn("读取标记价失败，本轮价格以持仓行为准：{}", ex.toString());
+        }
+        return out;
+    }
+
+    /** 账户总权益：真实账户优先，读不到退回影子快照。 */
+    private double equityUsd() {
+        try {
+            RealAccountSource.Funds funds = realAccountSource.funds();
+            if (funds.available() && funds.equityUsd() > 0d) {
+                return funds.equityUsd();
+            }
+        } catch (RuntimeException ex) {
+            log.debug("读取真实账户权益失败，退回影子快照：{}", ex.toString());
+        }
+        try {
+            PortfolioSnapshotRow row = shadowRepository.latestPortfolio();
+            return row == null || row.equityUsd() == null ? 0d : safe(row.equityUsd());
+        } catch (RuntimeException ex) {
+            return 0d;
+        }
+    }
+
+    /** 全账户保证金占用（影子账本的未平仓保证金之和）。 */
+    private double totalMarginUsd() {
+        try {
+            return shadowRepository.totalOpenMargin();
+        } catch (RuntimeException ex) {
+            return 0d;
+        }
+    }
+
+    private long runningBackfills() {
+        try {
+            return shadowRepository.countRunningBackfills();
+        } catch (RuntimeException ex) {
+            return 0L;
+        }
+    }
+
+    /** 接口计数按端点组拆开：[行情总数, 行情失败, 交易总数, 交易失败]。 */
+    private long[] apiCounts() {
+        try {
+            return shadowRepository.apiOutcomeCountsByGroup(60);
+        } catch (RuntimeException ex) {
+            return new long[] {0L, 0L, 0L, 0L};
+        }
+    }
+
+    /** 交易所侧持仓；读不到就返回空表——机器人规则会退化成「看不到持仓」而非「持仓安全」。 */
+    private List<ExPos> exchangePositions() {
+        List<ExPos> out = new ArrayList<>();
+        List<JsonNode> nodes;
+        try {
+            nodes = tradeClient.positions("SWAP");
+        } catch (RuntimeException ex) {
+            log.debug("读取交易所持仓失败，本轮机器人侧按无持仓处理：{}", ex.toString());
+            return out;
+        }
+        if (nodes == null) {
+            return out;
+        }
+        for (JsonNode node : nodes) {
+            if (node == null) {
+                continue;
+            }
+            String instId = node.path("instId").asString("").trim();
+            double contracts = absNum(node, "pos");
+            if (instId.isEmpty() || !(contracts > 0d)) {
+                continue;
+            }
+            String posSide = node.path("posSide").asString("").trim();
+            boolean longSide = !"short".equalsIgnoreCase(posSide);
+            double markPx = absNum(node, "markPx");
+            double notional = absNum(node, "notionalUsd");
+            if (!(notional > 0d) && markPx > 0d) {
+                notional = contracts * markPx;
+            }
+            out.add(new ExPos(instId, longSide, absNum(node, "avgPx"), markPx, absNum(node, "liqPx"),
+                    contracts, notional, absNum(node, "lever")));
+        }
+        return out;
+    }
+
+    /** 官方 ongoing 列表；失败返回空表，让「消失」判断依赖对账而非本轮网络状况。 */
+    private List<JsonNode> ongoingQuietly() {
+        try {
+            List<JsonNode> nodes = martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA);
+            return nodes == null ? List.of() : nodes;
+        } catch (RuntimeException ex) {
+            log.debug("读取官方机器人列表失败，本轮不做消失判定：{}", ex.toString());
+            return List.of();
+        }
+    }
+
+    private static Map<String, JsonNode> indexByAlgoId(List<JsonNode> nodes) {
+        Map<String, JsonNode> out = new LinkedHashMap<>();
+        for (JsonNode node : nodes) {
+            if (node == null) {
+                continue;
+            }
+            String algoId = node.path("algoId").asString("").trim();
+            if (!algoId.isEmpty()) {
+                out.put(algoId, node);
+            }
+        }
+        return out;
+    }
+
+    /** 某机器人的加仓成交价序列；拿不到返回空表（子订单规则随之退成 OK，不猜）。 */
+    private List<Double> subOrderFills(String algoId) {
+        if (algoId == null || algoId.isBlank()) {
+            return List.of();
+        }
+        List<JsonNode> orders;
+        try {
+            orders = martingaleBotService.subOrders(algoId);
+        } catch (RuntimeException ex) {
+            return List.of();
+        }
+        if (orders == null || orders.isEmpty()) {
+            return List.of();
+        }
+        List<Double> fills = new ArrayList<>();
+        for (JsonNode order : orders) {
+            if (order == null) {
+                continue;
+            }
+            double px = absNum(order, "fillPx");
+            if (!(px > 0d)) {
+                px = absNum(order, "avgPx");
+            }
+            if (px > 0d) {
+                fills.add(px);
+            }
+        }
+        return fills;
+    }
+
+    /** 解析机器人建仓参数快照；JSON 坏了按「没有快照」处理，由规则层判 UNKNOWN。 */
+    private JsonNode paramsNode(DcaBotRow bot) {
+        String json = bot.paramsSnapshot();
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            return objectMapper.readTree(json);
+        } catch (RuntimeException ex) {
+            log.debug("机器人 {} 参数快照无法解析：{}", bot.algoId(), ex.toString());
+            return null;
+        }
+    }
+
+    /**
+     * 该币画像的可信度快评。
+     *
+     * <p>这里只区分三档：没有画像 / 数据不足 / 正常。更细的判定（CONFLICT 等）留给规则层——
+     * 采集层把「我拿到的数据有多旧」说清楚，规则层决定这个旧数据能支持到哪一级结论。</p>
+     */
+    private String coinQuality(CoinProfile profile, long lastKlineTsMs, long nowMs) {
+        if (profile == null || profile.insufficient() || !profile.sigmaUsable()) {
+            return DataQuality.PARTIAL;
+        }
+        if (lastKlineTsMs <= 0L) {
+            return DataQuality.PARTIAL;
+        }
+        if (nowMs - lastKlineTsMs > KLINE_DELAYED_MS) {
+            return DataQuality.DELAYED;
+        }
+        return DataQuality.GOOD;
+    }
+
+    private long lastKlineTs(String instId) {
+        if (instId == null || instId.isBlank()) {
+            return 0L;
+        }
+        try {
+            Long ts = klineRepository.maxTs(KlineType.CANDLE.name(), instId, "1m");
+            return ts == null ? 0L : ts;
+        } catch (RuntimeException ex) {
+            return 0L;
+        }
+    }
+
+    private Long nextFundingTimeMs(String instId) {
+        try {
+            List<FundingRateRow> rows = fundingRateRepository.query(instId, null, null, 1, true);
+            return rows.isEmpty() ? null : rows.get(0).nextFundingTimeMs();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    /** 维持保证金率；查不到用交易所通用下限兜底（不用 0：0 会把强平价算到无穷远）。 */
+    private double mmrOf(String instId, double contracts) {
+        if (instId == null || instId.isBlank()) {
+            return StressEngine.DEFAULT_MMR;
+        }
+        try {
+            OptionalDouble mmr = positionTierService.mmrFor(instId, contracts);
+            if (mmr.isPresent() && Double.isFinite(mmr.getAsDouble()) && mmr.getAsDouble() > 0d) {
+                return mmr.getAsDouble();
+            }
+        } catch (RuntimeException ex) {
+            log.debug("查询 {} 维持保证金率失败：{}", instId, ex.toString());
+        }
+        return StressEngine.DEFAULT_MMR;
+    }
+
+    /** 持仓折算成张数（stress 与 mmr 分档都按张数走）。没有 ctVal 时按 1 张 = 1 币兜底。 */
+    private static double contracts(double notionalUsd, double markPx, CoinProfile profile) {
+        if (!(notionalUsd > 0d) || !(markPx > 0d)) {
+            return 0d;
+        }
+        double ctVal = profile == null || profile.ctVal() == null || profile.ctVal() <= 0d
+                ? 1d
+                : profile.ctVal();
+        return notionalUsd / (ctVal * markPx);
+    }
+
+    /** 吃单费率：取策略默认参数里的费率，取不到用 0.0005（官方 VIP0 吃单）。 */
+    private double feeTaker() {
+        try {
+            StrategyParams params = shadowEngine.defaultParams();
+            if (params != null && params.feeTaker() > 0d) {
+                return params.feeTaker();
+            }
+        } catch (RuntimeException ex) {
+            log.debug("读取默认费率失败：{}", ex.toString());
+        }
+        return 0.0005d;
+    }
+
+    private static double absNum(JsonNode node, String field) {
+        if (node == null) {
+            return 0d;
+        }
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull() || value.isMissingNode()) {
+            return 0d;
+        }
+        double num;
+        if (value.isNumber()) {
+            num = value.asDouble();
+        } else {
+            String raw = value.asString("").trim();
+            if (raw.isEmpty()) {
+                return 0d;
+            }
+            try {
+                num = Double.parseDouble(raw);
+            } catch (NumberFormatException ex) {
+                return 0d;
+            }
+        }
+        if (!Double.isFinite(num)) {
+            return 0d;
+        }
+        return Math.abs(num);
+    }
+
+    private static double positive(double value, double fallback) {
+        return Double.isFinite(value) && value > 0d ? value : fallback;
+    }
+
+    private static double safe(double value) {
+        return Double.isFinite(value) ? value : 0d;
+    }
+
+    private static String fmt(double value) {
+        if (!Double.isFinite(value)) {
+            return "—";
+        }
+        return Math.abs(value - Math.rint(value)) < DRIFT_TOLERANCE
+                ? String.valueOf((long) Math.rint(value))
+                : String.valueOf(Math.round(value * 10_000d) / 10_000d);
+    }
+}

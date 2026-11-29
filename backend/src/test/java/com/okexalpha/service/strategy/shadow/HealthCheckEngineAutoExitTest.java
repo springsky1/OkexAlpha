@@ -113,6 +113,7 @@ class HealthCheckEngineAutoExitTest {
         return new OkxProperties(d.baseUrl(), d.connectTimeoutMs(), d.readTimeoutMs(), d.userAgent(), d.retry(),
                 d.rateLimit(), d.backfill(), d.sync(), d.schedule(), d.apiLog(), d.db(),
                 new OkxProperties.Strategy(s.enabled(), s.shadow(),
-                        new OkxProperties.Strategy.Health(60_000L, autoExit, 20, 60), s.backtest(), s.trading()));
+                        new OkxProperties.Strategy.Health(60_000L, autoExit, 20, 60, autoExit ? "FULL" : "OFF", 4d),
+                        s.backtest(), s.trading()));
     }
 }

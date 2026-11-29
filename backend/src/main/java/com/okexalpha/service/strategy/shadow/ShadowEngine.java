@@ -23,7 +23,6 @@ import com.okexalpha.error.BadRequestException;
 import com.okexalpha.domain.ShadowPositionRow;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.repository.ShadowRepository.ShadowStrategyRow;
-import com.okexalpha.service.strategy.live.AccountBudget;
 import com.okexalpha.strategy.engine.ShadowMath;
 import com.okexalpha.strategy.engine.ShadowSizing;
 import com.okexalpha.strategy.engine.StrategyParams;
@@ -38,12 +37,18 @@ import tools.jackson.databind.ObjectMapper;
  * 写 okx_shadow_order + okx_shadow_position → 最后写一条 okx_portfolio_snapshot。</p>
  *
  * <p>另支持「手工复制开仓」（{@link #openManual}）：把一笔真实订单按当前价写进影子账本，strategy_id 为空；
- * 这类持仓在 tick 末尾用 Trading 默认参数复用同一套管理逻辑（止盈/止损/强平/超时/加仓），同样占用 maxPositions 名额。</p>
+ * 这类持仓在 tick 末尾用 Trading 默认参数复用同一套管理逻辑（止盈/止损/强平/超时/加仓），同样占用
+ * {@code max-shadow-positions} 名额。</p>
  *
  * <p>开仓金额口径（R5）：默认取平台允许的<b>最小下单量</b>（okx_min_order.min_sz 张，名义 ≈ minNotionalUsd），
  * 这样每天可以开一批单笔最小仓，避免单个大持仓造成大幅亏损；只有显式给 okx_strategy.capital_per_coin_usd
  * 或 okx.strategy.trading.capital-per-coin-usd 时才按该金额放大。{@code okx.strategy.trading.min-lot-sizing=true}
  * 则强制只开最小张数（等价于把每笔保证金压到「1 张名义 ÷ 杠杆」），与真实单的 minSz 口径对齐。</p>
+ *
+ * <p><b>与真实账户解耦</b>：影子账本只用于策略跟踪与复盘，<b>不再</b>受真实账户余额/已用保证金约束
+ * （原来的共享账户闸门会让影子仓位被几百 U 的真实权益挡住，回测与影子对不上）。影子侧只保留策略自身的
+ * {@code accountCapitalUsd} 权益闸门（{@link ShadowMath#allowsLayer}），与 {@code MartingaleBacktester}
+ * 同一条判据；影子自己的开仓名额由 {@code okx.strategy.trading.max-shadow-positions} 单独控制。</p>
  */
 @Service
 public class ShadowEngine {
@@ -64,8 +69,6 @@ public class ShadowEngine {
     private final OkxApiClient client;
     private final OkxProperties properties;
     private final ObjectMapper objectMapper;
-    /** 共享账户预算：币间共享同一份权益，开仓/加仓都要过它（不能只看单币的 accountCapitalUsd）。 */
-    private final AccountBudget accountBudget;
 
     /** 已就「张数与名义不一致」告警过的持仓 id：历史脏行每 5 秒打一条会淹掉整个日志，只留首次。 */
     private final Set<Long> inconsistentWarned = ConcurrentHashMap.newKeySet();
@@ -77,12 +80,11 @@ public class ShadowEngine {
     private volatile Map<String, Double> lastPrices = Map.of();
 
     public ShadowEngine(ShadowRepository repository, OkxApiClient client, OkxProperties properties,
-            ObjectMapper objectMapper, AccountBudget accountBudget) {
+            ObjectMapper objectMapper) {
         this.repository = repository;
         this.client = client;
         this.properties = properties;
         this.objectMapper = objectMapper;
-        this.accountBudget = accountBudget;
     }
 
     /** 调度入口：固定间隔触发（默认 5s），上一轮没跑完就跳过本轮。 */
@@ -193,7 +195,7 @@ public class ShadowEngine {
             List<ShadowPositionRow> manual = repository.manualOpenPositions();
             Map<String, Double> prices = active.isEmpty() && manual.isEmpty() ? Map.of() : prices();
             lastPrices = prices;
-            int maxPositions = Math.max(1, properties.strategy().trading().maxPositions());
+            int maxPositions = Math.max(1, properties.strategy().trading().maxShadowPositions());
             for (ShadowStrategyRow strategy : active) {
                 StrategyParams params;
                 try {
@@ -209,6 +211,10 @@ public class ShadowEngine {
                 for (ShadowPositionRow pos : repository.openPositions(strategy.id())) {
                     byInst.put(pos.instId(), pos);
                 }
+                // 名额按策略独立计算，不再全局共享：影子账本只做复盘跟踪、不占真实资金，
+                // 全局名额会让先跑的策略（universe 547 币）一次吃满 50 笔，后面几个策略一笔都开不出来
+                // ——run 14/15 的 shadowOpened=0 就是这么来的，跟踪复盘的价值全丢了。
+                int strategyOpen = byInst.size();
                 for (String instId : universe) {
                     Double px = prices.get(instId);
                     if (px == null || px <= 0d) {
@@ -217,12 +223,13 @@ public class ShadowEngine {
                     }
                     ShadowPositionRow pos = byInst.get(instId);
                     if (pos == null) {
-                        if (repository.countOpenPositions() >= maxPositions) {
+                        if (strategyOpen >= maxPositions) {
                             skipped++;
                             continue;
                         }
                         if (openPosition(strategy, params, instId, px, longSide)) {
                             opened++;
+                            strategyOpen++;
                         } else {
                             skipped++;
                         }
@@ -239,7 +246,7 @@ public class ShadowEngine {
                     }
                 }
             }
-            // 手工持仓：不受策略 universe 限制，统一用 Trading 默认参数管理（同样计入 maxPositions 名额）
+            // 手工持仓：不受策略 universe 限制，统一用 Trading 默认参数管理（同样计入 max-shadow-positions 名额）
             if (!manual.isEmpty()) {
                 StrategyParams manualParams = defaultParams();
                 for (ShadowPositionRow pos : manual) {
@@ -322,11 +329,6 @@ public class ShadowEngine {
         long now = System.currentTimeMillis();
         long orderId = repository.insertOrder(spec.strategyId(), spec.instId(), longSide ? "buy" : "sell", "market", sz,
                 entry, notional, "FILLED", REASON_COPY_OPEN, now);
-        if (!accountBudget.allows(margin)) {
-            // 手工复制的是**已经发生**的真实成交：账本必须如实记，只留痕提示已超共享账户上限
-            log.warn("手工复制开仓 {} 超出共享账户上限：保证金 {}U（仍如实记账，请核对真实可用资金）", spec.instId(),
-                    round2(margin));
-        }
         long positionId = repository.insertPosition(spec.strategyId(), spec.instId(), side, sz, entry, spec.px(),
                 notional, 0d, spec.leverage(), liq, margin);
         return new ManualOpenResult(positionId, orderId, spec.instId(), side, sz, usedMinSz, entry, notional, margin,
@@ -382,10 +384,20 @@ public class ShadowEngine {
         if (!(perContract > 0d)) {
             return false;
         }
-        // 最小张数模式下只开 1 张：每笔保证金 = 该张名义 ÷ 杠杆，账户小也开得动，且与真实单（本就只开
-        // minSz）名义一致，影子/真实比对不会因为规模差 70 倍而永远是 SIZE_MISMATCH
-        double sz = ShadowSizing.openContracts(minOrder.minSz(), targetNotional(params), contract.ctVal(), entry,
-                contract.lotSz(), properties.strategy().trading().minLotSizing());
+        // 与官方合约马丁机器人（contract_dca）同口径开首层：机器人首单保证金 initOrdAmt 有 2 USDT 的平台下限
+        // （实测 initOrdAmt=1 被拒、=2 才建得出来），所以影子首层也按「2U 保证金（或最小张数所需保证金，取大者）
+        // × 杠杆」折成张数。只按 minSz 开 1 张的话，真实机器人开 2U 保证金、影子名义可能只有 0.04U
+        // （APE-USDT-SWAP ctVal=0.1、价 0.4），两边规模差几十倍，复盘无法对照。
+        double sz;
+        if (properties.strategy().trading().minLotSizing()) {
+            double lot = contract.lotSz() > 0d ? contract.lotSz() : 1d;
+            double minContracts = Math.max(minOrder.minSz(), lot);
+            double initMargin = ShadowSizing.initMarginUsd(perContract, minContracts, params.leverage());
+            sz = ShadowSizing.contractsForMargin(initMargin, perContract, params.leverage(), lot, minContracts);
+        } else {
+            sz = ShadowSizing.openContracts(minOrder.minSz(), targetNotional(params), contract.ctVal(), entry,
+                    contract.lotSz(), false, contract.inverse());
+        }
         if (sz <= 0d) {
             return false;
         }
@@ -394,39 +406,46 @@ public class ShadowEngine {
             return false;
         }
         double margin = notional / params.leverage();
-        // 共享账户闸门：单币权益够 ≠ 账户够。4 个币各按 3385U 权益满仓，加起来 13.5K，
-        // 而真实账户只有几百 U —— 不看这一步，影子会开出实盘永远开不出的仓位。
-        if (!accountBudget.allows(margin)) {
-            log.info("影子开仓跳过 {}：共享账户放不下 {}U 保证金", instId, round2(margin));
-            return false;
-        }
+        // 影子账本只做策略跟踪复盘，不再受真实账户余额约束（见类注释「与真实账户解耦」）
         double liq = ShadowMath.liqPrice(entry, longSide, params.leverage());
         long now = System.currentTimeMillis();
         repository.insertOrder(strategy.id(), instId, longSide ? "buy" : "sell", "market", sz, entry, notional,
                 "FILLED", REASON_OPEN, now);
         repository.insertPosition(strategy.id(), instId, longSide ? StrategyParams.LONG : StrategyParams.SHORT, sz,
                 entry, px, notional, 0d, params.leverage(), liq, margin);
-        warnIfInconsistent(instId, notional, sz, contract.ctVal(), entry);
+        warnIfInconsistent(instId, notional, sz, contract.ctVal(), entry, contract.inverse());
         return true;
     }
 
     /**
-     * 合约乘数快照：ctVal（一张合约的币数量）与 lotSz（最小变动张数）。
+     * 合约乘数快照：ctVal、lotSz（最小变动张数）与 inverse（是否币本位反向合约）。
      *
      * <p>ctVal <= 0 表示快照信息不足，此时<b>禁止</b>把 sz 当币数量参与盈亏计算。</p>
+     *
+     * <p>inverse=true 时（ctValCcy=USD）一张名义恒为 ctVal 美元、一张对应 ctVal/px 个币，
+     * 与线性合约（一张 = ctVal 个币，名义 = ctVal×px）完全不同，混用会把名义放大几个数量级。</p>
      */
-    private record ContractSpec(double ctVal, double lotSz) {
+    private record ContractSpec(double ctVal, double lotSz, boolean inverse) {
 
         double perContractUsd(double px) {
-            return ShadowSizing.perContractUsd(ctVal, px);
+            return ShadowSizing.perContractUsd(ctVal, px, inverse);
+        }
+
+        double coinQty(double contracts, double px) {
+            return ShadowSizing.coinQty(contracts, ctVal, px, inverse);
+        }
+
+        double contracts(double coinQty, double px) {
+            return ShadowSizing.contracts(coinQty, ctVal, px, inverse);
         }
     }
 
     private static ContractSpec contractOf(MinOrderRow minOrder) {
+        boolean inverse = minOrder != null && ShadowSizing.isInverse(minOrder.ctValCcy());
         double ctVal = minOrder == null ? 0d
-                : ShadowSizing.ctValue(minOrder.ctVal(), minOrder.notionalPerContractUsd(), minOrder.refPx());
+                : ShadowSizing.ctValue(minOrder.ctVal(), minOrder.notionalPerContractUsd(), minOrder.refPx(), inverse);
         double lot = minOrder == null || minOrder.lotSz() == null || minOrder.lotSz() <= 0d ? 1d : minOrder.lotSz();
-        return new ContractSpec(ctVal, lot);
+        return new ContractSpec(ctVal, lot, inverse);
     }
 
     private static double round2(double value) {
@@ -450,9 +469,10 @@ public class ShadowEngine {
      */
     private double positionCoinQty(ShadowPositionRow pos, ContractSpec contract, double entry) {
         double byNotional = pos.notionalUsd() != null && entry > 0d ? pos.notionalUsd() / entry : 0d;
-        double bySz = contract.ctVal() > 0d ? ShadowSizing.coinQty(pos.sz(), contract.ctVal()) : 0d;
+        double bySz = contract.ctVal() > 0d ? contract.coinQty(pos.sz(), entry) : 0d;
         boolean consistent = ShadowSizing.notionalConsistent(
-                pos.notionalUsd() == null ? 0d : pos.notionalUsd(), pos.sz(), contract.ctVal(), entry);
+                pos.notionalUsd() == null ? 0d : pos.notionalUsd(), pos.sz(), contract.ctVal(), entry,
+                contract.inverse());
         if (byNotional > 0d && !consistent) {
             if (inconsistentWarned.add(pos.id()) && inconsistentWarned.size() <= 20_000) {
                 log.warn("影子持仓 {}（{}）张数与名义不一致：sz={} ctVal={} notional={} entry={}，按名义反算币数量 {}",
@@ -464,10 +484,11 @@ public class ShadowEngine {
         return bySz > 0d ? bySz : byNotional;
     }
 
-    private static void warnIfInconsistent(String instId, double notional, double sz, double ctVal, double px) {
-        if (!ShadowSizing.notionalConsistent(notional, sz, ctVal, px)) {
-            log.warn("影子账本不变量告警 {}：notional={} 应约等于 sz({}) × ctVal({}) × px({})", instId, notional, sz,
-                    ctVal, px);
+    private static void warnIfInconsistent(String instId, double notional, double sz, double ctVal, double px,
+            boolean inverse) {
+        if (!ShadowSizing.notionalConsistent(notional, sz, ctVal, px, inverse)) {
+            log.warn("影子账本不变量告警 {}：notional={} 应约等于 sz({}) × 每张名义（ctVal={} px={} inverse={}）",
+                    instId, notional, sz, ctVal, px, inverse);
         }
     }
 
@@ -519,29 +540,54 @@ public class ShadowEngine {
             close(strategyId, params, pos, "SL", px, longSide, slip, false, coinQty);
             return new Outcome(true, false);
         }
-        // 3) 逆势加仓（马丁）：自首层入场价的不利幅度达到 layerStepPct 且未达最大层数
+        // 3) 逆势加仓（马丁）：与官方「合约马丁机器人」同口径 —— 加仓间距 pxSteps 逐层递增
+        //    （pxStepsMult=1 时第 k 层的触发距离是 k × layerStepPct，从首层入场价算起）。
+        //    旧实现对每一层都用同一个 layerStepPct 判据，一旦跌破首层阈值，之后每个 tick 都会再加一层。
         int layers = repository.countLayers(strategyId, pos.instId(), pos.openedAt());
         double adversePct = longSide ? (entry - px) / entry * 100d : (px - entry) / entry * 100d;
-        if (layers < params.maxLayers() && adversePct >= params.layerStepPct()) {
+        double layerStepPct = params.layerStepPct() * (layers + 1);
+        if (layers < params.maxLayers() && adversePct >= layerStepPct) {
             double base = ShadowMath.baseNotional(notional, params.layerScale(), layers);
             double addNotional = ShadowMath.layerNotional(base, params.layerScale(), layers + 1);
             double addPx = longSide ? px * (1d + slip) : px * (1d - slip);
             double addCoinQty = addNotional / addPx;
+            // min-lot-sizing=true 时与回测 minLotOnly 同口径：首层 minSz 张，加仓层 = minSz × layerScale^(层-1) 张。
+            // 不走这条分支的话，影子首层按 minSz 记账、加仓层却按「目标名义/价格」反算，两者会差出几十倍
+            // （AI-USDT-SWAP 首层 1 张，加仓层算出 2 张但名义仍按 100U 记，账本和回测对不上）。
+            if (properties.strategy().trading().minLotSizing() && contract.ctVal() > 0d) {
+                MinOrderRow layerMin = repository.findMinOrder(pos.instId());
+                double minSz = layerMin == null || layerMin.minSz() == null ? 0d : layerMin.minSz();
+                if (minSz > 0d) {
+                    double lot = contract.lotSz() > 0d ? contract.lotSz() : 1d;
+                    double minContracts = Math.max(minSz, lot);
+                    double perContract = contract.perContractUsd(addPx);
+                    int lev = Math.max(1, (int) Math.round(leverage));
+                    // 官方机器人的加仓单金额 safetyOrdAmt = initOrdAmt × volMult，之后每层再 × volMult，
+                    // 即第 k 层保证金 = initOrdAmt × layerScale^(k-1)；影子按同一序列折算张数。
+                    double initMargin = ShadowSizing.initMarginUsd(perContract, minContracts, lev);
+                    double layerMargin = initMargin * Math.pow(Math.max(1d, params.layerScale()), Math.max(0, layers));
+                    double layerContracts = ShadowSizing.contractsForMargin(layerMargin, perContract, lev, lot,
+                            minContracts);
+                    if (layerContracts > 0d) {
+                        addCoinQty = contract.coinQty(layerContracts, addPx);
+                        addNotional = perContract * layerContracts;
+                    }
+                }
+            }
             // 账户权益闸门：与 MartingaleBacktester 用同一判据（ShadowMath#allowsLayer）——
             // 已用保证金 + 新层保证金必须落在「账户权益 + 已实现盈亏」的 95% 以内，否则这一层不开。
             // 没有它影子会一直加到 8 层（峰值名义 3000U+），而策略推荐资金只有 100U，回测与实盘对不上。
-            // 两层闸门：本币权益（含已实现盈亏）够，且共享账户总保证金也放得下。
+            // 唯一闸门是本币权益（含已实现盈亏），与回测同口径；真实账户余额不再参与。
             boolean headroom = ShadowMath.allowsLayer(params.accountCapitalUsd(),
-                    repository.realizedPnl(strategyId, pos.instId()), margin, addNotional / leverage)
-                    && accountBudget.allows(addNotional / leverage);
+                    repository.realizedPnl(strategyId, pos.instId()), margin, addNotional / leverage);
             if (headroom && addCoinQty > 0d && Double.isFinite(addCoinQty)) {
                 double newCoinQty = coinQty + addCoinQty;
                 // 落库的张数必须由币数量反算（不再把币数量写进 sz 字段）
                 double addSz = contract.ctVal() > 0d
-                        ? roundToLot(ShadowSizing.contracts(addCoinQty, contract.ctVal()), contract.lotSz())
+                        ? roundToLot(contract.contracts(addCoinQty, addPx), contract.lotSz())
                         : addCoinQty;
                 double newSz = contract.ctVal() > 0d
-                        ? roundToLot(ShadowSizing.contracts(newCoinQty, contract.ctVal()), contract.lotSz())
+                        ? roundToLot(contract.contracts(newCoinQty, addPx), contract.lotSz())
                         : newCoinQty;
                 if (addSz > 0d && newSz > 0d && Double.isFinite(addSz) && Double.isFinite(newSz)) {
                     double newNotional = notional + addNotional;
@@ -553,7 +599,8 @@ public class ShadowEngine {
                             addPx, addNotional, "FILLED", REASON_LAYER, now);
                     repository.updatePosition(pos.id(), newSz, newAvg, px,
                             ShadowMath.unrealized(newAvg, px, newCoinQty, longSide), newNotional, newMargin, newLiq);
-                    warnIfInconsistent(pos.instId(), newNotional, newSz, contract.ctVal(), newAvg);
+                    warnIfInconsistent(pos.instId(), newNotional, newSz, contract.ctVal(), newAvg,
+                            contract.inverse());
                     return new Outcome(false, true);
                 }
             }

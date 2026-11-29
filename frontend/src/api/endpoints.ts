@@ -42,6 +42,17 @@ export const EP = {
   strategyAutopilotRun: '/api/v1/strategy/autopilot/run',
   strategyAutopilotRuns: '/api/v1/strategy/autopilot/runs',
 
+  /* 健康度 V3：按币 / 按机器人 / 组合系统 / 判定流水 / 规则准确率 */
+  strategyHealthRules: '/api/v1/strategy/health/rules',
+  strategyHealthCoins: '/api/v1/strategy/health/coins',
+  strategyHealthCoin: (instId: string) => '/api/v1/strategy/health/coins/' + encodeURIComponent(instId),
+  strategyHealthBots: '/api/v1/strategy/health/bots',
+  strategyHealthBot: (algoId: string) => '/api/v1/strategy/health/bots/' + encodeURIComponent(algoId),
+  strategyHealthSystem: '/api/v1/strategy/health/system',
+  strategyHealthVerdicts: '/api/v1/strategy/health/verdicts',
+  strategyHealthAccuracy: '/api/v1/strategy/health/accuracy',
+  strategyHealthRun: '/api/v1/strategy/health/run',
+
   strategyHealthChecks: '/api/v1/strategy/health/checks',
   strategyHealthLatest: '/api/v1/strategy/health/latest',
   strategyHealthCheck: '/api/v1/strategy/health/check',

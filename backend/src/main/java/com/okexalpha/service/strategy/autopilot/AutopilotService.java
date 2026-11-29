@@ -35,9 +35,12 @@ import com.okexalpha.repository.AutopilotRepository;
 import com.okexalpha.repository.BacktestRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.service.strategy.BacktestService;
+import com.okexalpha.service.strategy.bot.MartingaleBotService;
 import com.okexalpha.service.strategy.live.GateReport;
 import com.okexalpha.service.strategy.live.LiveTradingService;
 import com.okexalpha.service.strategy.shadow.ShadowEngine;
+import com.okexalpha.strategy.engine.BotMode;
+import com.okexalpha.strategy.engine.ParamPresets;
 import com.okexalpha.strategy.engine.ParamRanges;
 import com.okexalpha.strategy.engine.StrategyParams;
 import com.okexalpha.web.dto.BacktestRequest;
@@ -65,8 +68,12 @@ import jakarta.annotation.PostConstruct;
  * </ol>
  * <p>任一条不满足就整批跳过真实单（fail-closed），并把原因写进执行记录 detail。</p>
  *
- * <p>v1 边界：自动实盘只开<b>首层</b>仓（最小可开张数），不平仓、不加仓——仓位管理与风控仍由
- * 影子引擎和健康检查负责，避免自动链路在无人值守时做出不可逆动作。</p>
+ * <p>实盘口径：每一步都是<b>官方合约马丁机器人</b>（tradingBot/dca，algoOrdType=contract_dca），
+ * 首单保证金取平台最小下单名义 ÷ 杠杆（不低于 2U），加仓触发 / 止盈 / 止损 / 仓位生命周期全部由
+ * 交易所托管；同名币已有机器人（{@code /dca/ongoing-list}）时跳过，避免同币重复建仓。</p>
+ *
+ * <p>参数范围：{@code preset} 决定遍历哪一份范围（{@code default} / 保守 / 均衡 / 激进 /
+ * {@code okx_dca} / {@code all}），{@code all} 会逐一遍历并取第一个出 CANDIDATE 的批次。</p>
  */
 @Service
 public class AutopilotService {
@@ -86,6 +93,9 @@ public class AutopilotService {
      * 笔数上限只防手滑填出天文数字。
      */
     public static final int MAX_REAL_ORDERS = 500;
+
+    /** 连续这么多笔真实下单失败就熔断本批（单笔失败只跳过该笔）。 */
+    static final int MAX_REAL_ORDER_FAILURES = 3;
     /** SKIPPED 后的重试冷却：避免回测长时间占位时每分钟插一条跳过记录。 */
     static final long SKIP_RETRY_COOLDOWN_MS = 10 * 60_000L;
 
@@ -95,6 +105,7 @@ public class AutopilotService {
     private final ShadowEngine shadowEngine;
     private final ShadowRepository shadowRepository;
     private final LiveTradingService liveTradingService;
+    private final MartingaleBotService martingaleBotService;
     private final OkxTradeClient tradeClient;
     private final OkxProperties properties;
     private final ObjectMapper objectMapper;
@@ -111,7 +122,8 @@ public class AutopilotService {
 
     public AutopilotService(AutopilotRepository repository, BacktestRepository backtestRepository,
             BacktestService backtestService, ShadowEngine shadowEngine, ShadowRepository shadowRepository,
-            LiveTradingService liveTradingService, OkxTradeClient tradeClient, OkxProperties properties,
+            LiveTradingService liveTradingService, MartingaleBotService martingaleBotService,
+            OkxTradeClient tradeClient, OkxProperties properties,
             ObjectMapper objectMapper, @Qualifier("autopilotExecutor") Executor executor) {
         this.repository = repository;
         this.backtestRepository = backtestRepository;
@@ -119,6 +131,7 @@ public class AutopilotService {
         this.shadowEngine = shadowEngine;
         this.shadowRepository = shadowRepository;
         this.liveTradingService = liveTradingService;
+        this.martingaleBotService = martingaleBotService;
         this.tradeClient = tradeClient;
         this.properties = properties;
         this.objectMapper = objectMapper;
@@ -263,7 +276,7 @@ public class AutopilotService {
         String actor = update.actor() == null || update.actor().isBlank() ? "web" : update.actor().trim();
         repository.saveConfig(new AutopilotRepository.Config(merged.enabled(), merged.intervalDays(),
                 merged.runAt(), merged.bar(), merged.coinLimit(), merged.combos(), merged.autoPromote(),
-                merged.autoShadow(), merged.autoReal(), merged.maxRealOrders(), actor, null));
+                merged.autoShadow(), merged.autoReal(), merged.maxRealOrders(), merged.preset(), actor, null));
         log.info("自动寻优配置更新（{}）：{}", actor, repository.findConfig());
         return status();
     }
@@ -285,7 +298,58 @@ public class AutopilotService {
     /** 页面提交的部分配置（null = 保持原值）。 */
     public record ConfigUpdate(Boolean enabled, Integer intervalDays, String runAt, String bar, Integer coinLimit,
             Integer combos, Boolean autoPromote, Boolean autoShadow, Boolean autoReal, Integer maxRealOrders,
-            String actor) {
+            String preset, String actor) {
+    }
+
+    /**
+     * 预设 key 的合法取值：{@code default}（内置低杠杆浅层网格）+ {@link ParamPresets} 目录里的
+     * {@code conservative / balanced / aggressive / okx_dca}，外加 {@code all}（逐一遍历全部预设）。
+     */
+    public static java.util.List<String> presetKeys() {
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        keys.add(AutopilotRepository.DEFAULT_PRESET);
+        ParamPresets.catalog().forEach(p -> keys.add(p.key()));
+        keys.add("all");
+        return java.util.List.copyOf(keys);
+    }
+
+    /**
+     * 本次要遍历的预设 key（有序，含实际要提交的回测批次）。
+     *
+     * <p>{@code all} 展开成「默认 + 目录里每个预设」，其余 key 原样返回一个元素。
+     * 这样 runOnce 只按列表循环，不需要在多处判分支。</p>
+     */
+    public static java.util.List<String> presetsToRun(String preset) {
+        String key = preset == null || preset.isBlank() ? AutopilotRepository.DEFAULT_PRESET : preset.trim();
+        if ("all".equalsIgnoreCase(key)) {
+            java.util.List<String> keys = new java.util.ArrayList<>(presetKeys());
+            keys.remove("all");
+            return java.util.List.copyOf(keys);
+        }
+        return java.util.List.of(key);
+    }
+
+    /** 预设 key → 该批回测用的参数范围；未知 key 抛 400（由 merge 拦住，这里再兜一次）。 */
+    public static ParamRanges rangesOfPreset(String preset) {
+        String key = preset == null || preset.isBlank() ? AutopilotRepository.DEFAULT_PRESET : preset.trim();
+        if (AutopilotRepository.DEFAULT_PRESET.equalsIgnoreCase(key)) {
+            return defaultRanges();
+        }
+        ParamPresets hit = ParamPresets.byKey(key);
+        if (hit == null) {
+            throw new BadRequestException("未知的参数范围预设：" + key + "（可选：" + String.join("/", presetKeys()) + "）");
+        }
+        return hit.ranges();
+    }
+
+    /** 预设 key → 该批回测的策略形态（okx_dca 走官方合约马丁机器人口径，其余按本地回放）。 */
+    public static BotMode botOfPreset(String preset) {
+        String key = preset == null ? "" : preset.trim();
+        if (AutopilotRepository.DEFAULT_PRESET.equalsIgnoreCase(key)) {
+            return BotMode.LOCAL;
+        }
+        ParamPresets hit = ParamPresets.byKey(key);
+        return hit == null ? BotMode.LOCAL : hit.bot();
     }
 
     /** 开单类型（页面下拉）：NONE=仅回测、SHADOW=只开影子、REAL=只开真实、BOTH=影子和真实都开。 */
@@ -383,8 +447,17 @@ public class AutopilotService {
         if (autoReal && !autoPromote) {
             throw new BadRequestException("auto_real 依赖 auto_promote：先打开自动提升，才能自动下真实单");
         }
+        String preset = update.preset() == null || update.preset().isBlank()
+                ? current.preset()
+                : update.preset().trim().toLowerCase(java.util.Locale.ROOT);
+        if (preset == null || preset.isBlank()) {
+            preset = AutopilotRepository.DEFAULT_PRESET;
+        }
+        if (!presetKeys().contains(preset)) {
+            throw new BadRequestException("preset 必须是 " + String.join("/", presetKeys()) + "，收到：" + preset);
+        }
         return new AutopilotRepository.Config(enabled, intervalDays, runAt, bar, coinLimit, combos, autoPromote,
-                autoShadow, autoReal, maxRealOrders, current.updatedBy(), current.updatedAt());
+                autoShadow, autoReal, maxRealOrders, preset, current.updatedBy(), current.updatedAt());
     }
 
     // ------------------------------------------------------------ 执行
@@ -441,34 +514,83 @@ public class AutopilotService {
         }
 
         String label = "autopilot-" + LocalDate.now(ZONE) + "-" + runId;
-        // 参数范围用自动寻优自己的低风险网格（见 defaultRanges()），不再用回测服务默认的 648 组
-        long backtestRunId = backtestService.submit(new BacktestRequest(null, config.bar(), null, null,
-                config.coinLimit(), config.combos(), null, null, null, null, null, null, label, null,
-                defaultRanges()));
-        repository.attachBacktest(runId, backtestRunId);
-        detail.put("backtestRunId", backtestRunId);
-
-        String status = awaitBacktest(backtestRunId, detail);
-        if (!"DONE".equals(status)) {
-            repository.finishRun(runId, "FAILED", 0, 0, toJson(detail), "回测未正常完成：" + status, null);
-            return;
+        // 一个预设一批回测：配置的 preset=all 时逐一遍历（default → 保守 → 均衡 → 激进 → OKX 合约马丁）。
+        // minLotOnly=true：回测开仓口径与真实单一致（每层只开平台最小张数），筛出来的策略才可直接影子/实盘；
+        // bot=contract_dca 的预设还会把加仓口径切到首层等差（与官方机器人、影子引擎一致）。
+        List<String> presets = presetsToRun(config.preset());
+        detail.put("presets", presets);
+        List<Map<String, Object>> batches = new ArrayList<>();
+        Long backtestRunId = null;
+        Long candidateId = null;
+        String chosenPreset = null;
+        String failedStatus = null;
+        for (String preset : presets) {
+            ParamRanges ranges;
+            try {
+                ranges = rangesOfPreset(preset);
+            } catch (BadRequestException ex) {
+                Map<String, Object> bad = new LinkedHashMap<>();
+                bad.put("preset", preset);
+                bad.put("error", ex.getMessage());
+                batches.add(bad);
+                continue;
+            }
+            BotMode bot = botOfPreset(preset);
+            long btRunId = backtestService.submit(new BacktestRequest(null, config.bar(), null, null,
+                    config.coinLimit(), config.combos(), null, null, null, null, null, null,
+                    label + "-" + preset, null, ranges, Boolean.TRUE, bot.name()));
+            Map<String, Object> batch = new LinkedHashMap<>();
+            batch.put("preset", preset);
+            batch.put("bot", bot.name());
+            batch.put("backtestRunId", btRunId);
+            batches.add(batch);
+            // 执行记录只有一个 backtest_run_id 列：先挂第一个批次，选出冠军后再改挂冠军批次
+            if (backtestRunId == null) {
+                backtestRunId = btRunId;
+                repository.attachBacktest(runId, btRunId);
+                detail.put("backtestRunId", btRunId);
+            }
+            String status = awaitBacktest(btRunId, detail);
+            batch.put("status", status);
+            if (!"DONE".equals(status)) {
+                if (failedStatus == null) {
+                    failedStatus = status;
+                }
+                continue;
+            }
+            Map<String, Integer> verdicts = backtestRepository.countByVerdict(btRunId);
+            batch.put("verdicts", verdicts);
+            Long candidate = backtestRepository.findTopCandidateId(btRunId);
+            batch.put("candidateResultId", candidate);
+            // 按预设顺序取第一个出 CANDIDATE 的批次（保守在前，天然偏向低风险档）
+            if (candidate != null && candidateId == null) {
+                candidateId = candidate;
+                backtestRunId = btRunId;
+                chosenPreset = preset;
+            }
         }
+        detail.put("batches", batches);
 
-        Map<String, Integer> verdicts = backtestRepository.countByVerdict(backtestRunId);
-        detail.put("verdicts", verdicts);
-        Long candidateId = backtestRepository.findTopCandidateId(backtestRunId);
         if (candidateId == null) {
-            repository.finishRun(runId, "DONE", 0, 0, toJson(detail), "回测无 CANDIDATE 结果，本次不提升", null);
-            log.info("自动寻优 #{}：回测 {} 无 CANDIDATE（{}），不提升", runId, backtestRunId, verdicts);
+            if (backtestRunId == null) {
+                repository.finishRun(runId, "FAILED", 0, 0, toJson(detail),
+                        failedStatus == null ? "没有可执行的参数范围预设" : "回测未正常完成：" + failedStatus, null);
+                return;
+            }
+            String why = failedStatus == null ? "回测无 CANDIDATE 结果，本次不提升" : "回测未正常完成：" + failedStatus;
+            repository.finishRun(runId, "DONE", 0, 0, toJson(detail), why + "（遍历 " + presets.size() + " 个预设）", null);
+            log.info("自动寻优 #{}：{} 个预设均无 CANDIDATE（{}），不提升", runId, presets.size(), batches);
             return;
         }
         detail.put("candidateResultId", candidateId);
+        detail.put("chosenPreset", chosenPreset);
+        repository.attachBacktest(runId, backtestRunId);
 
         Long strategyId = null;
         if (config.autoPromote()) {
             String name = "auto-" + LocalDate.now(ZONE).toString().replace("-", "") + "-run" + backtestRunId;
             Map<String, Object> strategy = backtestService.promote(backtestRunId, candidateId, name,
-                    "自动寻优提升（autopilot run " + runId + "）");
+                    "自动寻优提升（autopilot run " + runId + (chosenPreset == null ? "" : "，preset " + chosenPreset) + "）");
             if (strategy != null && strategy.get("id") instanceof Number n) {
                 strategyId = n.longValue();
                 repository.attachStrategy(runId, strategyId);
@@ -537,11 +659,13 @@ public class AutopilotService {
     // ------------------------------------------------------------ 真实单
 
     /**
-     * 自动真实开仓：只开首层（最低可开张数），任一条闸门失败即整批跳过。
+     * 自动真实开仓：逐币创建<b>官方合约马丁机器人</b>（tradingBot/dca，algoOrdType=contract_dca），
+     * 任一条闸门失败即整批跳过。
      *
-     * <p>B1 口径：真实单是<b>探针单</b> —— 名义 = minSz × 一张面值（BTC 约 7U），而影子按目标名义
-     * （保证金 × 杠杆）下单，两者名义天然差一到两个数量级。双轨比对因此只看方向、价格与时机，
-     * 数量差异记 informational，不作为降级依据（要按名义对齐，得先有真实侧加仓/止盈闭环）。</p>
+     * <p>口径：加仓触发、止盈、止损、仓位生命周期全部由交易所托管，本地不再 5 秒轮询盯价。
+     * 首单保证金取「平台最小下单名义 ÷ 杠杆」与 2U 下限的大者（见 {@link MartingaleBotService}），
+     * 影子侧同一策略也按平台最小张数开仓，因此双轨的名义差只有手续费/滑点的量级，
+     * 不再是「只开首层、永不管理」的探针单。</p>
      *
      * @return 实际下单笔数
      */
@@ -577,10 +701,22 @@ public class AutopilotService {
 
         Set<String> held;
         try {
-            held = heldInstIds();
+            held = new HashSet<>(heldInstIds());
         } catch (RuntimeException ex) {
             detail.put("realSkip", "读取交易所持仓失败，fail-closed：" + ex.getMessage());
             return 0;
+        }
+        // 官方马丁机器人不产生本地持仓，但同一个币同时存在两个机器人会重复加仓，
+        // 所以必须在「已占用」里算上交易所正在跑的机器人。读失败只告警，不阻断整批。
+        try {
+            for (JsonNode node : martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)) {
+                String runningInst = node.path("instId").asText("");
+                if (!runningInst.isBlank()) {
+                    held.add(runningInst);
+                }
+            }
+        } catch (RuntimeException ex) {
+            log.warn("读取进行中的马丁机器人失败，本批可能重复建机器人：{}", ex.toString());
         }
 
         Map<String, Object> strategy = backtestRepository.findStrategy(strategyId);
@@ -601,15 +737,20 @@ public class AutopilotService {
             boolean longSide = !StrategyParams.SHORT.equalsIgnoreCase(params.path("side").asText("long"));
             side = longSide ? "buy" : "sell";
             posSide = longSide ? StrategyParams.LONG : StrategyParams.SHORT;
-            // 探针单的实际占用 = 名义 ÷ 杠杆；缺参数时按 1 倍（只会更保守），别让门禁按 0 保证金放行。
+            // 机器人首单的实际占用 = 名义 ÷ 杠杆；缺参数时按 1 倍（只会更保守），别让门禁按 0 保证金放行。
             leverage = Math.max(1d, params.path("leverage").asDouble(1d));
         } catch (Exception ex) {
             detail.put("realSkip", "策略参数不可解析，fail-closed：" + ex.getMessage());
             return 0;
         }
 
+        // 币本位合约（settleCcy 不是 USDT）要用对应币种做保证金：账户里没有那个币时交易所只会回
+        // "All operations failed"，白白占掉一次失败计数甚至拖垮整批。先取一次账户币种，缺的直接跳过。
+        Set<String> fundable = fundableCurrencies();
+        List<String> skippedNoMargin = new ArrayList<>();
+        List<String> errors = new ArrayList<>();
         for (String instId : instIds) {
-            if (placed.size() >= maxOrders) {
+            if (placed.size() >= maxOrders || errors.size() >= MAX_REAL_ORDER_FAILURES) {
                 break;
             }
             if (held.contains(instId)) {
@@ -619,33 +760,115 @@ public class AutopilotService {
             if (!ShadowEngine.usable(minOrder)) {
                 continue;
             }
-            double sz = minOrder.minSz();
-            double notional = minOrder.notionalPerContractUsd() * sz;
+            String settle = minOrder.settleCcy();
+            if (settle != null && !settle.isBlank() && !"USDT".equalsIgnoreCase(settle)
+                    && !fundable.contains(settle.toUpperCase(java.util.Locale.ROOT))) {
+                skippedNoMargin.add(instId + "(" + settle + ")");
+                continue;
+            }
+            // 先本地预演（不发单）拿到这个机器人的总投入名义，再决定要不要真的建。
+            Map<String, Object> preview = martingaleBotService.preview(instId, strategyId, null);
+            double notional = previewNotionalUsd(preview);
+            if (notional <= 0d) {
+                notional = minOrder.notionalPerContractUsd() * minOrder.minSz();
+            }
             if (notional > remaining) {
                 continue;
             }
             try {
-                Map<String, Object> result = liveTradingService.placeOrder(new LiveOrderRequest(instId, side, posSide,
-                        sz, "market", null, null, Boolean.FALSE, LiveTradingService.CONFIRM_REAL, leverage));
-                remaining -= notional;
+                // 开官方「合约马丁机器人」（tradingBot/dca，algoOrdType=contract_dca）：
+                // 加仓触发、止盈、止损全部由交易所托管，不再是「只开首层、永不管理」的探针单。
+                Map<String, Object> bot = martingaleBotService.create(instId, strategyId, null);
+                double investedNotional = asDouble(bot.get("notionalUsd"), notional);
+                double investedMargin = asDouble(bot.get("investmentUsd"), investedNotional / Math.max(1d, leverage));
+                remaining -= investedNotional;
+                String algoId = bot.get("algoId") == null ? null : String.valueOf(bot.get("algoId"));
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("instId", instId);
                 row.put("side", side);
-                row.put("sz", sz);
-                row.put("notionalUsd", notional);
-                row.put("ordId", result == null ? null : result.get("ordId"));
-                row.put("sCode", result == null ? null : result.get("sCode"));
+                row.put("direction", posSide);
+                row.put("algoId", algoId);
+                row.put("investmentUsd", investedMargin);
+                row.put("notionalUsd", investedNotional);
+                row.put("sz", minOrder.minSz());
+                row.put("botParams", bot.get("params"));
                 placed.add(row);
+                // 记一条真实下单审计流水：实盘日额度只认 reason LIKE 'LIVE_ORDER%' 的行。
+                try {
+                    shadowRepository.insertOrder(strategyId, instId, side, "market", minOrder.minSz(),
+                            minOrder.refPx() == null ? 0d : minOrder.refPx(), investedNotional, "FILLED",
+                            "LIVE_ORDER:BOT", System.currentTimeMillis());
+                } catch (RuntimeException auditEx) {
+                    log.warn("记录真实机器人审计流水失败（{}）：{}", instId, auditEx.toString());
+                }
             } catch (RuntimeException ex) {
-                detail.put("realError", instId + " -> " + ex.getMessage());
-                log.warn("自动真实下单失败（{}），停止本批：{}", instId, ex.toString());
-                break;
+                // 单笔失败只跳过这一笔：早期版本在这里 break，于是一笔币本位合约（例如账户里没有
+                // 对应币种保证金时 OKX 直接返回 "All operations failed"）就会让整批机器人建仓全部作废，
+                // 后面 4 笔本来能下的也没下。连续失败仍要熔断，避免交易所整体异常时刷单。
+                errors.add(instId + " -> " + ex.getMessage());
+                log.warn("自动真实下单失败（{}），跳过该笔：{}", instId, ex.toString());
+                if (errors.size() >= MAX_REAL_ORDER_FAILURES) {
+                    detail.put("realSkip", "连续 " + errors.size() + " 笔下单失败，本批熔断");
+                    break;
+                }
             }
         }
         detail.put("realOrders", placed);
+        if (!skippedNoMargin.isEmpty()) {
+            detail.put("realSkippedNoMargin", skippedNoMargin);
+        }
+        if (!errors.isEmpty()) {
+            detail.put("realErrors", errors);
+        }
         detail.put("realDailyCapUsd", cap);
         detail.put("realDailyUsedUsd", used);
         return placed.size();
+    }
+
+    /** 从 {@link MartingaleBotService#preview} 的结果里取机器人总投入名义（params.notionalUsd）。 */
+    @SuppressWarnings("unchecked")
+    private static double previewNotionalUsd(Map<String, Object> preview) {
+        if (preview == null) {
+            return 0d;
+        }
+        Object params = preview.get("params");
+        if (params instanceof Map<?, ?> map) {
+            return asDouble(map.get("notionalUsd"), 0d);
+        }
+        return 0d;
+    }
+
+    private static double asDouble(Object value, double fallback) {
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        if (value == null) {
+            return fallback;
+        }
+        try {
+            return Double.parseDouble(String.valueOf(value));
+        } catch (NumberFormatException ex) {
+            return fallback;
+        }
+    }
+
+    /** 账户里真正有可用余额的币种（大写），用于判断币本位合约能不能下。失败时返回空集合＝全部跳过。 */
+    private Set<String> fundableCurrencies() {
+        Set<String> ccys = new HashSet<>();
+        try {
+            for (JsonNode node : tradeClient.balance()) {
+                for (JsonNode detail : node.path("details")) {
+                    String ccy = detail.path("ccy").asText("").toUpperCase(java.util.Locale.ROOT);
+                    double eq = detail.path("eq").asDouble(0d);
+                    if (!ccy.isEmpty() && eq > 0d) {
+                        ccys.add(ccy);
+                    }
+                }
+            }
+        } catch (RuntimeException ex) {
+            log.warn("读取账户币种失败，本次不下币本位合约：{}", ex.toString());
+        }
+        return ccys;
     }
 
     private Set<String> heldInstIds() {
@@ -702,6 +925,8 @@ public class AutopilotService {
         out.put("autoReal", config.autoReal());
         out.put("orderType", orderTypeOf(config.autoShadow(), config.autoReal()));
         out.put("maxRealOrders", config.maxRealOrders());
+        out.put("preset", config.preset());
+        out.put("presetOptions", presetKeys());
         out.put("updatedBy", config.updatedBy());
         out.put("updatedAt", config.updatedAt() == null ? null : config.updatedAt().toString());
         return out;

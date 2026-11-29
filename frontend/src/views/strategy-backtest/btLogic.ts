@@ -16,7 +16,15 @@ import {
   toLocalInput
 } from '../../lib/format'
 import { COLOR_AXIS, COLOR_DOWN, COLOR_GRID, COLOR_UP, NL, TAB } from '../../lib/labels'
-import { emptyRangesForm, rangesToPayload, type BtRangesFormState, type BtRangesPayload } from './btRanges'
+import {
+  BT_BOT_CONTRACT_DCA,
+  BT_BOT_LOCAL,
+  emptyRangesForm,
+  rangesToPayload,
+  type BtBotMode,
+  type BtRangesFormState,
+  type BtRangesPayload
+} from './btRanges'
 
 /* 只有 PENDING/RUNNING 需要轮询 */
 export const BT_ACTIVE_STATUSES = ['PENDING', 'RUNNING']
@@ -165,6 +173,8 @@ export interface BtSubmitFormState {
   coinLimit: string
   /** 选中的参数范围预设 key（null = 自定义/默认） */
   rangesPreset: string | null
+  /** 策略形态：LOCAL 本地回放 / CONTRACT_DCA 官方合约马丁机器人口径 */
+  bot: BtBotMode
   /** 参数范围（可选）：6 个维度全空 = 用内置网格 */
   ranges: BtRangesFormState
 }
@@ -181,6 +191,8 @@ export interface BtSubmitBody {
   marginUsd?: number
   /** 自定义参数范围；全空时不带该字段（服务端走内置 648 组网格） */
   ranges?: BtRangesPayload
+  /** 策略形态；LOCAL 时可省略（服务端默认本地回放） */
+  bot?: string
 }
 
 /* ---------- 后端 JSON 字符串字段容错解析 ---------- */
@@ -396,6 +408,8 @@ export function btBuildPayload(form: BtSubmitFormState): BtPayloadResult {
   if (maxHold.value !== undefined) body.maxHoldHours = maxHold.value
   if (margin.value !== undefined) body.marginUsd = margin.value
   if (ranges) body.ranges = ranges
+  // 形态只有机器人口径才需要下传：LOCAL 是服务端默认，少传一个字段就少一个兼容面
+  if (form.bot === BT_BOT_CONTRACT_DCA) body.bot = BT_BOT_CONTRACT_DCA
   return { ok: true, body: body }
 }
 
@@ -410,6 +424,7 @@ export const BT_FORM_DEFAULTS: BtSubmitFormState = {
   maxHold: '48',
   coinLimit: '12',
   rangesPreset: null,
+  bot: BT_BOT_LOCAL,
   ranges: emptyRangesForm()
 }
 
@@ -427,6 +442,7 @@ export function btSampleForm(now: number): BtSubmitFormState {
     maxHold: '48',
     coinLimit: '12',
     rangesPreset: null,
+    bot: BT_BOT_LOCAL,
     ranges: emptyRangesForm()
   }
 }

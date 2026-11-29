@@ -418,10 +418,22 @@ CREATE TABLE IF NOT EXISTS okx_health_check (
     inst_id    text,
     message    text,
     metric     jsonb,
-    CONSTRAINT ck_okx_health_level CHECK (level IN ('OK', 'WARN', 'FAIL'))
+    object_kind        text,
+    object_id          text,
+    k_value            double precision,
+    blocking           boolean NOT NULL DEFAULT false,
+    confirmation_count integer NOT NULL DEFAULT 0,
+    CONSTRAINT ck_okx_health_level CHECK (level IN ('OK', 'WARN', 'FAIL', 'UNKNOWN'))
 );
 CREATE INDEX IF NOT EXISTS idx_okx_health_time ON okx_health_check (checked_at DESC);
 CREATE INDEX IF NOT EXISTS idx_okx_health_rule ON okx_health_check (rule, checked_at DESC);
+CREATE INDEX IF NOT EXISTS idx_okx_health_object ON okx_health_check (object_kind, object_id, checked_at DESC);
+COMMENT ON COLUMN okx_health_check.level IS
+    'OK / WARN / FAIL / UNKNOWN；UNKNOWN 只能由「数据不可用」产生，不能由「算不出来」产生';
+COMMENT ON COLUMN okx_health_check.blocking IS
+    'true 才允许阻断下单；advisory 级结论 blocking=false，只提示不动交易';
+COMMENT ON COLUMN okx_health_check.k_value IS
+    '本条判定用的归一化距离（几倍 sigma），与币种无关，便于复盘阈值';
 
 -- 22b. 数据质量快照（每日 00:10 UTC 留档：缺口 C1/C2、合法性 C4、对齐 C5、聚合一致性 C6）
 -- 与 db/migrations/011_daily_martingale.sql 等价：全新库建表在这里，老库靠迁移补齐。
@@ -572,3 +584,140 @@ CREATE TABLE IF NOT EXISTS okx_runtime_setting (
     updated_at    timestamptz NOT NULL DEFAULT now()
 );
 COMMENT ON TABLE okx_runtime_setting IS '运行期开关键值表（页面写入、启动读回）；trading.mode 的第一来源';
+
+-- 28. 按币画像快照（健康度 V3）：每币每次刷新递增一版，历史版本保留用于复盘「当时用的阈值」。
+-- 与 db/migrations/017_health_coin_profile.sql 等价：全新库建表在这里，老库靠迁移补齐。
+CREATE TABLE IF NOT EXISTS okx_coin_profile (
+    inst_id              text        NOT NULL,
+    profile_version      integer     NOT NULL,
+    computed_at          timestamptz NOT NULL DEFAULT now(),
+    window_start_ms      bigint,
+    window_end_ms        bigint,
+    sigma_1h_pct         double precision,
+    sigma_pctl_30d       double precision,
+    atr_pct_1m           double precision,
+    jump_count_30d       integer,
+    up_down_asym         double precision,
+    vol_regime           text,
+    er_30m               double precision,
+    er_4h                double precision,
+    max_adverse_bounce_30d double precision,
+    range_duration_p50_ms bigint,
+    spread_bps_med       double precision,
+    spread_bps_p99       double precision,
+    turnover_usd_24h     double precision,
+    liq_tier             text,
+    depth_ratio          double precision,
+    mark_vs_last_bps     double precision,
+    mark_vs_candle_bps   double precision,
+    exit_impact_bps      double precision,
+    funding_pctl_50      double precision,
+    funding_pctl_95      double precision,
+    oi_change_24h_pct    double precision,
+    ls_ratio_pctl        double precision,
+    sample_days          integer,
+    threshold_source     text,
+    insufficient         boolean     NOT NULL DEFAULT false,
+    ct_val               numeric,
+    lot_sz               numeric,
+    min_sz               numeric,
+    min_notional_usd     double precision,
+    max_lever            double precision,
+    quality              text,
+    detail               jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (inst_id, profile_version)
+);
+CREATE INDEX IF NOT EXISTS idx_okx_coin_profile_latest ON okx_coin_profile (inst_id, computed_at DESC);
+COMMENT ON TABLE okx_coin_profile IS
+    '按币画像快照（健康度 V3）：每币每次刷新递增一版，历史版本保留用于复盘「当时用的阈值」';
+COMMENT ON COLUMN okx_coin_profile.insufficient IS
+    '样本不足（上市 <7d 或有效样本 <200 根）：该币所有规则最高只能到 WATCH，永不判 CRITICAL';
+COMMENT ON COLUMN okx_coin_profile.threshold_source IS
+    '阈值来源 SELF(自身 30d 样本充足) / PEER(同类收缩 50%) / GLOBAL(全市场兜底)；前端必须展示';
+
+-- 29. 健康度跨轮状态机：每个 (对象, 规则) 一行，承载持续性确认计数、迟滞上一级与人工 pin。
+-- 与 db/migrations/017_health_coin_profile.sql 等价。
+CREATE TABLE IF NOT EXISTS okx_health_state (
+    object_kind          text        NOT NULL,
+    object_id            text        NOT NULL,
+    rule                 text        NOT NULL,
+    level                text        NOT NULL,
+    prev_level           text,
+    confirmation_count   integer     NOT NULL DEFAULT 0,
+    release_count        integer     NOT NULL DEFAULT 0,
+    last_seen_at         timestamptz,
+    pinned_until         timestamptz,
+    pinned_by            text,
+    suppressed_level     text,
+    metric               jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    updated_at           timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (object_kind, object_id, rule)
+);
+CREATE INDEX IF NOT EXISTS idx_okx_health_state_level ON okx_health_state (level, updated_at DESC);
+COMMENT ON TABLE okx_health_state IS
+    '健康度跨轮状态机：每个 (对象, 规则) 一行，承载持续性确认计数、迟滞上一级与人工 pin';
+COMMENT ON COLUMN okx_health_state.release_count IS
+    '连续「判定已回落」的轮数；达到阈值才真正降低级别，用于迟滞防抖（db/migrations/019_health_state_release.sql）';
+
+-- 30. 健康度判定流水 + 事后回填：每条告警都能回答「后来风险发生了吗」，用于校准阈值与统计误报率。
+-- 与 db/migrations/017_health_coin_profile.sql 等价。
+CREATE TABLE IF NOT EXISTS okx_health_verdict (
+    id                   bigserial PRIMARY KEY,
+    checked_at           timestamptz NOT NULL DEFAULT now(),
+    object_kind          text        NOT NULL,
+    object_id            text        NOT NULL,
+    rule                 text        NOT NULL,
+    level                text        NOT NULL,
+    blocking             boolean     NOT NULL DEFAULT false,
+    k_value              double precision,
+    p_value              double precision,
+    profile_version      integer,
+    bot_params_version   integer,
+    data_quality         text,
+    message              text,
+    metric               jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    action_taken         text,
+    outcome_1h           text,
+    outcome_4h           text,
+    outcome_24h          text,
+    outcome_checked_at   timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_okx_health_verdict_object ON okx_health_verdict (object_kind, object_id, checked_at DESC);
+CREATE INDEX IF NOT EXISTS idx_okx_health_verdict_rule ON okx_health_verdict (rule, checked_at DESC);
+CREATE INDEX IF NOT EXISTS idx_okx_health_verdict_pending ON okx_health_verdict (checked_at) WHERE outcome_24h IS NULL;
+COMMENT ON TABLE okx_health_verdict IS
+    '健康度判定流水 + 事后回填：每条告警都能回答「后来风险发生了吗」，用于校准阈值与计算误报率';
+COMMENT ON COLUMN okx_health_verdict.k_value IS
+    '归一化距离 k = |mark - 目标价| / mark / (sigma1h)，k 越小越危险；与币种无关，可直接横向比较';
+COMMENT ON COLUMN okx_health_verdict.p_value IS
+    'H 小时窗口内被击穿的概率 P = 2*Φ(-k)，H 默认 4 小时';
+
+-- 31. OKX 合约马丁机器人本地注册表：algoId ↔ 建仓参数快照。
+-- 与 db/migrations/018_dca_bot.sql 等价。
+CREATE TABLE IF NOT EXISTS okx_dca_bot (
+    algo_id              text        PRIMARY KEY,
+    inst_id              text        NOT NULL,
+    algo_ord_type        text        NOT NULL DEFAULT 'contract_dca',
+    side                 text,
+    state                text,
+    state_since          timestamptz,
+    params_snapshot      jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    params_version       integer     NOT NULL DEFAULT 1,
+    investment_usd       double precision,
+    notional_usd         double precision,
+    profile_version_at_create integer,
+    created_at_ms        bigint,
+    discovered_at        timestamptz NOT NULL DEFAULT now(),
+    last_seen_at         timestamptz,
+    closed_at            timestamptz,
+    stop_reason          text,
+    source               text        NOT NULL DEFAULT 'CREATE'
+);
+CREATE INDEX IF NOT EXISTS idx_okx_dca_bot_inst ON okx_dca_bot (inst_id, state);
+CREATE INDEX IF NOT EXISTS idx_okx_dca_bot_live ON okx_dca_bot (last_seen_at DESC) WHERE closed_at IS NULL;
+COMMENT ON TABLE okx_dca_bot IS
+    'OKX 合约马丁机器人本地注册表：algoId ↔ 建仓参数快照，是参数漂移与机器人消失对账的唯一依据';
+COMMENT ON COLUMN okx_dca_bot.params_snapshot IS
+    '建仓时刻提交给 OKX 的完整参数；与交易所实际参数不一致即 DCA_PARAM_DRIFT';
+COMMENT ON COLUMN okx_dca_bot.source IS
+    'CREATE = 本系统下单后落库；DISCOVERED = 对账时从交易所发现（网页手工建、历史遗留）';

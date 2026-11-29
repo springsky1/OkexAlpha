@@ -415,4 +415,162 @@ class MartingaleBacktesterTest {
         BacktestTrade t = out.trades().get(0);
         assertThat(t.layers()).isEqualTo(2);
     }
+
+    @Test
+    @DisplayName("minLotOnly：首层按官方机器人 2U 保证金下限折张数")
+    void minLotOnlyOpensPlatformMinSize() {
+        // ctVal=0.01、minSz=1、lotSz=1、价格 100 → 每张名义 1U。合约马丁机器人首单保证金下限是 2U
+        // （initOrdAmt=1 会被交易所拒绝），lev10 → 名义 20U → 20 张 = 0.2 币。
+        ContractSpec spec = new ContractSpec(0.01d, 1d, 1d);
+        EngineConfig cfg = EngineConfig.standard().withContract(spec).withMinLotOnly(true);
+        StrategyParams p = params(StrategyParams.LONG, 100, 10, 3, 2, 1d, 5, 90, 24);
+
+        BacktestOutcome out = MartingaleBacktester.run(List.of(
+                bar(0, 100, 100.1, 99.9, 100),
+                bar(1, 100, 100.2, 99.5, 100),
+                bar(2, 105, 106, 104, 105.5)), p, cfg);
+
+        BacktestTrade t = out.trades().get(0);
+        // 首层 20 张 × ctVal 0.01 = 0.2 币；名义 20U = 2U 保证金 × 杠杆 10
+        assertThat(t.qty()).isCloseTo(0.2d, within(1e-9));
+        assertThat(t.notionalUsd()).isCloseTo(20d, within(0.5d));
+        assertThat(t.layers()).isGreaterThanOrEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("minLotOnly 下加仓层仍按 layerScale 放大：1、2、4 张（最小张数的整数倍）")
+    void minLotOnlyLayersScaleFromMinSize() {
+        ContractSpec spec = new ContractSpec(0.01d, 1d, 1d);
+        EngineConfig cfg = EngineConfig.standard().withContract(spec).withMinLotOnly(true);
+        StrategyParams p = new StrategyParams(StrategyParams.LONG, 100, 10, 5, 2, 2d, 50, 90, 24,
+                0d, 0d, 0d, 0d, 10_000d);
+
+        BacktestOutcome out = MartingaleBacktester.run(List.of(
+                bar(0, 100, 100.05, 99.9, 100),
+                bar(1, 100, 100.05, 97.9, 98),
+                bar(2, 98, 98.05, 95.9, 96.1),
+                bar(3, 96.1, 96.2, 94.05, 94.2),
+                bar(4, 94.2, 120, 94.1, 119)), p, cfg);
+
+        // 这张图没打到止盈，仓位还在：直接看窗口末状态
+        EngineState end = out.endState();
+        assertThat(end.layers()).isEqualTo(4);
+        // 每层名义 = 首单保证金 2U × 杠杆 10 = 20U，按 layerScale=2 逐层放大 → 20+40+80+160 = 300U。
+        // 张数会按各层成交价向上取整，所以断言名义与保证金（口径稳定），不再断言精确张数。
+        assertThat(end.costNotional()).isCloseTo(300d, within(10d));
+        assertThat(end.marginUsed()).isCloseTo(30d, within(1d));
+        assertThat(out.metrics().liquidations()).isZero();
+    }
+
+    @Test
+    @DisplayName("layerScale 为 1 时 minLotOnly 各层张数相同：参数确实参与计算，不是被整条吃掉")
+    void minLotOnlyFlatWhenLayerScaleIsOne() {
+        ContractSpec spec = new ContractSpec(0.01d, 1d, 1d);
+        EngineConfig cfg = EngineConfig.standard().withContract(spec).withMinLotOnly(true);
+        StrategyParams p = new StrategyParams(StrategyParams.LONG, 100, 10, 5, 2, 1d, 50, 90, 24,
+                0d, 0d, 0d, 0d, 10_000d);
+
+        BacktestOutcome out = MartingaleBacktester.run(List.of(
+                bar(0, 100, 100.05, 99.9, 100),
+                bar(1, 100, 100.05, 97.9, 98),
+                bar(2, 98, 98.05, 95.9, 96.1),
+                bar(3, 96.1, 96.2, 94.05, 94.2),
+                bar(4, 94.2, 120, 94.1, 119)), p, cfg);
+
+        EngineState end = out.endState();
+        assertThat(end.layers()).isGreaterThanOrEqualTo(2);
+        // layerScale=1 → 每层同样 2U 保证金 / 20U 名义，累计 = 20U × 层数
+        assertThat(end.costNotional()).isCloseTo(20d * end.layers(), within(3d));
+        assertThat(end.marginUsed()).isCloseTo(2d * end.layers(), within(0.3d));
+    }
+
+    @Test
+    @DisplayName("反向合约：1 张 = ctVal 美元名义，不会被算成 ctVal×价格")
+    void inverseContractNotionalIsCtValNotCtValTimesPrice() {
+        // BTC-USD-SWAP：ctVal=100、minSz=0.1、lotSz=0.1，价格 59045.9。
+        // 线性口径会把 0.1 张算成 0.1×100×59045.9 = 590459 U（放大 59046 倍），
+        // 反向口径应为 0.1×100 = 10 U。
+        ContractSpec spec = new ContractSpec(100d, 0.1d, 0.1d, true);
+        EngineConfig cfg = EngineConfig.standard().withContract(spec).withMinLotOnly(true);
+        StrategyParams p = params(StrategyParams.LONG, 100, 1, 2, 50, 1d, 5, 90, 24);
+
+        BacktestOutcome out = MartingaleBacktester.run(List.of(
+                bar(0, 59_045.9d, 59_100d, 58_900d, 59_000d),
+                bar(1, 59_000d, 59_400d, 58_800d, 59_300d)), p, cfg);
+
+        // 这张图没到止盈（+5%），仓位留在窗口末：直接看末态
+        EngineState end = out.endState();
+        // 币数量 = 张数 × ctVal / px = 0.1 × 100 / ~59000 ≈ 0.000169 个 BTC
+        double expectedQty = 0.1d * 100d / end.avgEntry();
+        assertThat(end.qty()).isCloseTo(expectedQty, within(1e-9));
+        // 美元名义必须 ≈ 10 U（0.1 张 × 100 USD），而不是 59 万
+        assertThat(end.qty() * end.avgEntry()).isCloseTo(10d, within(0.5d));
+    }
+
+    // ------------------------------------------------------------ 合约马丁机器人形态（BOT_LADDER）
+
+    @Test
+    @DisplayName("BOT_LADDER：第 k 层触发价 = 首层入场价 ×(1 ∓ k×step)，与影子/真机挂单同式")
+    void botLadderTriggersAreFirstEntryBased() {
+        StrategyParams p = params(StrategyParams.LONG, 100, 10, 5, 5, 1d, 50, 90, 24);
+
+        // 已成交 1 层（首层 100），下一层（第 2 层）＝ 100 ×(1−2×5%) = 90
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.BOT_LADDER, 100, 95, 1))
+                .isCloseTo(90d, within(1e-9));
+        // 已成交 2 层，第 3 层 ＝ 100 ×(1−3×5%) = 85，而不是相对上一层 90 再降 5%（= 85.5）
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.BOT_LADDER, 100, 90, 2))
+                .isCloseTo(85d, within(1e-9));
+        // 做空方向镜像
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, false, LayerStepMode.BOT_LADDER, 100, 105, 1))
+                .isCloseTo(110d, within(1e-9));
+
+        // 递推口径保持既有行为：只相对上一层成交价
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.RECURSIVE, 100, 95, 1))
+                .isCloseTo(95d * 0.95d, within(1e-9));
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.RECURSIVE, 100, 90.25, 2))
+                .isCloseTo(90.25d * 0.95d, within(1e-9));
+    }
+
+    @Test
+    @DisplayName("BOT_LADDER 参与回放：同一根 bar 的加仓层数比递推少，证明触价口径真的生效")
+    void botLadderChangesLayerCountInReplay() {
+        // 加仓间距 5%：等差阶梯 = 90 / 85 / 80；递推 = 95 / 90.25 / 85.74。
+        // 每根 bar 最多加一层，所以用「首层 100 之后的第一根 bar 只跌到 94」把两种口径分开：
+        // 等差首层触发价是 90（没到），递推首层触发价是 95（到了）。
+        // 杠杆 1x + 止损 100% 让止损价贴近 0，避免「同一根 bar 止损优先」遮住加仓。
+        StrategyParams p = new StrategyParams(StrategyParams.LONG, 100, 1, 5, 5, 1d, 50, 100, 24,
+                0d, 0d, 0d, 0d, 10_000d);
+        List<PriceBar> bars = List.of(
+                bar(0, 100, 100.1, 99.9, 100),
+                bar(1, 100, 100.1, 94, 94),
+                bar(2, 94, 94.1, 88, 88));
+
+        EngineState ladder = MartingaleBacktester.run(bars, p,
+                EngineConfig.standard().withLayerStepMode(LayerStepMode.BOT_LADDER)).endState();
+        EngineState recursive = MartingaleBacktester.run(bars, p, EngineConfig.standard()).endState();
+
+        // 等差：bar1 的 94 未到 90（不加），bar2 的 88 打到 90 → 2 层；
+        // 递推：bar1 打到 95、bar2 打到 90.25 → 3 层
+        assertThat(ladder.layers()).isEqualTo(2);
+        assertThat(recursive.layers()).isEqualTo(3);
+        // 层数差异直接体现在占用名义上：每层 100U（margin 100 × 1x），等差 2 层 ≈ 200U、递推 3 层 ≈ 300U
+        assertThat(ladder.costNotional()).isCloseTo(200d, within(5d));
+        assertThat(recursive.costNotional()).isCloseTo(300d, within(5d));
+        assertThat(ladder.firstEntryPx()).isEqualTo(100d);
+        assertThat(recursive.firstEntryPx()).isEqualTo(100d);
+        // 默认形态（EngineConfig.standard / 未传 bot）不受影响
+        assertThat(EngineConfig.standard().layerStepMode()).isEqualTo(LayerStepMode.RECURSIVE);
+    }
+
+    @Test
+    @DisplayName("回测权益基准取 accountCapitalUsd：回撤分母与加仓闸门同源")
+    void equityBaseFollowsAccountCapital() {
+        StrategyParams withCapital = new StrategyParams(StrategyParams.LONG, 100, 10, 3, 2, 1.5d, 50, 90, 24,
+                0d, 0d, 0d, 0d, 800d);
+        StrategyParams fallback = new StrategyParams(StrategyParams.LONG, 100, 10, 3, 2, 1.5d, 50, 90, 24,
+                0d, 0d, 0d, 0d, 0d);
+        assertThat(MartingaleBacktester.equityBase(withCapital)).isEqualTo(800d);
+        // accountCapitalUsd 为 0 时 StrategyParams 已归一成 initialMarginUsd，这里再兜一层
+        assertThat(MartingaleBacktester.equityBase(fallback)).isEqualTo(fallback.initialMarginUsd());
+    }
 }

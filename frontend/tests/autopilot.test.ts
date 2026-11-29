@@ -18,6 +18,10 @@ import {
   apOrderFlags,
   apOrderLabel,
   apOrderTypeOf,
+  AP_PRESET_KEYS,
+  AP_PRESETS,
+  apPresetLabel,
+  apPresetOf,
   apRealGate,
   apRunStatusClass,
   apRunStatusLabel,
@@ -117,6 +121,26 @@ describe('autopilotLogic 默认值与时制校验', () => {
     expect(AP_DEFAULTS.combos).toBe(400)
     expect(AP_DEFAULTS.autoShadow).toBe(true)
     expect(AP_DEFAULTS.autoReal).toBe(false)
+    // 默认参数范围预设与后端 Config.defaults() 对齐
+    expect(AP_DEFAULTS.preset).toBe('default')
+  })
+
+  it('参数范围预设与后端 presetKeys 同序同名：default 打头、all 收尾', () => {
+    expect(AP_PRESET_KEYS).toEqual(['default', 'conservative', 'balanced', 'aggressive', 'okx_dca', 'all'])
+    expect(AP_PRESETS.map((p) => p.key)).toEqual(AP_PRESET_KEYS)
+    expect(apPresetLabel('okx_dca')).toBe('OKX合约马丁')
+    expect(apPresetLabel('all')).toContain('遍历')
+  })
+
+  it('apPresetOf 归一化：大小写/空白容忍，未知值回落 default', () => {
+    expect(apPresetOf('okx_dca')).toBe('okx_dca')
+    expect(apPresetOf(' OKX_DCA ')).toBe('okx_dca')
+    expect(apPresetOf('conservative')).toBe('conservative')
+    expect(apPresetOf('all')).toBe('all')
+    expect(apPresetOf('nope')).toBe('default')
+    expect(apPresetOf('')).toBe('default')
+    expect(apPresetOf(null)).toBe('default')
+    expect(apPresetOf(123)).toBe('default')
   })
 
   it('apClockValid 只认严格 24 小时制', () => {
@@ -143,7 +167,11 @@ describe('autopilotLogic 配置收敛与校验', () => {
     expect(cfg.intervalDays).toBe(AP_DEFAULTS.intervalDays)
     expect(cfg.runAt).toBe(AP_DEFAULTS.runAt)
     expect(cfg.autoReal).toBe(false)
+    expect(cfg.preset).toBe('default')
     expect(apNormalizeConfig(null).enabled).toBe(false)
+    // 后端返回的 preset 会被收敛；脏值回落 default
+    expect(apNormalizeConfig({ preset: 'okx_dca' }).preset).toBe('okx_dca')
+    expect(apNormalizeConfig({ preset: 'bogus' }).preset).toBe('default')
   })
 
   it('apValidate 与后端边界一致', () => {
@@ -179,6 +207,7 @@ describe('autopilotLogic 配置收敛与校验', () => {
         autoReal: false,
         orderType: 'SHADOW',
         maxRealOrders: 3,
+        preset: 'default',
         actor: 'web'
       })
     }
@@ -275,6 +304,8 @@ describe('BtAutopilotCard 交互', () => {
       return { autopilotRunId: 9 }
     })
 
+    // 组件内部用 Date.now() 判断排期是否已到期；钉住时钟，否则 fixture 的固定日期过期后用例必然变红。
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 10, 20, 1, 30) - 60_000)
     const BtAutopilotCard = (await import('../src/views/strategy-backtest/BtAutopilotCard.vue')).default
     const wrapper = mount(BtAutopilotCard, { global: { plugins: [createPinia()] } })
     await flushPromises()
@@ -306,6 +337,7 @@ describe('BtAutopilotCard 交互', () => {
       actor: 'web'
     }))
     expect(toast).toHaveBeenCalledWith('自动寻优配置已保存', 'ok')
+    nowSpy.mockRestore()
     wrapper.unmount()
   })
 })
@@ -331,9 +363,22 @@ describe('开单类型 NONE / SHADOW / REAL / BOTH', () => {
     }
   })
 
-  it('真实单文案点明「最小张数探针」，双轨名义差异属预期（B1 口径）', () => {
-    expect(apOrderDesc('REAL')).toContain('最小张数')
+  it('真实单文案点明合约马丁机器人（contract_dca）口径，双轨名义差异属预期', () => {
+    expect(apOrderDesc('REAL')).toContain('合约马丁机器人')
+    expect(apOrderDesc('REAL')).toContain('contract_dca')
     expect(apOrderDesc('BOTH')).toContain('名义')
+    // 过期口径已清除：不再是「探针单」
+    expect(apOrderDesc('REAL')).not.toContain('探针')
+    expect(apOrderDesc('BOTH')).not.toContain('探针')
+  })
+
+  it('preset 随 payload 下发，未知值归一为 default', () => {
+    const dca = apBuildPayload({ ...AP_DEFAULTS, preset: 'okx_dca' }, 'tester')
+    expect(dca.ok).toBe(true)
+    if (dca.ok) expect(dca.payload.preset).toBe('okx_dca')
+    const dirty = apBuildPayload({ ...AP_DEFAULTS, preset: 'bogus' as never }, 'tester')
+    expect(dirty.ok).toBe(true)
+    if (dirty.ok) expect(dirty.payload.preset).toBe('default')
   })
 
   it('选真实单但门禁未放行时保存前就报错', () => {
@@ -367,6 +412,36 @@ describe('BtAutopilotCard 开单类型下拉 → payload', () => {
       orderType: 'NONE',
       autoShadow: false,
       autoReal: false
+    }))
+    wrapper.unmount()
+  })
+
+  it('参数范围预设下拉会随保存下发（okx_dca / all）', async () => {
+    vi.mocked(apiGet).mockImplementation(async (path: string) => {
+      if (path === EP.strategyAutopilotRuns) return { items: [statusPayload.lastRun] }
+      return statusPayload as any
+    })
+    vi.mocked(apiPost).mockImplementation(async (path: string) => {
+      if (path === EP.strategyAutopilotConfig) return statusPayload as any
+      return { autopilotRunId: 9 }
+    })
+
+    const BtAutopilotCard = (await import('../src/views/strategy-backtest/BtAutopilotCard.vue')).default
+    const wrapper = mount(BtAutopilotCard, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+
+    const select = wrapper.find('#ap-preset')
+    expect(select.exists()).toBe(true)
+    // 下拉项与 AP_PRESETS 同源（含 all = 逐一遍历）
+    expect(wrapper.findAll('#ap-preset option').map((o) => (o.element as HTMLOptionElement).value))
+      .toEqual(AP_PRESET_KEYS)
+
+    await select.setValue('okx_dca')
+    await wrapper.findAll('button')[0]!.trigger('click')
+    await flushPromises()
+
+    expect(apiPost).toHaveBeenCalledWith(EP.strategyAutopilotConfig, expect.objectContaining({
+      preset: 'okx_dca'
     }))
     wrapper.unmount()
   })

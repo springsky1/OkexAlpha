@@ -18,6 +18,33 @@ export const AP_LIMITS = {
   maxRealOrdersMax: 500
 }
 
+/* 参数范围预设：与后端 AutopilotService.presetKeys() 同序同名（default + ParamPresets 四个 + all）。
+   预设决定这一轮遍历哪些参数范围、以及回测走哪种策略形态（okx_dca = 机器人口径）。
+   all = 按目录顺序逐一遍历，取第一个出候选的批次（顺序天然偏保守）。 */
+export type ApPresetKey = 'default' | 'conservative' | 'balanced' | 'aggressive' | 'okx_dca' | 'all'
+
+export const AP_PRESETS: { key: ApPresetKey; label: string; note: string }[] = [
+  { key: 'default', label: '默认网格', note: '后端内置 648 组默认网格，本地马丁回放口径' },
+  { key: 'conservative', label: '保守', note: '低杠杆、浅加仓、紧止盈，回撤最小' },
+  { key: 'balanced', label: '均衡', note: '杠杆与加仓深度居中，兼顾收益与回撤' },
+  { key: 'aggressive', label: '激进', note: '高杠杆、深层加仓与宽止盈，弹性最大' },
+  { key: 'okx_dca', label: 'OKX合约马丁', note: '按 OKX App 合约马丁格尔页面区间；走真实机器人口径（首层等差 + 每层最小张数）' },
+  { key: 'all', label: '全部（逐一遍历）', note: '按默认→保守→均衡→激进→OKX合约马丁顺序逐批回测，取第一个出候选的预设' }
+]
+
+export const AP_PRESET_KEYS: ApPresetKey[] = AP_PRESETS.map((p) => p.key)
+
+/** 归一化 preset：未知/空白回落到 default（与后端 merge 的白名单回落一致）。 */
+export function apPresetOf(raw: unknown): ApPresetKey {
+  const key = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return (AP_PRESET_KEYS as string[]).includes(key) ? (key as ApPresetKey) : 'default'
+}
+
+export function apPresetLabel(key: string): string {
+  const hit = AP_PRESETS.find((p) => p.key === apPresetOf(key))
+  return hit ? hit.label : '默认网格'
+}
+
 /* 开单类型：页面下拉是两个开关的唯一真源，口径与后端 AutopilotService.orderTypeFlags 一致。
    NONE = 仅回测不开单；SHADOW = 只开影子单；REAL = 只开真实单；BOTH = 影子 + 真实（双轨）。 */
 export type ApOrderType = 'NONE' | 'SHADOW' | 'REAL' | 'BOTH'
@@ -25,8 +52,8 @@ export type ApOrderType = 'NONE' | 'SHADOW' | 'REAL' | 'BOTH'
 export const AP_ORDER_TYPES: { value: ApOrderType; label: string; desc: string }[] = [
   { value: 'NONE', label: '仅回测（不开单）', desc: '只跑回测与候选筛选，不提升、不开任何单' },
   { value: 'SHADOW', label: '只开影子单', desc: '提升候选后跑影子 tick，只记虚拟账本，不碰交易所' },
-  { value: 'REAL', label: '只开真实单', desc: '提升候选后下真实首层单：按合约最小张数探针下单（名义通常远小于影子），要求 REAL 模式 + 门禁放行' },
-  { value: 'BOTH', label: '影子 + 真实（双轨）', desc: '影子按目标名义、真实按下最小张数探针：逐笔比对只看方向/价格/时机，两者名义差异属预期' }
+  { value: 'REAL', label: '只开真实单', desc: '提升候选后逐币创建 OKX 官方合约马丁机器人（contract_dca）：首单保证金 = 平台最小名义 ÷ 杠杆（不低于 2U），要求 REAL 模式 + 门禁放行' },
+  { value: 'BOTH', label: '影子 + 真实（双轨）', desc: '影子按目标名义逐层回放；真实按机器人口径建仓（首层等差加仓 + 每层最小张数）。逐笔比对看方向/价格/层数，名义差异属预期' }
 ]
 
 export function apOrderTypeOf(autoShadow: boolean, autoReal: boolean): ApOrderType {
@@ -103,6 +130,8 @@ export interface AutopilotConfig {
   /* 开单类型（派生自上面两个开关，也是页面下拉的绑定值） */
   orderType: ApOrderType
   maxRealOrders: number
+  /* 参数范围预设：决定这一轮遍历哪些范围、回测走哪种策略形态 */
+  preset: ApPresetKey
   updatedBy?: string | null
   updatedAt?: string | null
 }
@@ -162,6 +191,7 @@ export interface AutopilotPayload {
   autoReal: boolean
   orderType: ApOrderType
   maxRealOrders: number
+  preset: string
   actor: string
 }
 
@@ -180,6 +210,7 @@ export const AP_DEFAULTS: AutopilotConfig = {
   autoReal: false,
   orderType: 'SHADOW',
   maxRealOrders: 3,
+  preset: 'default',
   updatedBy: null,
   updatedAt: null
 }
@@ -212,6 +243,7 @@ export function apNormalizeConfig(raw: unknown): AutopilotConfig {
     autoReal: bool(src.autoReal, AP_DEFAULTS.autoReal),
     orderType: apOrderTypeOf(bool(src.autoShadow, AP_DEFAULTS.autoShadow), bool(src.autoReal, AP_DEFAULTS.autoReal)),
     maxRealOrders: num(src.maxRealOrders, AP_DEFAULTS.maxRealOrders),
+    preset: apPresetOf(src.preset),
     updatedBy: typeof src.updatedBy === 'string' ? src.updatedBy : null,
     updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : null
   }
@@ -281,6 +313,7 @@ export function apBuildPayload(config: AutopilotConfig, actor: string,
       autoReal: flags.autoReal,
       orderType: config.orderType,
       maxRealOrders: config.maxRealOrders,
+      preset: apPresetOf(config.preset),
       actor: String(actor || '').trim() || 'web'
     }
   }

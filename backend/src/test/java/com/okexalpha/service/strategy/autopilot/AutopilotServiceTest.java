@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.repository.AutopilotRepository;
+import com.okexalpha.strategy.engine.BotMode;
 import com.okexalpha.strategy.engine.ParamRanges;
 import com.okexalpha.strategy.engine.StrategyParams;
 
@@ -90,7 +91,7 @@ class AutopilotServiceTest {
     @Test
     void emptyUpdateKeepsEveryField() {
         AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null, null));
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null, null,  null));
 
         assertThat(merged).isEqualTo(DEFAULTS);
     }
@@ -98,7 +99,7 @@ class AutopilotServiceTest {
     @Test
     void updateAppliesOnlyGivenFields() {
         AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(true, 3, "07:05", "5m", 8, 900, null, false, null, 5, "tester"));
+                new AutopilotService.ConfigUpdate(true, 3, "07:05", "5m", 8, 900, null, false, null, 5, null,  "tester"));
 
         assertThat(merged.enabled()).isTrue();
         assertThat(merged.intervalDays()).isEqualTo(3);
@@ -116,44 +117,44 @@ class AutopilotServiceTest {
     @Test
     void intervalDaysOutsideRangeIsRejected() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, 0, null, null, null, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, 0, null, null, null, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("interval_days");
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, 31, null, null, null, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, 31, null, null, null, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class);
     }
 
     @Test
     void runAtMustBeFiveCharacter24hClock() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, "9:30", null, null, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, "9:30", null, null, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("run_at");
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, "24:00", null, null, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, "24:00", null, null, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("run_at");
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, "23:60", null, null, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, "23:60", null, null, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class);
     }
 
     @Test
     void barMustBeAKnownKlinePeriod() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, "7m", null, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, "7m", null, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("bar");
     }
 
     @Test
     void coinLimitAndCombosRespectServerLimits() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, 0, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, 0, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("coin_limit");
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, 601, null, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, 601, null, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class);
         // 与 ParamRanges.DEFAULT_EXPAND_LIMIT = 100000 对齐
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, 100_001, null, null, null, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, 100_001, null, null, null, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("combos");
     }
 
@@ -161,7 +162,7 @@ class AutopilotServiceTest {
     void fullUniverseAndLargeCombosAreAccepted() {
         // 全市场 live SWAP 543 个：解除 50 上限后必须能直接提交
         AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, 543, 20_000, null, null, null, null, null));
+                new AutopilotService.ConfigUpdate(null, null, null, null, 543, 20_000, null, null, null, null, null,  null));
         assertThat(merged.coinLimit()).isEqualTo(543);
         assertThat(merged.combos()).isEqualTo(20_000);
         assertThat(merged.maxRealOrders()).isEqualTo(DEFAULTS.maxRealOrders());
@@ -170,19 +171,72 @@ class AutopilotServiceTest {
     @Test
     void maxRealOrdersAboveHardGuardIsRejected() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 501, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 501, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("max_real_orders");
         // 解除旧 10 笔上限：50 笔是合法配置
         assertThat(AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 50, null))
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, 50, null,  null))
                 .maxRealOrders()).isEqualTo(50);
     }
 
     @Test
     void autoRealWithoutAutoPromoteIsRejected() {
         assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
-                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, false, null, true, null, null)))
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, false, null, true, null, null,  null)))
                 .isInstanceOf(BadRequestException.class).hasMessageContaining("auto_promote");
+    }
+
+    // ------------------------------------------------------------ 参数范围预设
+
+    @Test
+    void presetDefaultsToDefaultAndRejectsUnknownKeys() {
+        AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null, null,
+                        null));
+        assertThat(merged.preset()).isEqualTo(AutopilotRepository.DEFAULT_PRESET);
+        // 页面传大写也认，落库统一小写
+        assertThat(AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null, " OKX_DCA ",
+                        null)).preset())
+                .isEqualTo("okx_dca");
+        assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null, "nope",
+                        null)))
+                .isInstanceOf(BadRequestException.class).hasMessageContaining("preset");
+    }
+
+    @Test
+    void presetKeysCoverCatalogPlusDefaultAndAll() {
+        assertThat(AutopilotService.presetKeys())
+                .containsExactly("default", "conservative", "balanced", "aggressive", "okx_dca", "all");
+    }
+
+    @Test
+    void presetsToRunExpandsAllIntoEveryPreset() {
+        // all = 默认 + 目录四个预设（顺序保证「先保守后激进」，第一个出 CANDIDATE 的就是冠军）
+        assertThat(AutopilotService.presetsToRun("all"))
+                .containsExactly("default", "conservative", "balanced", "aggressive", "okx_dca");
+        assertThat(AutopilotService.presetsToRun("ALL")).hasSize(5);
+        assertThat(AutopilotService.presetsToRun("okx_dca")).containsExactly("okx_dca");
+        assertThat(AutopilotService.presetsToRun(null)).containsExactly(AutopilotRepository.DEFAULT_PRESET);
+        assertThat(AutopilotService.presetsToRun("  ")).containsExactly(AutopilotRepository.DEFAULT_PRESET);
+    }
+
+    @Test
+    void presetDecidesRangesAndBotMode() {
+        // 默认预设 = 自动寻优内置的低杠杆浅层网格，仍走本地回放
+        assertThat(AutopilotService.rangesOfPreset("default")).isEqualTo(AutopilotService.defaultRanges());
+        assertThat(AutopilotService.botOfPreset("default")).isEqualTo(BotMode.LOCAL);
+
+        // okx_dca = 官方合约马丁机器人口径
+        assertThat(AutopilotService.rangesOfPreset("okx_dca").combos()).isEqualTo(51_200);
+        assertThat(AutopilotService.botOfPreset("okx_dca")).isEqualTo(BotMode.CONTRACT_DCA);
+        assertThat(AutopilotService.botOfPreset("balanced")).isEqualTo(BotMode.LOCAL);
+
+        // 未知 key 在 ranges 层直接 400，bot 层保守回落（不会 500）
+        assertThatThrownBy(() -> AutopilotService.rangesOfPreset("nope"))
+                .isInstanceOf(BadRequestException.class).hasMessageContaining("预设");
+        assertThat(AutopilotService.botOfPreset("nope")).isEqualTo(BotMode.LOCAL);
     }
 
     // ------------------------------------------------------------ SKIPPED 重试冷却

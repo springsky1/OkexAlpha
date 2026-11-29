@@ -18,13 +18,16 @@ import com.okexalpha.domain.AutopilotRunRow;
 @Repository
 public class AutopilotRepository {
 
+    /** 自动寻优默认使用的参数范围预设 key（= 后端内置的 2880 组低杠杆浅层网格）。 */
+    public static final String DEFAULT_PRESET = "default";
+
     /** 单行配置（okx_autopilot_config）。 */
     public record Config(boolean enabled, int intervalDays, String runAt, String bar, int coinLimit, int combos,
-            boolean autoPromote, boolean autoShadow, boolean autoReal, int maxRealOrders, String updatedBy,
-            OffsetDateTime updatedAt) {
+            boolean autoPromote, boolean autoShadow, boolean autoReal, int maxRealOrders, String preset,
+            String updatedBy, OffsetDateTime updatedAt) {
 
         public static Config defaults() {
-            return new Config(false, 1, "09:30", "1m", 12, 400, true, true, false, 3, null, null);
+            return new Config(false, 1, "09:30", "1m", 12, 400, true, true, false, 3, DEFAULT_PRESET, null, null);
         }
     }
 
@@ -60,7 +63,7 @@ public class AutopilotRepository {
     public Config findConfig() {
         List<Config> rows = jdbcTemplate.query("""
                 SELECT enabled, interval_days, run_at, bar, coin_limit, combos, auto_promote, auto_shadow,
-                       auto_real, max_real_orders, updated_by, updated_at
+                       auto_real, max_real_orders, preset, updated_by, updated_at
                 FROM okx_autopilot_config WHERE id = 1
                 """, (ResultSet rs, int rowNum) -> new Config(
                 rs.getBoolean("enabled"),
@@ -73,6 +76,7 @@ public class AutopilotRepository {
                 rs.getBoolean("auto_shadow"),
                 rs.getBoolean("auto_real"),
                 rs.getInt("max_real_orders"),
+                rs.getString("preset"),
                 rs.getString("updated_by"),
                 rs.getObject("updated_at", OffsetDateTime.class)));
         return rows.isEmpty() ? Config.defaults() : rows.get(0);
@@ -81,9 +85,9 @@ public class AutopilotRepository {
     public void saveConfig(Config config) {
         jdbcTemplate.update("""
                 INSERT INTO okx_autopilot_config (id, enabled, interval_days, run_at, bar, coin_limit, combos,
-                                                  auto_promote, auto_shadow, auto_real, max_real_orders,
+                                                  auto_promote, auto_shadow, auto_real, max_real_orders, preset,
                                                   updated_by, updated_at)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
                 ON CONFLICT (id) DO UPDATE SET
                     enabled = EXCLUDED.enabled,
                     interval_days = EXCLUDED.interval_days,
@@ -95,11 +99,12 @@ public class AutopilotRepository {
                     auto_shadow = EXCLUDED.auto_shadow,
                     auto_real = EXCLUDED.auto_real,
                     max_real_orders = EXCLUDED.max_real_orders,
+                    preset = EXCLUDED.preset,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = now()
                 """, config.enabled(), config.intervalDays(), config.runAt(), config.bar(), config.coinLimit(),
                 config.combos(), config.autoPromote(), config.autoShadow(), config.autoReal(),
-                config.maxRealOrders(), config.updatedBy());
+                config.maxRealOrders(), config.preset(), config.updatedBy());
     }
 
     // ---------------------------------------------------------------- 执行记录
@@ -162,6 +167,11 @@ public class AutopilotRepository {
         Integer n = jdbcTemplate.queryForObject(
                 "SELECT count(*) FROM okx_autopilot_run WHERE status = 'RUNNING'", Integer.class);
         return n != null && n > 0;
+    }
+
+    /** 删掉所有<em>已结束</em>的执行记录，返回删掉的行数（RUNNING 保留：还有任务挂在上面）。 */
+    public int deleteFinishedRuns() {
+        return jdbcTemplate.update("DELETE FROM okx_autopilot_run WHERE status <> 'RUNNING'");
     }
 
     /** 进程重启恢复：遗留的 RUNNING 没有可续进度，标 FAILED 释放幂等位。 */

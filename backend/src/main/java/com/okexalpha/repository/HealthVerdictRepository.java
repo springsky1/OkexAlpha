@@ -1,0 +1,145 @@
+package com.okexalpha.repository;
+
+import java.sql.ResultSet;
+import java.time.OffsetDateTime;
+import java.util.List;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Repository;
+
+import com.okexalpha.domain.HealthVerdictRow;
+
+/**
+ * okx_health_verdict：判定流水与事后回填。
+ *
+ * <p>写入是纯追加，不做更新；唯一的更新路径是 {@link #backfillOutcome}，
+ * 它只填 outcome_1h / 4h / 24h 三列与回填时刻，绝不改动判定本身——
+ * 如果允许改判定，事后复盘就会变成「用今天认知篡改昨天的账」。</p>
+ */
+@Repository
+public class HealthVerdictRepository {
+
+    private static final RowMapper<HealthVerdictRow> MAPPER = (ResultSet rs, int rowNum) -> new HealthVerdictRow(
+            rs.getLong("id"),
+            rs.getObject("checked_at", OffsetDateTime.class),
+            rs.getString("object_kind"),
+            rs.getString("object_id"),
+            rs.getString("rule"),
+            rs.getString("level"),
+            rs.getBoolean("blocking"),
+            rs.getObject("k_value", Double.class),
+            rs.getObject("p_value", Double.class),
+            rs.getObject("profile_version", Integer.class),
+            rs.getObject("bot_params_version", Integer.class),
+            rs.getString("data_quality"),
+            rs.getString("message"),
+            rs.getString("metric"),
+            rs.getString("action_taken"),
+            rs.getString("outcome_1h"),
+            rs.getString("outcome_4h"),
+            rs.getString("outcome_24h"),
+            rs.getObject("outcome_checked_at", OffsetDateTime.class));
+
+    private static final String COLUMNS = """
+            id, checked_at, object_kind, object_id, rule, level, blocking, k_value, p_value,
+            profile_version, bot_params_version, data_quality, message, metric::text AS metric,
+            action_taken, outcome_1h, outcome_4h, outcome_24h, outcome_checked_at
+            """;
+
+    private final JdbcTemplate jdbcTemplate;
+
+    public HealthVerdictRepository(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    /** 追加一条判定。返回自增 id。 */
+    public long insert(OffsetDateTime checkedAt, String objectKind, String objectId, String rule, String level,
+            boolean blocking, Double kValue, Double pValue, Integer profileVersion, Integer botParamsVersion,
+            String dataQuality, String message, String metricJson) {
+        Long id = jdbcTemplate.queryForObject("""
+                INSERT INTO okx_health_verdict (checked_at, object_kind, object_id, rule, level, blocking,
+                        k_value, p_value, profile_version, bot_params_version, data_quality, message, metric)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                RETURNING id
+                """,
+                Long.class,
+                checkedAt, objectKind, objectId, rule, level, blocking, kValue, pValue, profileVersion,
+                botParamsVersion, dataQuality, message, metricJson);
+        return id == null ? 0L : id;
+    }
+
+    /** 记录实际执行的动作（NOTIFY / BLOCK_NEW / REDUCE_HALF / CLOSE_ALL）；未执行则保持 null。 */
+    public int recordAction(long id, String action) {
+        return jdbcTemplate.update("UPDATE okx_health_verdict SET action_taken = ? WHERE id = ?", action, id);
+    }
+
+    /** 读取待回填的行：已过 24h 观察窗但仍未回填的最近若干条。 */
+    public List<HealthVerdictRow> pendingOutcome(int limit) {
+        return jdbcTemplate.query(
+                "SELECT " + COLUMNS + " FROM okx_health_verdict "
+                        + "WHERE outcome_24h IS NULL AND checked_at < now() - interval '24 hours' "
+                        + "ORDER BY checked_at LIMIT ?",
+                MAPPER, limit);
+    }
+
+    /** 回填某一档结果（1h / 4h / 24h）。{@code horizon} 只接受这三个值，避免拼出奇怪的列名。 */
+    public int backfillOutcome(long id, String horizon, String outcome) {
+        String column;
+        if ("1h".equals(horizon)) {
+            column = "outcome_1h";
+        } else if ("4h".equals(horizon)) {
+            column = "outcome_4h";
+        } else if ("24h".equals(horizon)) {
+            column = "outcome_24h";
+        } else {
+            throw new IllegalArgumentException("unknown horizon: " + horizon);
+        }
+        return jdbcTemplate.update("UPDATE okx_health_verdict SET " + column + " = ?, "
+                + "outcome_checked_at = now() WHERE id = ?", outcome, id);
+    }
+
+    /** 按对象查最近若干条判定（详情页用）。 */
+    public List<HealthVerdictRow> recent(String objectKind, String objectId, int limit) {
+        return jdbcTemplate.query(
+                "SELECT " + COLUMNS + " FROM okx_health_verdict "
+                        + "WHERE object_kind = ? AND object_id = ? ORDER BY checked_at DESC LIMIT ?",
+                MAPPER, objectKind, objectId, limit);
+    }
+
+    /** 按规则查最近若干条（校准阈值时按规则看误报率）。 */
+    public List<HealthVerdictRow> recentByRule(String rule, int limit) {
+        return jdbcTemplate.query(
+                "SELECT " + COLUMNS + " FROM okx_health_verdict WHERE rule = ? ORDER BY checked_at DESC LIMIT ?",
+                MAPPER, rule, limit);
+    }
+
+    /**
+     * 某规则在窗口内的准确率：返回 [命中数, 已回填数]。
+     *
+     * <p>用来回答「这条规则到底靠不靠谱」——命中率长期低于两成的规则，要么阈值太松，要么假设错了。</p>
+     */
+    public long[] accuracy(String rule, int days) {
+        List<java.util.Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT count(*) FILTER (WHERE outcome_24h = 'HIT') AS hits, "
+                        + "count(*) FILTER (WHERE outcome_24h IS NOT NULL) AS total "
+                        + "FROM okx_health_verdict WHERE rule = ? "
+                        + "AND checked_at > now() - (? || ' days')::interval",
+                rule, days);
+        if (rows.isEmpty()) {
+            return new long[] {0L, 0L};
+        }
+        java.util.Map<String, Object> row = rows.get(0);
+        return new long[] {toLong(row.get("hits")), toLong(row.get("total"))};
+    }
+
+    private static long toLong(Object value) {
+        return value instanceof Number n ? n.longValue() : 0L;
+    }
+
+    public long count() {
+        Long n = jdbcTemplate.queryForObject("SELECT count(*) FROM okx_health_verdict", Long.class);
+        return n == null ? 0L : n;
+    }
+}
+

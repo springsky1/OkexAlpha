@@ -15,6 +15,8 @@ import {
   shadowOrderInfo,
   shadowPfMeta,
   shadowPortfolioKv,
+  pnlUsd,
+  pnlTone,
   shadowPositionCols,
   shadowPosInfo,
   shadowStatsCards,
@@ -76,27 +78,54 @@ describe('shadow/logic 纯函数', () => {
     expect(collectErrors([null])).toBe('')
   })
 
-  it('shadowStatsCards 输出 4 张卡并带耗时与体检摘要', () => {
+  it('shadowStatsCards 输出 6 张卡并带总盈亏与已实现', () => {
     const cards = shadowStatsCards({
       strategies: 1,
       openPositions: 4,
+      realizedPnlUsd: 12.35,
+      unrealizedPnlUsd: -4.5,
+      totalPnlUsd: 7.85,
+      closedPositions: 40,
       lastTickAtMs: 1700000000000,
       lastTickDurationMs: 213,
       lastHealthSummary: 'ok=11 warn=4 fail=0 autoExited=0'
     })
-    expect(cards).toHaveLength(4)
+    expect(cards).toHaveLength(6)
     expect(cards[0]).toMatchObject({ label: '策略数', value: '1' })
     expect(cards[1].sub).toBe('OPEN 状态')
-    expect(cards[2].sub).toBe('耗时 213 ms')
-    expect(cards[2].time).toBe(true)
-    expect(cards[3].sub).toBe('ok=11 warn=4 fail=0 autoExited=0')
+    expect(cards[2]).toMatchObject({
+      label: '总盈亏',
+      value: '+7.85 USD',
+      sub: '已实现 + 未实现（账本累计）',
+      tone: 'val-pos'
+    })
+    expect(cards[3]).toMatchObject({ label: '已实现盈亏', value: '+12.35 USD', tone: 'val-pos' })
+    expect(cards[3].sub).toBe('已平仓 40 笔 · 账本累计')
+    expect(cards[4].sub).toBe('耗时 213 ms')
+    expect(cards[4].time).toBe(true)
+    expect(cards[5].sub).toBe('ok=11 warn=4 fail=0 autoExited=0')
   })
 
   it('shadowStatsCards 缺字段时用占位', () => {
     const cards = shadowStatsCards({})
     expect(cards[2].value).toBe('-')
-    expect(cards[2].sub).toBe('耗时 -')
-    expect(cards[3].sub).toBe('尚未体检')
+    expect(cards[2].tone).toBe('')
+    expect(cards[3].value).toBe('-')
+    expect(cards[3].sub).toBe('账本累计')
+    expect(cards[4].value).toBe('-')
+    expect(cards[4].sub).toBe('耗时 -')
+    expect(cards[5].sub).toBe('尚未体检')
+  })
+
+  it('pnlUsd / pnlTone 处理符号、千分位与零值', () => {
+    expect(pnlUsd(12.35)).toBe('+12.35 USD')
+    expect(pnlUsd(-10663.27)).toBe('-10,663.27 USD')
+    expect(pnlUsd(0)).toBe('0 USD')
+    expect(pnlUsd(null)).toBe('-')
+    expect(pnlTone(12.35)).toBe('val-pos')
+    expect(pnlTone(-1)).toBe('val-neg')
+    expect(pnlTone(0)).toBe('')
+    expect(pnlTone(undefined)).toBe('')
   })
 
   it('shadowStatusKv 输出 6 项 kv', () => {
@@ -226,6 +255,10 @@ describe('ShadowView 组件', () => {
         return Promise.resolve({
           strategies: 1,
           openPositions: 1,
+          realizedPnlUsd: 12.35,
+          unrealizedPnlUsd: -4.5,
+          totalPnlUsd: 7.85,
+          closedPositions: 40,
           lastTickAtMs: 1700000000000,
           lastTickDurationMs: 213,
           lastTickNote: 'opened=0 closed=0',
@@ -278,6 +311,10 @@ describe('ShadowView 组件', () => {
     expect(text).toContain('策略数')
     expect(text).toContain('BTC-USDT-SWAP')
     expect(text).toContain('466.51 USD')
+    expect(text).toContain('总盈亏')
+    expect(text).toContain('已实现盈亏')
+    expect(text).toContain('+7.85 USD')
+    expect(text).toContain('+12.35 USD')
     expect(text).toContain('取自 status.latestHealth · 1 条')
     const btn = w.find('button[data-shadow-close="9"]')
     expect(btn.exists()).toBe(true)

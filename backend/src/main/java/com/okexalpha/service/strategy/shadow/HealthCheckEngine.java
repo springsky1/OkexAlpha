@@ -21,6 +21,7 @@ import com.okexalpha.domain.ShadowPositionRow;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.repository.ShadowRepository.ShadowStrategyRow;
 import com.okexalpha.security.OkxCredentials;
+import com.okexalpha.service.strategy.health.HealthRunService;
 import com.okexalpha.strategy.engine.StrategyParams;
 
 import tools.jackson.databind.ObjectMapper;
@@ -54,6 +55,8 @@ public class HealthCheckEngine {
     private final OkxCredentials credentials;
     private final ObjectMapper objectMapper;
     private final AtomicBoolean running = new AtomicBoolean();
+    /** V3 的按币 / 按机器人 / 组合 / 系统全量体检；为 null 表示未接入（单测与最小部署）。 */
+    private final HealthRunService healthRunService;
 
     private volatile long lastCheckAtMs;
     private volatile String lastSummary = "尚未运行";
@@ -63,11 +66,26 @@ public class HealthCheckEngine {
 
     public HealthCheckEngine(ShadowRepository repository, ShadowEngine shadowEngine, OkxProperties properties,
             OkxCredentials credentials, ObjectMapper objectMapper) {
+        this(repository, shadowEngine, properties, credentials, objectMapper, null);
+    }
+
+    /**
+     * 完整构造：额外接入 V3 体检编排。
+     *
+     * <p>保留 5 参重载是硬约束——{@code HealthCheckEngineAutoExitTest} 用 5 参构造并把 7 参
+     * {@code insertHealth} 的调用签名钉死，改签名会直接破坏自动平仓的回归保护。</p>
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public HealthCheckEngine(ShadowRepository repository, ShadowEngine shadowEngine, OkxProperties properties,
+            OkxCredentials credentials, ObjectMapper objectMapper,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            HealthRunService healthRunService) {
         this.repository = repository;
         this.shadowEngine = shadowEngine;
         this.properties = properties;
         this.credentials = credentials;
         this.objectMapper = objectMapper;
+        this.healthRunService = healthRunService;
     }
 
     @Scheduled(fixedDelayString = "${okx.strategy.health.interval-ms:60000}", initialDelayString = "30000")
@@ -252,10 +270,17 @@ public class HealthCheckEngine {
                             : "没有运行中的补拉作业",
                     map("runningJobs", runningBackfills)));
 
-            // FAIL 级退出风险 → 按开关自动平仓（只平命中的那几笔，只动影子账本）
-            if (!nearExitPositions.isEmpty() && properties.strategy().health().autoExit()) {
-                autoExited = autoExit(nearExitPositions, paramsById, batch);
+            // FAIL 级退出风险 → 按 auto-exit-mode 决定动不动手（只平命中的那几笔，只动影子账本）
+            String autoExitMode = properties.strategy().health().effectiveAutoExitMode();
+            if (!nearExitPositions.isEmpty() && !"OFF".equals(autoExitMode)) {
+                List<ShadowPositionRow> targets = "REDUCE".equals(autoExitMode)
+                        ? imminentOnly(nearExitPositions)
+                        : nearExitPositions;
+                autoExited = autoExit(targets, paramsById, batch);
             }
+
+            // 10) V3 全量体检：按币 / 按机器人 / 组合 / 系统（规则与仲裁在 HealthRunService 里）
+            runV3Health(batch);
 
             long duration = System.currentTimeMillis() - start;
             lastSummary = "ok=" + ok + " warn=" + warn + " fail=" + fail + " autoExited=" + autoExited;
@@ -270,6 +295,39 @@ public class HealthCheckEngine {
             running.set(false);
         }
 
+    }
+
+    /**
+     * REDUCE 模式只处理「已经很近」的那几笔。
+     *
+     * <p>旧的 15% 一刀切对 BTC 是永不触发、对小币是天天触发；这里退化成一条更窄的绝对线，
+     * 真正的按币判断交给 V3 的概率规则。REDUCE 的语义是「先砍最危险的」，不是「全都砍」。</p>
+     */
+    private static List<ShadowPositionRow> imminentOnly(List<ShadowPositionRow> positions) {
+        List<ShadowPositionRow> out = new java.util.ArrayList<>();
+        for (ShadowPositionRow pos : positions) {
+            double mark = pos.markPx() == null ? 0d : pos.markPx();
+            double liq = pos.liqPx() == null ? 0d : pos.liqPx();
+            if (mark > 0d && liq > 0d && Math.abs(mark - liq) / mark < 0.05d) {
+                out.add(pos);
+            }
+        }
+        return out;
+    }
+
+    /** 跑一轮 V3 体检；失败只记日志，绝不让它影响旧的 9 条规则与自动平仓的结果。 */
+    private void runV3Health(OffsetDateTime batch) {
+        if (healthRunService == null) {
+            return;
+        }
+        try {
+            HealthRunService.RunResult result = healthRunService.run();
+            if (result != null) {
+                log.info("health v3 {}", result.summary());
+            }
+        } catch (RuntimeException ex) {
+            log.warn("health v3 本轮失败，旧规则结果不受影响", ex);
+        }
     }
 
     /** 兼容旧调用点的无操作形参（计数在 record 内完成）。 */

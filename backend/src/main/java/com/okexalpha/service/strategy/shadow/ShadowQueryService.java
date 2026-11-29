@@ -1,5 +1,6 @@
 package com.okexalpha.service.strategy.shadow;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -8,6 +9,7 @@ import java.util.Map;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.client.OkxApiClient;
+import com.okexalpha.domain.AutopilotRunRow;
 import com.okexalpha.domain.HealthCheckRow;
 import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.domain.PortfolioSnapshotRow;
@@ -15,6 +17,8 @@ import com.okexalpha.domain.ShadowOrderRow;
 import com.okexalpha.domain.ShadowPositionRow;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.error.NotFoundException;
+import com.okexalpha.repository.AutopilotRepository;
+import com.okexalpha.repository.BacktestRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.repository.StrategyRepository;
 import com.okexalpha.repository.StrategyRepository.StrategyRow;
@@ -32,14 +36,19 @@ public class ShadowQueryService {
     private final HealthCheckEngine healthCheckEngine;
     private final OkxApiClient client;
     private final StrategyRepository strategyRepository;
+    private final BacktestRepository backtestRepository;
+    private final AutopilotRepository autopilotRepository;
 
     public ShadowQueryService(ShadowRepository repository, ShadowEngine shadowEngine,
-            HealthCheckEngine healthCheckEngine, OkxApiClient client, StrategyRepository strategyRepository) {
+            HealthCheckEngine healthCheckEngine, OkxApiClient client, StrategyRepository strategyRepository,
+            BacktestRepository backtestRepository, AutopilotRepository autopilotRepository) {
         this.repository = repository;
         this.shadowEngine = shadowEngine;
         this.healthCheckEngine = healthCheckEngine;
         this.client = client;
         this.strategyRepository = strategyRepository;
+        this.backtestRepository = backtestRepository;
+        this.autopilotRepository = autopilotRepository;
     }
 
     public List<ShadowPositionRow> positions(String status, int limit, int offset) {
@@ -54,9 +63,22 @@ public class ShadowQueryService {
         return repository.portfolio(limit, offset);
     }
 
+    private static double round2(double value) {
+        return Math.round(value * 100d) / 100d;
+    }
+
     public Map<String, Object> status() {
         Map<String, Object> out = new LinkedHashMap<>();
+        // 账本累计盈亏（CLOSED 行=已实现，OPEN 行=浮动）；null 只可能来自 mock/异常，回落 EMPTY
+        ShadowRepository.PnlSummary pnl = repository.pnlSummary();
+        if (pnl == null) {
+            pnl = ShadowRepository.PnlSummary.EMPTY;
+        }
         out.put("openPositions", repository.countOpenPositions());
+        out.put("realizedPnlUsd", pnl.realizedPnlUsd());
+        out.put("unrealizedPnlUsd", pnl.unrealizedPnlUsd());
+        out.put("totalPnlUsd", pnl.totalPnlUsd());
+        out.put("closedPositions", pnl.closedPositions());
         out.put("strategies", shadowEngine.activeStrategies().size());
         out.put("lastTickAtMs", shadowEngine.lastTickAtMs());
         out.put("lastTickDurationMs", shadowEngine.lastTickDurationMs());
@@ -72,32 +94,147 @@ public class ShadowQueryService {
         return shadowEngine.tick();
     }
 
-    /** 手动平掉一个影子持仓（按最新价，含滑点方向与引擎一致）。 */
+    /**
+     * 手动平掉一个影子持仓：走引擎的 {@link ShadowEngine#forceClose}，手续费、资金费与订单流水与自动平仓同一口径。
+     */
     public Map<String, Object> closePosition(long id) {
         ShadowPositionRow pos = repository.findPosition(id);
         if (pos == null) {
             throw new NotFoundException("shadow position not found: " + id);
         }
         if (!"OPEN".equals(pos.status())) {
-            throw new com.okexalpha.error.BadRequestException("shadow position " + id + " is not OPEN");
+            throw new BadRequestException("shadow position " + id + " is not OPEN");
         }
         Double price = enginePrice(pos.instId());
         if (price == null) {
-            throw new com.okexalpha.error.BadRequestException("no mark price for " + pos.instId()
+            throw new BadRequestException("no mark price for " + pos.instId()
                     + "; run POST /api/v1/strategy/shadow/tick first");
         }
-        boolean longSide = "long".equals(pos.side());
-        repository.insertOrder(pos.strategyId(), pos.instId(), longSide ? "sell" : "buy", "market", pos.sz(), price,
-                pos.notionalUsd(), "FILLED", "MANUAL_CLOSE", System.currentTimeMillis());
-        double pnl = pos.entryPx() == null ? 0d : (pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl());
-        repository.closePosition(id, price, pnl);
+        boolean closed = shadowEngine.forceClose(pos, paramsOf(pos.strategyId()), CloseReasons.MANUAL_CLOSE, price);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", id);
         out.put("instId", pos.instId());
-        out.put("closed", true);
+        out.put("closed", closed);
         out.put("exitPx", price);
-        out.put("unrealizedPnl", pnl);
+        out.put("unrealizedPnl", pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl());
+        if (!closed) {
+            out.put("notice", "该持仓未能换算币数量（张数/合约乘数缺失），已跳过，请检查 okx_min_order 快照");
+        }
         return out;
+    }
+
+    /**
+     * 批量平掉当前<b>全部</b>影子持仓。
+     *
+     * <p>影子账本与真实账户资金解耦后，账本里堆着的仓位只用于复盘，可以随时清空重来。逐笔走引擎平仓口径
+     * （含手续费/资金费/订单流水），拿不到最新价的币计入 skipped 而不写脏数据。</p>
+     */
+    public Map<String, Object> closeAllPositions() {
+        List<ShadowPositionRow> open = repository.openPositions();
+        int closed = 0;
+        int skipped = 0;
+        double pnlSum = 0d;
+        List<String> skippedInstIds = new ArrayList<>();
+        for (ShadowPositionRow pos : open) {
+            Double price = enginePrice(pos.instId());
+            if (price == null) {
+                skipped++;
+                skippedInstIds.add(pos.instId());
+                continue;
+            }
+            if (shadowEngine.forceClose(pos, paramsOf(pos.strategyId()), CloseReasons.MANUAL_CLOSE, price)) {
+                closed++;
+                pnlSum += pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl();
+            } else {
+                skipped++;
+                skippedInstIds.add(pos.instId());
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("requested", open.size());
+        out.put("closed", closed);
+        out.put("skipped", skipped);
+        out.put("skippedInstIds", skippedInstIds);
+        out.put("realizedPnlUsd", round2(pnlSum));
+        out.put("openPositions", repository.countOpenPositions());
+        if (!open.isEmpty()) {
+            // tick 每 5s 一轮，清空后策略 universe 里的币会被重新开仓；要彻底停手先把 okx.strategy.enabled 关掉
+            // 或把策略 status 移出 CANDIDATE/PROMOTED。
+            out.put("notice", "已按最新价逐笔平仓；影子 tick 仍在运行，下一轮可能重新开仓");
+        }
+        return out;
+    }
+
+    /**
+     * 重建账本：停掉还会继续开仓的策略 → 清空影子行情账本 → 清空回测与寻优历史 → 重设排期基准。
+     *
+     * <p>这是「清空当前影子订单和历史记录，再重新跑一批全量回测」的一次性入口，顺序是刻意定的：</p>
+     * <ol>
+     *   <li><b>先停策略</b>：影子 tick 每 5s 一轮，先清账本再停策略会被下一轮立刻补满，
+     *       清完看上去还是「脏」的；</li>
+     *   <li><b>再清影子账本</b>：订单/持仓/体检/组合快照整批清（{@code LIVE_ORDER} 真实下单流水除外，
+     *       它同时是日额度统计口径）；</li>
+     *   <li><b>再清历史</b>：回测批次（结果/成交/资金曲线级联）与寻优执行记录，
+     *       否则「这批」无法和旧批区分，页码与排名也会串；</li>
+     *   <li><b>最后重设排期基准</b>：清掉执行记录后到期时刻会退回明天，补一条基准记录让排期接着生效。</li>
+     * </ol>
+     *
+     * <p>被停掉的策略默认不恢复：它们的 params/universe 还在库里，需要时把状态改回 CANDIDATE
+     * （或重新提升一批新候选），历史与新账本才干净。</p>
+     */
+    public Map<String, Object> resetLedger(boolean keepScheduleBase) {
+        List<Long> runningIds = strategyRepository.runningIds();
+        int stopped = strategyRepository.stopIds(runningIds);
+
+        Map<String, Long> cleared = repository.clearLedger();
+        int deletedBacktestRuns = backtestRepository.deleteFinishedRuns();
+        int deletedAutopilotRuns = autopilotRepository.deleteFinishedRuns();
+        Long scheduleBaseRunId = null;
+        if (keepScheduleBase) {
+            autopilotRepository.insertRun("MANUAL");
+            AutopilotRunRow latest = autopilotRepository.lastRun();
+            if (latest != null) {
+                autopilotRepository.finishRun(latest.id(), "DONE", 0, 0, "{\"scheduleBase\":true}",
+                        "schedule-base：账本重建后重设排期基准", null);
+                scheduleBaseRunId = latest.id();
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("stoppedStrategies", stopped);
+        out.put("stoppedStrategyIds", runningIds);
+        out.put("cleared", cleared);
+        out.put("deletedBacktestRuns", deletedBacktestRuns);
+        out.put("deletedAutopilotRuns", deletedAutopilotRuns);
+        out.put("scheduleBaseRunId", scheduleBaseRunId);
+        out.put("ledger", repository.ledgerCounts());
+        out.put("notice", "影子行情账本与历史记录已清空，策略已停手；"
+                + "真实下单流水（LIVE_ORDER）保留用于日额度与审计。");
+        return out;
+    }
+
+    /** 按策略取参数；手工持仓（strategy_id 为空）或策略行缺失时用默认参数。 */
+    private StrategyParams paramsOf(Long strategyId) {
+        if (strategyId == null) {
+            return shadowEngine.defaultParams();
+        }
+        try {
+            return strategyRepository.find(strategyId)
+                    .map(StrategyRow::paramsJson)
+                    .filter(json -> json != null && !json.isBlank())
+                    .map(shadowEngine::paramsFromJson)
+                    .orElseGet(shadowEngine::defaultParams);
+        } catch (RuntimeException ex) {
+            return shadowEngine.defaultParams();
+        }
+    }
+
+    /** 影子订单的平仓原因常量集中在这里，避免各处拼字符串。 */
+    static final class CloseReasons {
+        static final String MANUAL_CLOSE = "MANUAL_CLOSE";
+
+        private CloseReasons() {
+        }
     }
 
     // ---------------------------------------------------------------- 复制开仓

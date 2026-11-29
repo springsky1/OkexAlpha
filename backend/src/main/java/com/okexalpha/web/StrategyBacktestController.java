@@ -30,7 +30,7 @@ import com.okexalpha.web.dto.PageArgs;
  * <ul>
  *   <li>POST /backtests                       提交批次（202）</li>
  *   <li>GET  /backtests                       批次列表</li>
- *   <li>GET  /backtests/presets               参数范围预设（保守/均衡/激进）与上限</li>
+ *   <li>GET  /backtests/presets               参数范围预设（保守/均衡/激进/OKX合约马丁）与上限</li>
  *   <li>GET  /backtests/{id}                  批次详情（含 Top 结果与冠军）</li>
  *   <li>GET  /backtests/{id}/results          参数组合排行</li>
  *   <li>GET  /backtests/{id}/results/{rid}/coins  某组合的逐币明细</li>
@@ -56,7 +56,7 @@ public class StrategyBacktestController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> submit(@RequestBody(required = false) BacktestRequest request) {
         long runId = backtestService.submit(request == null
                 ? new BacktestRequest(null, null, null, null, null, null, null, null, null, null, null, null, null,
-                        null, null)
+                        null, null, null, null)
                 : request);
         BacktestRunRow run = backtestService.detail(runId).get("run") instanceof BacktestRunRow row ? row : null;
         Map<String, Object> body = new LinkedHashMap<>();
@@ -79,7 +79,10 @@ public class StrategyBacktestController {
      *
      * <p>注意：预设组合数只按 6 个维度精确计算。{@code limits.maxCombos = 0} 表示组合数不设上限
      * （提交时 requested 超过网格规模才按全网格跑）；只有网格展开护栏 {@code ParamRanges.DEFAULT_EXPAND_LIMIT}
-     * （20000 组）会截断，并在批次 requestJson 里标记 {@code rangeTruncated=true}。</p>
+     * （100000 组）会截断，并在批次 requestJson 里标记 {@code rangeTruncated=true}。</p>
+     *
+     * <p>每项带 {@code bot}：{@code LOCAL} = 本地回放（逐层递推加仓），{@code CONTRACT_DCA} = OKX 官方合约马丁
+     * 机器人口径（首层等差加仓 + 每层平台最小张数）。前端据此在选预设时自动同步「回测形态」。</p>
      */
     @GetMapping("/presets")
     public ApiResponse<Map<String, Object>> presets() {
@@ -91,6 +94,7 @@ public class StrategyBacktestController {
             item.put("note", preset.note());
             item.put("ranges", preset.ranges());
             item.put("combos", preset.combos());
+            item.put("bot", preset.bot().name());
             presets.add(item);
         }
         Map<String, Object> limits = new LinkedHashMap<>();

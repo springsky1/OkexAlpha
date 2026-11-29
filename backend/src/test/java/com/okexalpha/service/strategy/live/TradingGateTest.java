@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -37,6 +38,7 @@ class TradingGateTest {
         given(repository.filledNotionalSince(anyLong())).willReturn(0d);
         given(repository.realNotionalSince(anyLong())).willReturn(0d);
         given(repository.latestHealthFailCount()).willReturn(0L);
+        given(repository.latestBlockingCriticalCount()).willReturn(0L);
         given(repository.countRunningBackfills()).willReturn(0L);
         given(repository.latestKlineTs("1m")).willReturn(NOW.toEpochMilli() - 60_000L);
         given(repository.apiOutcomeCounts(anyInt())).willReturn(new long[] {100L, 0L});
@@ -72,12 +74,15 @@ class TradingGateTest {
     }
 
     @Test
-    @DisplayName("持仓数达到上限即阻断")
-    void positionLimitBlocks() {
-        given(repository.countOpenPositions()).willReturn(3L);
-        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 3, 500d)).evaluate();
-        assertThat(report.liveAllowed()).isFalse();
-        assertThat(report.blockers()).anyMatch(b -> b.startsWith("POSITION_LIMIT:"));
+    @DisplayName("影子账本开满也不阻塞真实单：POSITION_LIMIT 只降级为 WARN")
+    void shadowPositionLimitDoesNotBlockRealOrders() {
+        // 回归 #917：影子账本 OPEN 50 笔时旧实现让真实单整批 fail-closed
+        given(repository.countOpenPositions()).willReturn(50L);
+        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
+
+        assertThat(report.liveAllowed()).isTrue();
+        assertThat(report.blockers()).noneMatch(b -> b.startsWith("POSITION_LIMIT:"));
+        assertThat(report.checks()).anyMatch(c -> "POSITION_LIMIT".equals(c.id()) && GateCheck.WARN.equals(c.level()));
     }
 
     @Test
@@ -131,12 +136,26 @@ class TradingGateTest {
     }
 
     @Test
-    @DisplayName("最近一轮体检有 FAIL 即阻断")
-    void healthFailBlocks() {
+    @DisplayName("有已确认的阻断级 CRITICAL 即阻断")
+    void blockingCriticalBlocks() {
+        given(repository.latestBlockingCriticalCount()).willReturn(2L);
         given(repository.latestHealthFailCount()).willReturn(2L);
         GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
         assertThat(report.liveAllowed()).isFalse();
         assertThat(report.blockers()).anyMatch(b -> b.startsWith("HEALTH:"));
+    }
+
+    @Test
+    @DisplayName("只有 FAIL、没有 blocking 结论时不阻断（防误杀）")
+    void plainFailDoesNotBlock() {
+        // 新币样本不足、单轮抖动、被 pin 抑制的结论都会记 FAIL 供展示，但不该否决全账户下单。
+        given(repository.latestHealthFailCount()).willReturn(3L);
+        given(repository.latestBlockingCriticalCount()).willReturn(0L);
+        GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
+        assertThat(report.liveAllowed()).isTrue();
+        assertThat(report.blockers()).noneMatch(b -> b.startsWith("HEALTH:"));
+        assertThat(report.checks()).anyMatch(c -> "HEALTH".equals(c.id())
+                && Map.of("blockingCritical", 0L, "failCount", 3L).equals(c.metric()));
     }
 
     @Test
@@ -304,7 +323,7 @@ class TradingGateTest {
     private static OkxProperties.Strategy.Trading trading(boolean enabled, String mode, String key, String secret,
             String pass, int maxPositions, double dailyCap, double capitalPerCoinUsd) {
         return new OkxProperties.Strategy.Trading(enabled, mode, key, secret, pass, 0.0005d, 0.0002d, 2d,
-                maxPositions, capitalPerCoinUsd, dailyCap, false,
+                maxPositions, maxPositions, capitalPerCoinUsd, dailyCap, false,
                 new OkxProperties.Strategy.Trading.DailyBatch(false, "0 30 8 * * *"));
     }
 

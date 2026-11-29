@@ -308,7 +308,7 @@ onMounted(() => {
     <div v-if="status" class="card-row">
       <div v-for="c in statCards" :key="c.label" class="card stat-card">
         <div class="stat-label">{{ c.label }}</div>
-        <div class="stat-value" :class="{ 'is-time': c.time }">{{ c.value }}</div>
+        <div class="stat-value" :class="[c.tone, { 'is-time': c.time }]">{{ c.value }}</div>
         <div class="stat-sub">{{ c.sub }}</div>
       </div>
     </div>

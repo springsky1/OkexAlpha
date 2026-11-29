@@ -29,7 +29,7 @@ import com.okexalpha.strategy.engine.ShadowMath;
  *   <li>MODE：SHADOW 阻断（影子模式不接触交易所）；DEMO/REAL 放行</li>
  *   <li>ENABLED：okx.strategy.trading.enabled 必须为 true</li>
  *   <li>CREDENTIALS：api-key / secret-key / passphrase 三者齐全</li>
- *   <li>POSITION_LIMIT：当前影子持仓数 &lt; max-positions</li>
+ *   <li>POSITION_LIMIT：影子账本自身名额（&lt; max-shadow-positions，仅提示，不阻塞真实单）</li>
  *   <li>DAILY_NOTIONAL：当日已成交名义 + 上限配置合理</li>
  *   <li>REAL_ACCOUNT：能读到真实账户权益且 &gt; 0（fail-closed）</li>
  *   <li>AVAILABLE_MARGIN：真实可用保证金 ≥ capital-per-coin-usd</li>
@@ -131,19 +131,24 @@ public class TradingGate {
         }
 
         // 4) 持仓数量
-        long openPositions = safeCount(() -> repository.countOpenPositions());
         int maxPositions = trading.maxPositions();
+        // 影子账本只是策略跟踪复盘用的本地账本，不再充当真实单的准入配额
+        // （历史上拿影子 OPEN 数比 max-positions，影子开满 50 笔后真实单被永久 BLOCK）。
+        long openPositions = safeCount(() -> repository.countOpenPositions());
+        int maxShadowPositions = trading.maxShadowPositions();
         Map<String, Object> positionMetric = new LinkedHashMap<>();
         positionMetric.put("openPositions", openPositions);
-        positionMetric.put("maxPositions", maxPositions);
-        if (maxPositions <= 0) {
-            checks.add(GateCheck.block("POSITION_LIMIT", "okx.strategy.trading.max-positions <= 0，未设置上限",
-                    positionMetric));
-        } else if (openPositions >= maxPositions) {
-            checks.add(GateCheck.block("POSITION_LIMIT", "影子持仓已达上限 " + openPositions + "/" + maxPositions,
-                    positionMetric));
+        positionMetric.put("maxShadowPositions", maxShadowPositions);
+        positionMetric.put("scope", "shadow-ledger");
+        positionMetric.put("blocking", false);
+        if (maxShadowPositions <= 0) {
+            checks.add(GateCheck.warn("POSITION_LIMIT",
+                    "okx.strategy.trading.max-shadow-positions <= 0，影子账本未设名额（不影响真实单）", positionMetric));
+        } else if (openPositions >= maxShadowPositions) {
+            checks.add(GateCheck.warn("POSITION_LIMIT", "影子账本已满 " + openPositions + "/" + maxShadowPositions
+                    + "（仅提示，不阻塞真实单）", positionMetric));
         } else {
-            checks.add(GateCheck.pass("POSITION_LIMIT", "影子持仓 " + openPositions + "/" + maxPositions,
+            checks.add(GateCheck.pass("POSITION_LIMIT", "影子账本 " + openPositions + "/" + maxShadowPositions,
                     positionMetric));
         }
 
@@ -268,12 +273,22 @@ public class TradingGate {
         }
 
         // 9) 健康度
+        //
+        // 口径从「最近一轮有几条 FAIL」改成「有几条 blocking 的生效 CRITICAL」。原因：FAIL 里有大量
+        // 不该阻断下单的结论——样本不足的新币、单轮抖动、被人工 pin 压抑的、以及行情侧的临时失败。
+        // 用 FAIL 总数当门禁，等于让任何一个币的数据问题否决全账户下单；而 blocking 标记只在
+        // 「数据可信 + 连续确认 + 该规则本身被声明为阻断」三条同时成立时才为真。
         long healthFail = safeCount(() -> repository.latestHealthFailCount());
-        if (healthFail > 0) {
-            checks.add(GateCheck.block("HEALTH", "最近一轮体检有 " + healthFail + " 条 FAIL，先修完再下单",
-                    Map.of("failCount", healthFail)));
+        long healthBlocking = safeCount(() -> repository.latestBlockingCriticalCount());
+        Map<String, Object> healthMetric = new LinkedHashMap<>();
+        healthMetric.put("blockingCritical", healthBlocking);
+        healthMetric.put("failCount", healthFail);
+        if (healthBlocking > 0) {
+            checks.add(GateCheck.block("HEALTH",
+                    "最近一轮体检有 " + healthBlocking + " 条已确认的阻断级 CRITICAL，先处理再下单", healthMetric));
         } else {
-            checks.add(GateCheck.pass("HEALTH", "最近一轮体检无 FAIL", Map.of("failCount", 0)));
+            checks.add(GateCheck.pass("HEALTH",
+                    "无已确认的阻断级结论（FAIL " + healthFail + " 条仅作展示）", healthMetric));
         }
 
         // 7) 补拉负载（只提示）
@@ -329,6 +344,7 @@ public class TradingGate {
 
         Map<String, Object> caps = new LinkedHashMap<>();
         caps.put("maxPositions", maxPositions);
+        caps.put("maxShadowPositions", maxShadowPositions);
         caps.put("maxDailyNotionalUsd", dailyCap);
         caps.put("usedTodayUsd", round2(usedToday));
         caps.put("usedTodayScope", "real-only");

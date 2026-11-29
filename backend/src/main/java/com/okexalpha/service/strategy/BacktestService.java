@@ -28,16 +28,19 @@ import com.okexalpha.repository.FundingRateRepository;
 import com.okexalpha.repository.MinOrderRepository;
 import com.okexalpha.repository.PositionTierRepository;
 import com.okexalpha.strategy.engine.BacktestMetrics;
+import com.okexalpha.strategy.engine.BotMode;
 import com.okexalpha.strategy.engine.BacktestOutcome;
 import com.okexalpha.strategy.engine.ContractSpec;
 import com.okexalpha.strategy.engine.EngineConfig;
 import com.okexalpha.strategy.engine.FundingPoint;
+import com.okexalpha.strategy.engine.LayerStepMode;
 import com.okexalpha.strategy.engine.MarginTier;
 import com.okexalpha.strategy.engine.MartingaleBacktester;
 import com.okexalpha.strategy.engine.ParamRanges;
 import com.okexalpha.strategy.engine.ParamSampler;
 import com.okexalpha.strategy.engine.PriceBar;
 import com.okexalpha.strategy.engine.ShadowMath;
+import com.okexalpha.strategy.engine.ShadowSizing;
 import com.okexalpha.strategy.engine.StrategyParams;
 import com.okexalpha.web.dto.BacktestRequest;
 
@@ -187,6 +190,11 @@ public class BacktestService {
             throw new BadRequestException(ex.getMessage());
         }
 
+        // 策略形态：LOCAL = 本地马丁回放；CONTRACT_DCA = OKX 合约马丁机器人。
+        // 机器人形态强制「首层等差加仓 + 每层只开平台最小张数」，否则回测出的层位/张数与真实机器人对不上。
+        BotMode bot = BotMode.of(request.bot());
+        boolean minLotOnly = Boolean.TRUE.equals(request.minLotOnly()) || bot.bot();
+
         long seed = request.seed() == null ? 20261101L : request.seed();
 
         // 可选的自定义参数范围：先校验，再按范围展开网格，最后仍按 want 抽样（保证复现性）
@@ -236,6 +244,12 @@ public class BacktestService {
         requestMap.put("feeMaker", properties.strategy().trading().feeMaker());
         requestMap.put("slippageBps", properties.strategy().trading().slippageBps());
         requestMap.put("seed", seed);
+        requestMap.put("minLotOnly", minLotOnly);
+        requestMap.put("bot", bot.name());
+        requestMap.put("layerStepMode", bot.layerStepMode().name());
+        if (bot.bot()) {
+            requestMap.put("algoOrdType", bot.algoOrdType());
+        }
         if (ranges != null) {
             requestMap.put("paramRanges", rangeMap(ranges));
             requestMap.put("rangeCombos", rangeCombos);
@@ -243,7 +257,7 @@ public class BacktestService {
         }
 
         return new Plan(bar, startMs, endMs, cutMs, marginUsd, accountCapitalUsd, perCoinBudgetUsd, topN, coins, combos,
-                requestMap, request.label(), request.strategyId());
+                requestMap, request.label(), request.strategyId(), minLotOnly, bot);
     }
 
     /** 把自定义范围转成可 JSON 化的 map（写进 requestJson，便于日后对照复现）。 */
@@ -408,11 +422,13 @@ public class BacktestService {
         }
         ContractSpec contract = null;
         if (row != null && row.ctVal() != null && row.ctVal() > 0d) {
+            // inverse 必须带上：币本位合约（ctValCcy=USD）一张名义恒为 ctVal 美元，
+            // 按 ctVal×px 算会把 BTC-USD-SWAP 的 1 张算成 590 万美元，直接毒化 peak 与保证金。
             contract = new ContractSpec(row.ctVal(), row.lotSz() == null ? 1d : row.lotSz(),
-                    row.minSz() == null ? 0d : row.minSz());
+                    row.minSz() == null ? 0d : row.minSz(), ShadowSizing.isInverse(row.ctValCcy()));
         }
         return new CoinCtx(contract, loadFundings(instId, plan.startMs(), plan.endMs()), loadTiers(instId),
-                row == null ? null : row.minNotionalUsd(), plan.perCoinBudgetUsd());
+                row == null ? null : row.minNotionalUsd(), plan.perCoinBudgetUsd(), plan.minLotOnly(), plan.bot());
     }
 
     /**
@@ -844,7 +860,7 @@ public class BacktestService {
 
     private record Plan(String bar, long startMs, long endMs, long cutMs, double marginUsd, double accountCapitalUsd,
             double perCoinBudgetUsd, int topN, List<String> coins, List<StrategyParams> combos,
-            Map<String, Object> request, String label, Long strategyId) {
+            Map<String, Object> request, String label, Long strategyId, boolean minLotOnly, BotMode bot) {
     }
 
     /**
@@ -852,10 +868,16 @@ public class BacktestService {
      * 该币分到的权益预算。
      */
     private record CoinCtx(ContractSpec contract, List<FundingPoint> fundings, List<MarginTier> tiers,
-            Double minNotionalUsd, double budgetUsd) {
+            Double minNotionalUsd, double budgetUsd, boolean minLotOnly, BotMode bot) {
 
+        /**
+         * 该币的回放配置。机器人形态（{@link BotMode#CONTRACT_DCA}）走
+         * {@link LayerStepMode#BOT_LADDER}，与影子引擎和真实 contract_dca 机器人的加仓层位同口径。
+         */
         EngineConfig config() {
-            EngineConfig cfg = EngineConfig.standard().withContract(contract).withFundings(fundings);
+            EngineConfig cfg = EngineConfig.standard().withContract(contract).withFundings(fundings)
+                    .withMinLotOnly(minLotOnly)
+                    .withLayerStepMode(bot.layerStepMode());
             return tiers.isEmpty() ? cfg : cfg.withMarginTiers(tiers);
         }
 
@@ -865,6 +887,10 @@ public class BacktestService {
 
         /** 首层名义（保证金 × 杠杆）都够不到平台最小名义时，这个组合在该币上根本开不出首仓。 */
         boolean fillable(StrategyParams params) {
+            // 最小张数口径下张数写死为 minSz，与「保证金 × 杠杆」无关，可开性预检不再适用。
+            if (minLotOnly) {
+                return true;
+            }
             if (minNotionalUsd == null || !(minNotionalUsd > 0d)) {
                 return true;
             }
@@ -950,11 +976,15 @@ public class BacktestService {
             isPeakMarginSum += other.isPeakMarginSum;
         }
 
-        /** 该币的峰值已用保证金：从 returnPct 的原始分母反推（净盈亏 / 收益率 × 100），推不出按 0。 */
+        /**
+         * 该币的峰值已用保证金：直接用引擎回传的 {@link BacktestMetrics#peakMarginUsd()}。
+         *
+         * <p>旧实现用「净盈亏 / 收益率」反推，收益率接近 0 时分母被噪声放大，反推出比整个账户还大的
+         * 保证金（本批出现过 83 万 U 对 41.5 万 U 的门限），PEAK 判据因此失真。</p>
+         */
         private static double peakMarginOf(BacktestMetrics m) {
-            double pnl = Math.abs(m.netPnlUsd());
-            double ret = Math.abs(m.returnPct());
-            return ret > 0d && pnl > 0d && Double.isFinite(pnl / ret) ? pnl / ret * 100d : 0d;
+            double peak = m.peakMarginUsd();
+            return peak > 0d && Double.isFinite(peak) ? peak : 0d;
         }
 
         Summary summary(double accountCapitalUsd) {

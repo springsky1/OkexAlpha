@@ -6,12 +6,15 @@ import InstPicker from '../../components/InstPicker.vue'
 import { BARS } from '../../lib/labels'
 import type { BtSubmitFormState } from './btLogic'
 import {
+  BT_BOT_LOCAL,
+  BT_BOT_MODES,
   BT_DEFAULT_SAMPLE_SIZE,
   BT_MAX_COMBOS,
   BT_PRESETS,
   BT_RANGE_META,
   BT_SIDE_LONG,
   BT_SIDE_SHORT,
+  botOfPreset,
   emptyRangesForm,
   estimateCombos,
   rangesFromPreset,
@@ -25,15 +28,19 @@ const emit = defineEmits<{ submit: []; sample: []; quick: [days: number]; clear:
 const rangeCombos = computed(() => estimateCombos(form.ranges))
 const rangeOverLimit = computed(() => rangeCombos.value > BT_MAX_COMBOS)
 
-/* 预设只覆盖范围与方向，币种/时间/抽样等其余字段保持不动 */
+/* 预设只覆盖范围、方向与形态，币种/时间/抽样等其余字段保持不动。
+   okx_dca 这类机器人预设会把「回测形态」一并切到 CONTRACT_DCA，避免范围用了机器人口径、
+   加仓却仍按逐层递推算——那样筛出来的策略没法直接影子/实盘。 */
 function applyPreset(key: string): void {
   form.rangesPreset = key
+  form.bot = botOfPreset(key)
   Object.assign(form.ranges, rangesFromPreset(key))
 }
 
-/* 「默认」= 清空全部维度，回到内置 648 组网格 */
+/* 「默认」= 清空全部维度 + 回到本地回放形态（内置 648 组网格） */
 function clearPreset(): void {
   form.rangesPreset = null
+  form.bot = BT_BOT_LOCAL
   Object.assign(form.ranges, emptyRangesForm())
 }
 
@@ -107,6 +114,15 @@ function ph(meta: BtRangeDimMeta, index: number): string {
       <div class="range-head">
         <h3>参数范围（可选）</h3>
         <span class="hint">全留空 = 内置 648 组网格；只填部分维度时，其余维度仍用内置取值</span>
+      </div>
+      <div class="range-bot">
+        <label for="bt-bot">回测形态</label>
+        <select id="bt-bot" v-model="form.bot">
+          <option v-for="m in BT_BOT_MODES" :key="m.key" :value="m.key">{{ m.label }}</option>
+        </select>
+        <span class="hint">
+          {{ (BT_BOT_MODES.find((m) => m.key === form.bot) || BT_BOT_MODES[0]).note }}
+        </span>
       </div>
       <div class="range-presets">
         <span class="hint">预设：</span>
@@ -215,6 +231,25 @@ function ph(meta: BtRangeDimMeta, index: number): string {
   font-size: 13px;
   font-weight: 600;
   color: var(--text-soft);
+}
+
+.range-bot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 8px 0 4px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+
+.range-bot select {
+  min-width: 150px;
+}
+
+.range-bot .hint {
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 .range-presets {

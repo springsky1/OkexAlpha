@@ -41,6 +41,7 @@ public class OkxApiClient {
     public static final String PATH_TICKERS = "/api/v5/market/tickers";
     public static final String PATH_MARK_PRICE = "/api/v5/public/mark-price";
     public static final String PATH_POSITION_TIERS = "/api/v5/public/position-tiers";
+    public static final String PATH_BOOKS = "/api/v5/market/books";
 
     private final OkxProperties properties;
     private final HttpTransport transport;
@@ -201,6 +202,26 @@ public class OkxApiClient {
         return elements(fetchData(PATH_POSITION_TIERS, instFamily, query));
     }
 
+    // ---------------------------------------------------------------- order book
+
+    /**
+     * 盘口快照（/api/v5/market/books）。返回 data[0]，含 asks / bids / ts。
+     *
+     * <p>为什么必须有它：健康度 V3 判断「这币能不能安全退出」靠的是点差与档位深度，
+     * 而点差无法从 K 线反推（K 线没有买卖价，mark 也不含盘口）。没有盘口时只能拿全市场常数猜，
+     * 正是旧实现「对 BTC 永不报警、对小币天天报警」的根源之一。</p>
+     *
+     * @param instId 合约 ID，如 BTC-USDT-SWAP
+     * @param sz     档位数（1~400），取 5 足够算点差与前 5 档深度，省带宽
+     * @return 空列表表示上游没有该币盘口（退市/未上线），调用方按 UNAVAILABLE 处理而不是当 0 点差
+     */
+    public List<JsonNode> getBooks(String instId, int sz) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("instId", instId);
+        query.put("sz", Integer.toString(Math.max(1, Math.min(400, sz))));
+        return elements(fetchData(PATH_BOOKS, instId, query));
+    }
+
     // ---------------------------------------------------------------- core
 
     JsonNode fetchData(String path, String instId, Map<String, String> query) {
@@ -312,6 +333,10 @@ public class OkxApiClient {
         }
         if (path.contains("/funding-rate")) {
             return OkxClientConfig.GROUP_FUNDING;
+        }
+        // 盘口单独成组：体检测点差是高频小请求，混进行情组会把 K 线补拉饿死（方案 C7）。
+        if (path.equals(PATH_BOOKS)) {
+            return OkxClientConfig.GROUP_BOOKS;
         }
         return OkxClientConfig.GROUP_INSTRUMENTS;
     }

@@ -937,6 +937,40 @@ td .mono { font-size: 12px; }
 [data-page="health"] .health-verdict strong[data-verdict="WARN"] { color: var(--warn); }
 [data-page="health"] .health-verdict strong[data-verdict="FAIL"] { color: var(--danger); }
 [data-page="health"] .health-level { min-width: 116px; }
+/* V3：按币/按机器人详情、层级小标题、维度 chip、规则口径表 */
+[data-page="health"] .health-detail { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--border); }
+[data-page="health"] .health-detail-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; margin-bottom: 6px; }
+[data-page="health"] .health-detail-head h3 { margin: 0; font-size: 14px; }
+[data-page="health"] .health-pick {
+  min-width: 180px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--text);
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+[data-page="health"] .health-subhead {
+  margin: 16px 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+[data-page="health"] .health-tag {
+  display: inline-block;
+  margin: 0 4px 2px 0;
+  padding: 1px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+  background: #eef2f8;
+  color: #4a5a72;
+  border: 1px solid #e2e8f2;
+  white-space: nowrap;
+}
+[data-page="health"] .health-rules .table-wrap { max-height: none; margin-bottom: 6px; }
+[data-page="health"] .health-rules tbody td { white-space: normal; vertical-align: top; }
+[data-page="health"] .health-rules tbody td.muted { color: var(--muted); font-size: 12px; }
 
 /* ---- 实盘门禁 ---- */
 [data-page="live"] .live-gate {
@@ -1263,4 +1297,3 @@ tbody tr.row-link:hover > td { background: #f7faff; }
     grid-template-columns: 1fr;
   }
 }
-

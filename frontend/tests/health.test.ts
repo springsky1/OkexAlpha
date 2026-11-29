@@ -102,42 +102,76 @@ describe('HealthView 组件', () => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     vi.mocked(apiGet).mockImplementation((path: string) => {
+      if (path === EP.strategyHealthRules) {
+        return Promise.resolve([
+          { id: 'POS_LIQ_PROXIMITY', objectKind: 'COIN', tag: 'MARGIN', title: '强平距离', description: 'd', defaultAction: 'BLOCK_NEW', blocking: true, immediate: false },
+          { id: 'DCA_UNPROTECTED', objectKind: 'BOT', tag: 'MARGIN', title: '无止损保护', description: 'd', defaultAction: 'NOTIFY', blocking: true, immediate: true },
+          { id: 'COIN_EXPOSURE', objectKind: 'PORTFOLIO', tag: 'CONCENTRATION', title: '单币敞口', description: 'd', defaultAction: 'NOTIFY', blocking: true, immediate: false },
+          { id: 'MARKET_DATA_FRESH', objectKind: 'SYSTEM', tag: 'DATA', title: '行情新鲜度', description: 'd', defaultAction: 'NOTIFY', blocking: false, immediate: false }
+        ] as never)
+      }
+      if (path === EP.strategyHealthCoins || path === EP.strategyHealthBots) return Promise.resolve([] as never)
+      if (path === EP.strategyHealthSystem) return Promise.resolve({ lastRunAtMs: 0, portfolio: { rules: [] }, system: { rules: [] } } as never)
+      if (path === EP.strategyHealthVerdicts) return Promise.resolve([] as never)
       if (path === EP.strategyHealthLatest) return Promise.resolve(rows as never)
       if (path === EP.strategyHealthChecks) return Promise.resolve(rows as never)
       return Promise.resolve(null as never)
     })
     vi.mocked(apiPost).mockResolvedValue({
-      ok: 11,
-      warn: 4,
-      fail: 0,
-      autoExited: 0,
-      durationMs: 394,
-      summary: 'ok=11 warn=4 fail=0 autoExited=0'
+      coins: 3, bots: 1, rules: 26, critical: 0, warn: 1, watch: 2, unknown: 0, blocking: false, durationMs: 394,
+      summary: '币 3 · 机器人 1 · 结论 26'
     } as never)
   })
 
-  it('渲染汇总徽章、明细表并支持立即体检', async () => {
+  it('默认落在按币 tab，规则元数据来自后端而不是前端硬编码', async () => {
     const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthRules)
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthCoins)
+    /* 默认 tab 不拉旧口径明细：一次拉全部会白打接口 */
+    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthLatest)
+    const text = w.text()
+    expect(text).toContain('健康度')
+    expect(text).toContain('按币')
+    expect(text).toContain('按机器人')
+    expect(text).toContain('还没')
+    /* 规则口径表按 objectKind 分组渲染 */
+    expect(text).toContain('POS_LIQ_PROXIMITY')
+    expect(text).toContain('DCA_UNPROTECTED')
+    /* 默认动作文案由 defaultAction 映射而来，不是前端写死的表 */
+    expect(text).toContain('阻断新开仓')
+    expect(text).toContain('只通知')
+    w.unmount()
+  })
+
+  it('切到原始明细 tab 才拉旧口径数据，并能跑一轮 V3 体检', async () => {
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const checksTab = w.findAll('button.tab').find((b) => b.text().includes('原始明细'))
+    expect(checksTab).toBeTruthy()
+    await checksTab!.trigger('click')
     await flushPromises()
     expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthLatest)
     expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthChecks, { limit: 100, offset: 0 })
     const text = w.text()
-    expect(text).toContain('健康度')
     expect(text).toContain('共 4 条检查')
-    expect(text).toContain('整体判定')
     expect(text).toContain('SHADOW_SCHEDULER')
     expect(w.findAll('.health-pill')).toHaveLength(4)
-    const runBtn = w.findAll('button').find((b) => b.text().includes('立即体检'))
+    /* 主按钮是 V3 体检，走 /health/run */
+    const runBtn = w.findAll('button').find((b) => b.text().includes('跑一轮体检'))
     expect(runBtn).toBeTruthy()
     await runBtn!.trigger('click')
     await flushPromises()
-    expect(apiPost).toHaveBeenCalledWith(EP.strategyHealthCheck)
-    expect(toast).toHaveBeenCalledWith('体检完成：ok=11 warn=4 fail=0 autoExited=0，耗时 394 ms', 'ok')
+    expect(apiPost).toHaveBeenCalledWith(EP.strategyHealthRun)
+    expect(toast).toHaveBeenCalledWith('体检完成：币 3 · 机器人 1 · 结论 26，耗时 394 ms', 'ok')
     w.unmount()
   })
 
   it('level 过滤与翻页参数', async () => {
     const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const checksTab = w.findAll('button.tab').find((b) => b.text().includes('原始明细'))
+    await checksTab!.trigger('click')
     await flushPromises()
     await w.find('select#health-level').setValue('WARN')
     await flushPromises()

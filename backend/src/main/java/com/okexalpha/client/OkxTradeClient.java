@@ -53,6 +53,15 @@ public class OkxTradeClient {
     public static final String PATH_BILLS = "/api/v5/account/bills";
     public static final String PATH_BORROW_REPAY_HISTORY = "/api/v5/account/borrow-repay-history";
 
+    /** 策略委托（交易机器人）通道：马丁（DCA）走 dca/*，网格走 grid/*。 */
+    public static final String PATH_DCA_CREATE = "/api/v5/tradingBot/dca/create";
+    public static final String PATH_DCA_STOP = "/api/v5/tradingBot/dca/stop";
+    public static final String PATH_DCA_ONGOING = "/api/v5/tradingBot/dca/ongoing-list";
+    public static final String PATH_DCA_HISTORY = "/api/v5/tradingBot/dca/history-list";
+    public static final String PATH_DCA_ORDERS = "/api/v5/tradingBot/dca/orders";
+    public static final String PATH_DCA_POSITION_DETAILS = "/api/v5/tradingBot/dca/position-details";
+    public static final String PATH_DCA_SUB_ORDERS = "/api/v5/tradingBot/dca/sub-orders";
+
     private final OkxProperties properties;
     /** 凭证来源：环境变量 > 数据库密文 > 未配置（见 OkxCredentials）。 */
     private final OkxCredentials credentials;
@@ -207,6 +216,55 @@ public class OkxTradeClient {
 
     public List<JsonNode> closePosition(Map<String, Object> body) {
         return call("POST", PATH_CLOSE_POSITION, null, json(body));
+    }
+
+    // -------------------------------------------------------------- 交易机器人（马丁/DCA）
+
+    /**
+     * 创建马丁（DCA）策略委托：algoOrdType=contract_dca 即官方「合约马丁机器人」。
+     *
+     * <p>下单后加仓、止盈、止损全部由交易所执行，本地不再逐笔管理；返回 algoId 用于停止与查询。</p>
+     */
+    public List<JsonNode> createDcaBot(Map<String, Object> body) {
+        return call("POST", PATH_DCA_CREATE, null, json(body));
+    }
+
+    /** 停止马丁策略委托（按 algoId，合约马丁需同时给 instId）。 */
+    public List<JsonNode> stopDcaBot(Map<String, Object> body) {
+        return call("POST", PATH_DCA_STOP, null, json(body));
+    }
+
+    /** 进行中的马丁策略委托列表。algoOrdType 不传则返回全部（合约+现货）。 */
+    public List<JsonNode> dcaOngoing(String algoOrdType) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("algoOrdType", algoOrdType);
+        return call("GET", PATH_DCA_ONGOING, encode(query), null);
+    }
+
+    /** 历史马丁策略委托列表。 */
+    public List<JsonNode> dcaHistory(String algoOrdType, String algoId, Integer limit) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("algoOrdType", algoOrdType);
+        query.put("algoId", algoId);
+        query.put("limit", limit == null ? null : String.valueOf(limit));
+        return call("GET", PATH_DCA_HISTORY, encode(query), null);
+    }
+
+    /** 马丁策略当前持仓与盈亏详情。 */
+    public List<JsonNode> dcaPositionDetails(String algoOrdType, String algoId) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("algoOrdType", algoOrdType);
+        query.put("algoId", algoId);
+        return call("GET", PATH_DCA_POSITION_DETAILS, encode(query), null);
+    }
+
+    /** 马丁策略的子订单（每笔加仓/止盈的成交明细）。 */
+    public List<JsonNode> dcaSubOrders(String algoOrdType, String algoId, String algoClOrdId) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("algoOrdType", algoOrdType);
+        query.put("algoId", algoId);
+        query.put("algoClOrdId", algoClOrdId);
+        return call("GET", PATH_DCA_SUB_ORDERS, encode(query), null);
     }
 
     // ------------------------------------------------------------------ 内部

@@ -71,7 +71,7 @@ class LiveTradingServiceTest {
     @DisplayName("REAL 模式缺少确认口令时拒绝，且不下单")
     void realModeRequiresConfirm() {
         LiveTradingService service = service(new OkxProperties.Strategy.Trading(true, "REAL", "k", "s", "p", 0.0005d,
-                0.0002d, 2d, 50, 100d, 500d, false, new OkxProperties.Strategy.Trading.DailyBatch(false,
+                0.0002d, 2d, 50, 50, 100d, 500d, false, new OkxProperties.Strategy.Trading.DailyBatch(false,
                         "0 30 8 * * *")));
         // 3 倍杠杆下 1 张 BTC 占用约 267U，先让资金闸门放行，才能验到确认口令这一层
         assertThatThrownBy(() -> service.placeOrder(new LiveOrderRequest("BTC-USDT-SWAP", "buy", "long", 1d, "market", null,

@@ -94,11 +94,37 @@ export function emptyRangesForm(): BtRangesFormState {
   }
 }
 
+/* 策略形态：LOCAL = 本地马丁回放（逐层递推加仓）；CONTRACT_DCA = OKX 官方合约马丁机器人
+   （首层等差加仓 + 每层只开平台最小张数）。与后端 BotMode 同名同义。 */
+export const BT_BOT_LOCAL = 'LOCAL'
+export const BT_BOT_CONTRACT_DCA = 'CONTRACT_DCA'
+export type BtBotMode = typeof BT_BOT_LOCAL | typeof BT_BOT_CONTRACT_DCA
+
+export const BT_BOT_MODES: Array<{ key: BtBotMode; label: string; note: string }> = [
+  {
+    key: BT_BOT_LOCAL,
+    label: '本地马丁回放',
+    note: '逐层递推加仓（上一层成交价 × (1−step)），按 marginUsd 名义下单——历史口径，默认。'
+  },
+  {
+    key: BT_BOT_CONTRACT_DCA,
+    label: '合约马丁机器人',
+    note: 'OKX 官方机器人口径：首层等差加仓（首层价 × (1−k×step)）+ 每层只开平台最小张数，与真实机器人挂单一致。'
+  }
+]
+
+export function botLabel(bot: string | null | undefined): string {
+  const hit = BT_BOT_MODES.find((m) => m.key === String(bot || ''))
+  return hit ? hit.label : '本地马丁回放'
+}
+
 export interface BtPreset {
   key: string
   label: string
   note: string
   combos: number
+  /** 该预设对应的策略形态；缺省 = 本地回放 */
+  bot?: BtBotMode
   ranges: BtRangesFormState
 }
 
@@ -159,10 +185,28 @@ export const BT_PRESETS: BtPreset[] = [
       takeProfitPct: [2, 4, 0.5],
       stopLossPct: [20, 30, 5]
     })
+  },
+  {
+    // 对应后端 ParamPresets.okxDca()：按 OKX App「合约马丁格尔」页面区间收敛（跌多少加仓 /
+    // 单周期止盈 / 最大加仓次数），并强制走机器人口径（首层等差 + 最小张数）。
+    key: 'okx_dca',
+    label: 'OKX合约马丁',
+    note:
+      '按 OKX App 合约马丁格尔页面的参数区间收敛；回测走真实机器人口径（首层等差加仓 + 每层平台最小张数）。',
+    combos: 0,
+    bot: BT_BOT_CONTRACT_DCA,
+    ranges: mkRanges({
+      leverage: [3, 10, 1],
+      maxLayers: [2, 9, 1],
+      layerStepPct: [1, 5, 1],
+      layerScale: [1, 1.5, 0.5],
+      takeProfitPct: [0.5, 4, 0.5],
+      stopLossPct: [10, 30, 5]
+    })
   }
 ]
 
-// 预设组合数在模块加载后按维度算一次（保守 486 / 均衡 15360 / 激进 2880）
+// 预设组合数在模块加载后按维度算一次（保守 486 / 均衡 15360 / 激进 2880 / OKX 合约马丁 51200）
 for (const preset of BT_PRESETS) preset.combos = estimateCombos(preset.ranges)
 
 /** 契约名 PRESETS 的别名（模块内其它常量沿用 BT_ 前缀） */
@@ -172,6 +216,12 @@ export function findBtPreset(key: string | null | undefined): BtPreset | null {
   const target = String(key || '').trim()
   if (!target) return null
   return BT_PRESETS.find((p) => p.key === target) || null
+}
+
+/** 预设 → 该预设要求的策略形态（缺省 LOCAL）；用于选预设时自动同步「回测形态」。 */
+export function botOfPreset(key: string | null | undefined): BtBotMode {
+  const preset = findBtPreset(key)
+  return preset && preset.bot ? preset.bot : BT_BOT_LOCAL
 }
 
 /** 预设 → 表单范围（深拷贝，避免直接改到常量）；未知 key 返回空范围。 */

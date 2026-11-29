@@ -51,7 +51,7 @@ public final class MartingaleBacktester {
             EngineState start) {
         EngineConfig cfg = config == null ? EngineConfig.standard() : config;
         if (bars == null || bars.isEmpty()) {
-            EngineState empty = start == null ? EngineState.flat(params.initialMarginUsd()) : start;
+            EngineState empty = start == null ? EngineState.flat(equityBase(params)) : start;
             return new BacktestOutcome(BacktestMetrics.empty(), List.of(), List.of(), empty);
         }
         return new Sim(bars, params, cfg, start).run();
@@ -59,9 +59,45 @@ public final class MartingaleBacktester {
 
     // ---------------------------------------------------------------- 纯公式
 
+    /**
+     * 回测「账户权益」的基准：用 {@code accountCapitalUsd}，缺省（非正数）回退 {@code initialMarginUsd}。
+     *
+     * <p>它同时是加仓资金闸门（{@link ShadowMath#allowsLayer}）的分母和权益曲线的起点。
+     * 之前这里用 {@code initialMarginUsd}（每币首层保证金），于是权益曲线只有 100U 量级，
+     * 而加仓闸门却按 {@code accountCapitalUsd}（本批 800U）判——两套口径不同源，回撤被凭空放大成
+     * 与币无关的固定 33%~47%，{@code oosDrawdown < 25} 的结构性不可达就来自这里。</p>
+     */
+    static double equityBase(StrategyParams params) {
+        double capital = params.accountCapitalUsd();
+        return capital > 0d ? capital : params.initialMarginUsd();
+    }
+
     /** 第 n 层（1-based）的名义价值。 */
     static double notionalFor(StrategyParams params, int layer) {
         return params.initialMarginUsd() * params.leverage() * Math.pow(params.layerScale(), layer - 1);
+    }
+
+    /**
+     * 下一层的触发价，口径见 {@link LayerStepMode}。
+     *
+     * <ul>
+     *   <li>RECURSIVE（本地策略默认，docs/MARTINGALE-STRATEGY-SPEC.md §2.1）：上一层成交价 × (1 ∓ step)。</li>
+     *   <li>BOT_LADDER（OKX 合约马丁机器人 contract_dca，pxStepsMult=1）：首层入场价 × (1 ∓ 新层序号 × step)。
+     *       与 {@code ShadowEngine#manage} 的 {@code params.layerStepPct() * (layers + 1)} 同式
+     *       （已成交层数 + 1 = 新层序号），因此回测的层位与影子单、真实机器人挂单价位一致。</li>
+     * </ul>
+     *
+     * @param layers 已成交层数（首层成交后为 1）
+     */
+    public static double layerTriggerPrice(StrategyParams params, boolean isLong, LayerStepMode mode,
+            double firstEntryPx, double lastLayerPx, int layers) {
+        double step = params.layerStepPct() / 100d;
+        if (mode == LayerStepMode.BOT_LADDER) {
+            double base = firstEntryPx > 0d ? firstEntryPx : lastLayerPx;
+            double distance = step * (layers + 1);
+            return isLong ? base * (1d - distance) : base * (1d + distance);
+        }
+        return isLong ? lastLayerPx * (1d - step) : lastLayerPx * (1d + step);
     }
 
     /** 止损触发价：亏掉「已用保证金 × stopLossPct%」时的价格。 */
@@ -152,7 +188,7 @@ public final class MartingaleBacktester {
             this.cfg = cfg;
             this.isLong = p.longSide();
             this.dir = isLong ? 1d : -1d;
-            EngineState s = start == null ? EngineState.flat(p.initialMarginUsd()) : start;
+            EngineState s = start == null ? EngineState.flat(equityBase(p)) : start;
             this.capital = s.initialCapital();
             this.realizedAtStart = s.realizedPnl();
             this.realized = s.realizedPnl();
@@ -293,7 +329,7 @@ public final class MartingaleBacktester {
          * 把"目标名义"换成"能下的数量"：有合约规格就按面值换算张数、按 lotSz 向上取整、不足最小张数返回 0；
          * 没有规格（纯理论回放）就退回连续数量。
          */
-        private double qtyFor(double notional, double px) {
+        private double qtyFor(double notional, double px, int layer) {
             if (!(notional > 0d) || !(px > 0d)) {
                 return 0d;
             }
@@ -301,7 +337,31 @@ public final class MartingaleBacktester {
             if (spec == null || !spec.usable()) {
                 return notional / px;
             }
-            double raw = notional / (px * spec.ctVal());
+            if (cfg.minLotOnly()) {
+                // 与官方合约马丁机器人（contract_dca）同口径：首层保证金取「平台下限 2U」与「最小张数所需保证金」
+                // 的大者，加仓层按 layerScale 递增（第 k 层 = initOrdAmt × layerScale^(k-1)），再折算成张数。
+                // 只按 minSz 记账会与真实机器人差几十倍（机器人 2U 保证金、影子/回测 1 张名义可能 0.04U）。
+                double perContract = spec.perContractUsd(px);
+                if (!(perContract > 0d)) {
+                    return 0d;
+                }
+                double lot = spec.lot();
+                double base = Math.max(spec.minLots(), lot);
+                double initMargin = ShadowSizing.initMarginUsd(perContract, base, p.leverage());
+                double layerMargin = initMargin * Math.pow(Math.max(1d, p.layerScale()), Math.max(0, layer - 1));
+                double contracts = ShadowSizing.contractsForMargin(layerMargin, perContract, p.leverage(), lot, base);
+                // 张数 → 币数量：线性 contracts×ctVal，反向 contracts×ctVal/px。
+                // 返回币数量而不是 ctVal 的倍数，是整条记账链路的前提：
+                // 币数量 × 价格 恰好等于美元名义（反向合约的 ctVal 本身就是美元），
+                // 于是 costNotional / marginUsed / pnl 都不用为反向合约再分叉。
+                return spec.coinQty(contracts, px);
+            }
+            // 目标名义 → 张数：线性 notional/(ctVal×px)，反向 notional/ctVal
+            double perContract = spec.perContractUsd(px);
+            if (!(perContract > 0d)) {
+                return 0d;
+            }
+            double raw = notional / perContract;
             if (raw < spec.minLots()) {
                 return 0d;
             }
@@ -311,13 +371,37 @@ public final class MartingaleBacktester {
             if (contracts < spec.minLots()) {
                 contracts = spec.minLots();
             }
-            return contracts * spec.ctVal();
+            return spec.coinQty(contracts, px);
         }
 
-        /** 数量 → 张数（档位表按张数查 MMR）。 */
-        private double contractsOf(double q) {
+        /**
+         * 下一层的触发价。两种口径见 {@link LayerStepMode}：
+         *
+         * <ul>
+         *   <li>RECURSIVE（本地策略默认，docs/MARTINGALE-STRATEGY-SPEC.md §2.1）：上一层成交价 × (1 ∓ step)。</li>
+         *   <li>BOT_LADDER（OKX 合约马丁机器人 contract_dca，pxStepsMult=1）：首层入场价 × (1 ∓ 新层序号 × step)，
+         *       与 {@code ShadowEngine#manage} 的 {@code params.layerStepPct() * (layers + 1)} 同式
+         *       （已成交层数 + 1 = 新层序号），回测层位与影子、真实机器人挂单价位一致。</li>
+         * </ul>
+         */
+        private double triggerPx() {
+            return layerTriggerPrice(p, isLong, cfg.layerStepMode(), firstEntryPx, lastLayerPx, layers);
+        }
+
+        /** 币数量 → 张数（档位表按张数查 MMR）；反向合约的张数 = 币数量 × 价格 ÷ ctVal。 */
+        private double contractsOf(double q, double px) {
             ContractSpec spec = cfg.contract();
-            return spec != null && spec.usable() ? q / spec.ctVal() : q;
+            return spec != null && spec.usable() ? spec.contracts(q, px) : q;
+        }
+
+        /**
+         * 平仓时的美元名义：线性合约 = 币数量 × 平仓价；反向合约 = 币数量 × 入场均价
+         * （一张恒为 ctVal 美元，与价格无关，用入场价保留成本基数）。
+         */
+        private double exitNotional(double exitPx) {
+            ContractSpec spec = cfg.contract();
+            boolean inverse = spec != null && spec.usable() && spec.inverse();
+            return inverse ? costNotional : qty * exitPx;
         }
 
         /** 当根 bar 的滑点（小数）：按振幅缩放，平静 bar 给一半、剧烈 bar 最多 5 倍。 */
@@ -326,7 +410,7 @@ public final class MartingaleBacktester {
         }
 
         private void openFirst(double px, PriceBar bar) {
-            double entryQty = qtyFor(notionalFor(p, 1), px);
+            double entryQty = qtyFor(notionalFor(p, 1), px, 1);
             if (!(entryQty > 0d)) {
                 // 目标名义买不到最小一手：本 bar 不开仓。服务层提交前已按最小名义过滤过币，
                 // 这里只是引擎侧的兜底（防止 0.001U 也能成交的"幽灵成交"）。
@@ -356,7 +440,7 @@ public final class MartingaleBacktester {
             }
 
             // 1) 强平
-            double liqPx = liqPrice(isLong, avgEntry, qty, marginUsed, cfg.mmrFor(contractsOf(qty)));
+            double liqPx = liqPrice(isLong, avgEntry, qty, marginUsed, cfg.mmrFor(contractsOf(qty, avgEntry)));
             boolean liquidated = liqPx > 0 && (isLong ? bar.low() <= liqPx : bar.high() >= liqPx);
 
             // 2) 止损
@@ -365,14 +449,13 @@ public final class MartingaleBacktester {
 
             // 3) 逆势加仓（预挂限价单口径：跳空则按开盘、否则按触发价）
             if (!liquidated && !stopped && layers < p.maxLayers()) {
-                double trigger = isLong ? lastLayerPx * (1 - p.layerStepPct() / 100d)
-                        : lastLayerPx * (1 + p.layerStepPct() / 100d);
+                double trigger = triggerPx();
                 boolean hit = trigger > 0 && (isLong ? bar.low() <= trigger : bar.high() >= trigger);
                 if (hit) {
                     double fillPx = isLong ? Math.min(trigger, bar.open()) : Math.max(trigger, bar.open());
                     double addNotional = notionalFor(p, layers + 1);
                     // 按合约规格取整：不是"想加多少名义就加多少"，而是整手数；不足一手这一层不开
-                    double addQty = qtyFor(addNotional, fillPx);
+                    double addQty = qtyFor(addNotional, fillPx, layers + 1);
                     double addMargin = addQty > 0d ? addQty * fillPx / p.leverage() : Double.MAX_VALUE;
                     // 资金闸门：账户权益吃不下这一层就不开。没有它，回测能加到 8 层、峰值占用 3000U，
                     // 而推荐出去的资金只有 100U —— 影子/实盘根本开不出来。
@@ -422,7 +505,7 @@ public final class MartingaleBacktester {
 
         /** @param makerExit 平仓是否为挂单成交（止盈）：是则按 {@link StrategyParams#feeMaker()} 计费。 */
         private void settle(PriceBar bar, String reason, double exitPx, boolean liquidation, boolean makerExit) {
-            double exitFee = liquidation ? 0d : qty * exitPx * (makerExit ? p.feeMaker() : p.feeTaker());
+            double exitFee = liquidation ? 0d : exitNotional(exitPx) * (makerExit ? p.feeMaker() : p.feeTaker());
             double pnl = liquidation
                     ? -Math.max(0d, marginUsed - fundingThisTrade)
                     : dir * (exitPx - avgEntry) * qty - feeThisTrade - exitFee - fundingThisTrade;
@@ -490,7 +573,7 @@ public final class MartingaleBacktester {
             BacktestMetrics metrics = new BacktestMetrics(round2(returnPct), round2(segmentRealized), round2(maxDd),
                     round2(calmar), round2(sharpe), round2(winRate), profitFactor, tradeCount, liquidations,
                     round2(avgHoldHours), round2(worstTradePct), maxConsecutiveLosses,
-                    fundingPoints, syntheticFunding);
+                    round2(peakMarginUsed), fundingPoints, syntheticFunding);
 
             List<BacktestTrade> kept = trades.size() <= MAX_STORED_TRADES ? List.copyOf(trades)
                     : List.copyOf(trades.subList(trades.size() - MAX_STORED_TRADES, trades.size()));

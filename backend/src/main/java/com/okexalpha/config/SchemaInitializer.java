@@ -20,7 +20,7 @@ import javax.sql.DataSource;
  * <ol>
  *   <li>okx.db.auto-init=true 时执行 classpath:db/schema.sql（幂等建表）</li>
  *   <li>okx.db.migrate=true 时应用 classpath:db/migrations/*.sql（TimescaleDB 分块/压缩等增量改造）</li>
- *   <li>校验 24 张表都存在，缺表直接启动失败</li>
+ *   <li>校验 REQUIRED_TABLES 里每张表都存在，缺表直接启动失败（现为 31 张：数据面 + 策略面 + 订单镜像 + 健康度 V3）</li>
  * </ol>
  */
 @Component
@@ -39,7 +39,9 @@ public class SchemaInitializer implements ApplicationRunner {
             "okx_backtest_equity", "okx_shadow_order", "okx_shadow_position", "okx_health_check",
             "okx_portfolio_snapshot", "okx_credential_vault",
             // 订单中心本地镜像（平台真实订单 / 已平仓仓位 / 逐笔成交）
-            "okx_exchange_order", "okx_exchange_position", "okx_exchange_fill");
+            "okx_exchange_order", "okx_exchange_position", "okx_exchange_fill",
+            // 健康度 V3（按币画像 / 跨轮状态机 / 判定流水 / 马丁机器人注册表），见 017、018 迁移
+            "okx_coin_profile", "okx_health_state", "okx_health_verdict", "okx_dca_bot");
 
     private final DataSource dataSource;
     private final JdbcTemplate jdbcTemplate;

@@ -43,7 +43,10 @@ class MigrationScriptsTest {
                 "012_exchange_mirror",
                 "013_runtime_setting",
                 "014_autopilot",
-                "015_position_tier");
+                "015_position_tier",
+                "016_autopilot_preset",
+                "017_health_coin_profile",
+                "018_dca_bot", "019_health_state_release");
     }
 
     @Test

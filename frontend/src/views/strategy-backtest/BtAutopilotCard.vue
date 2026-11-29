@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/* 自动寻优卡片：每天 / 每 N 天自动「回测寻优 → 提升候选 → 影子开仓 →（可选）真实首层开仓」。
+/* 自动寻优卡片：每天 / 每 N 天自动「回测寻优 → 提升候选 → 影子开仓 →（可选）创建 OKX 合约马丁机器人」。
    配置存 okx_autopilot_config（后端 AutopilotService），这里只做表单与状态展示。 */
 import { computed, onMounted, onUnmounted, watch } from 'vue'
 import {
@@ -7,6 +7,7 @@ import {
   AP_INTERVALS,
   AP_LIMITS,
   AP_ORDER_TYPES,
+  AP_PRESETS,
   apDetailLines,
   apEstimateLabel,
   apFmtLocal,
@@ -14,6 +15,7 @@ import {
   apNextRunLabel,
   apOrderDesc,
   apOrderFlags,
+  apPresetLabel,
   apRealGate,
   apRunStatusLabel,
   apSummary,
@@ -48,6 +50,11 @@ const orderType = computed<ApOrderType>({
 })
 const orderDesc = computed(() => apOrderDesc(orderType.value))
 const wantsReal = computed(() => apOrderFlags(orderType.value).autoReal)
+/* 预设说明：与下拉同源，避免模板里再写一遍文案 */
+const presetNote = computed(() => {
+  const hit = AP_PRESETS.find((p) => p.key === cfg.value.preset)
+  return hit ? hit.note : ''
+})
 
 const updatedLabel = computed(() => {
   const at = cfg.value.updatedAt
@@ -123,7 +130,7 @@ onUnmounted(stopPolling)
     </div>
     <p class="hint">
       开启后按排期自动执行：全量回测寻优 → 挑最优 CANDIDATE → 提升为影子策略 → 影子 tick 开仓 →
-      （可选）真实首层开仓。时区固定 Asia/Shanghai。
+      （可选）创建 OKX 合约马丁机器人。时区固定 Asia/Shanghai。
     </p>
 
     <div class="form-grid">
@@ -161,6 +168,13 @@ onUnmounted(stopPolling)
         <p class="hint">抽样组合数（上限 {{ AP_LIMITS.combosMax }}）；越大越慢</p>
       </div>
       <div class="field">
+        <label for="ap-preset">参数范围预设</label>
+        <select id="ap-preset" v-model="cfg.preset">
+          <option v-for="p in AP_PRESETS" :key="p.key" :value="p.key">{{ p.label }}</option>
+        </select>
+        <p class="hint">{{ presetNote }}（当前：{{ apPresetLabel(cfg.preset) }}）</p>
+      </div>
+      <div class="field">
         <label for="ap-real-max">真实单上限（笔/次）</label>
         <input id="ap-real-max" v-model.number="cfg.maxRealOrders" type="number" :min="AP_LIMITS.maxRealOrdersMin" :max="AP_LIMITS.maxRealOrdersMax" step="1">
         <p class="hint">仅对 autoReal 生效，最多下 {{ AP_LIMITS.maxRealOrdersMax }} 笔（金额仍受日名义额上限与已有持仓约束）</p>
@@ -182,7 +196,8 @@ onUnmounted(stopPolling)
       <p class="hint">{{ orderDesc }}</p>
       <p v-if="wantsReal && !realAllowed" class="hint">现在下不了真实单：{{ realGate.reason }}</p>
       <p v-else-if="wantsReal" class="hint">
-        真实单只开首层、各币按最低可开张数下单，受单日名义上限约束；任一门禁失败整批跳过（fail-closed）。
+        真实单逐币创建 OKX 官方合约马丁机器人（contract_dca）：首单保证金 = 平台最小名义 ÷ 杠杆（不低于 2U），
+        同名机器人已在跑则跳过；受单日名义上限约束，任一门禁失败整批跳过（fail-closed）。
       </p>
       <p class="hint">{{ onTradingHint() }}</p>
     </div>

@@ -100,4 +100,39 @@ class ShadowSizingTest {
         // 无乘数信息时不做判断
         assertThat(ShadowSizing.notionalConsistent(2638d, 29_014d, 0d, 0.0717d)).isTrue();
     }
+
+    @Test
+    @DisplayName("反向合约：一张名义恒为 ctVal 美元，与价格无关（BTC-USD-SWAP ctVal=100 → 100U）")
+    void inversePerContractIsCtVal() {
+        // 线性同样参数会被算成 100 × 59045.9 = 590 万美元，这是把 peak 抬到 122 万 U 的事故源
+        assertThat(ShadowSizing.perContractUsd(100d, 59_045.9d, true)).isEqualTo(100d);
+        assertThat(ShadowSizing.perContractUsd(100d, 59_045.9d, false)).isCloseTo(5_904_590d, within(1e-6));
+        // 币本位一张对应 ctVal/px 个币：100U / 59045.9 ≈ 0.001694 BTC
+        assertThat(ShadowSizing.coinQty(1d, 100d, 59_045.9d, true)).isCloseTo(0.0016936d, within(1e-6));
+        assertThat(ShadowSizing.contracts(0.0016936d, 100d, 59_045.9d, true)).isCloseTo(1d, within(1e-4));
+    }
+
+    @Test
+    @DisplayName("反向合约不变量：名义 = 张数 × ctVal，与价格无关")
+    void inverseNotionalConsistency() {
+        assertThat(ShadowSizing.notionalConsistent(100d, 1d, 100d, 59_045.9d, true)).isTrue();
+        assertThat(ShadowSizing.notionalConsistent(5_904_590d, 1d, 100d, 59_045.9d, true)).isFalse();
+    }
+
+    @Test
+    @DisplayName("反向合约的 ctVal 缺失时不从快照反推（那得到的是币数量不是乘数）")
+    void inverseCtValueRequiresRealCtVal() {
+        assertThat(ShadowSizing.ctValue(100d, 100d, 59_045.9d, true)).isEqualTo(100d);
+        assertThat(ShadowSizing.ctValue(null, 100d, 59_045.9d, true)).isZero();
+        // 线性仍可按快照反推
+        assertThat(ShadowSizing.ctValue(null, 758.25d, 75_825d, false)).isCloseTo(0.01d, within(1e-12));
+    }
+
+    @Test
+    @DisplayName("最小张数模式下反向合约同样只开 minSz 张")
+    void openContractsInverseMinLotOnly() {
+        assertThat(ShadowSizing.openContracts(1d, 500d, 100d, 59_045.9d, 1d, true, true)).isEqualTo(1d);
+        // 按资金模式：500U / 100U = 5 张
+        assertThat(ShadowSizing.openContracts(1d, 500d, 100d, 59_045.9d, 1d, false, true)).isCloseTo(5d, within(1e-9));
+    }
 }

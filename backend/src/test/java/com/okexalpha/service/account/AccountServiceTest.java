@@ -657,7 +657,7 @@ class AccountServiceTest {
         OkxProperties defaults = OkxProperties.defaults();
         OkxProperties.Strategy strategy = defaults.strategy();
         OkxProperties.Strategy.Trading trading = new OkxProperties.Strategy.Trading(false, mode, apiKey, secretKey,
-                passphrase, 0.0005d, 0.0002d, 2d, 50, 0d, 500d, false,
+                passphrase, 0.0005d, 0.0002d, 2d, 50, 50, 0d, 500d, false,
                 new OkxProperties.Strategy.Trading.DailyBatch(false, "0 30 8 * * *"));
         return new OkxProperties(defaults.baseUrl(), defaults.connectTimeoutMs(), defaults.readTimeoutMs(),
                 defaults.userAgent(), defaults.retry(), defaults.rateLimit(), defaults.backfill(), defaults.sync(),

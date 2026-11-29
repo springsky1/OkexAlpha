@@ -51,6 +51,24 @@ export function signedMoney(v: unknown): string {
   return esc(txt)
 }
 
+export type PnlTone = '' | 'val-pos' | 'val-neg'
+
+/* 账本盈亏文案：正数带 +，统一 USD 后缀；缺失 '-'、非有限值原样 */
+export function pnlUsd(v: unknown): string {
+  if (isNil(v)) return '-'
+  const n = Number(v)
+  if (!isFinite(n)) return String(v)
+  return (n > 0 ? '+' : '') + fmtMoney(n) + ' USD'
+}
+
+/* 正绿负红，0 与缺失不着色（统计卡与表格共用） */
+export function pnlTone(v: unknown): PnlTone {
+  if (isNil(v)) return ''
+  const n = Number(v)
+  if (!isFinite(n) || n === 0) return ''
+  return n > 0 ? 'val-pos' : 'val-neg'
+}
+
 /* 时间字段：毫秒数或服务端 ISO 字符串都能显示成本地时间 */
 export function timeText(value: unknown): string {
   if (isNil(value)) return '-'
@@ -107,15 +125,30 @@ export interface StatCard {
   value: string
   sub: string
   time: boolean
+  tone?: PnlTone
 }
 
-/* 4 张 stat-card（策略数 / 持仓 / 最近 tick / 最近体检） */
+/* 6 张 stat-card（策略数 / 持仓 / 总盈亏 / 已实现 / 最近 tick / 最近体检） */
 export function shadowStatsCards(st: any): StatCard[] {
   const s = st || {}
   const dur = isNil(s.lastTickDurationMs) ? '-' : fmtInt(s.lastTickDurationMs) + ' ms'
   return [
     { label: '策略数', value: fmtInt(s.strategies), sub: '参与影子引擎', time: false },
     { label: '影子持仓', value: fmtInt(s.openPositions), sub: 'OPEN 状态', time: false },
+    {
+      label: '总盈亏',
+      value: pnlUsd(s.totalPnlUsd),
+      sub: '已实现 + 未实现（账本累计）',
+      time: false,
+      tone: pnlTone(s.totalPnlUsd)
+    },
+    {
+      label: '已实现盈亏',
+      value: pnlUsd(s.realizedPnlUsd),
+      sub: isNil(s.closedPositions) ? '账本累计' : '已平仓 ' + fmtInt(s.closedPositions) + ' 笔 · 账本累计',
+      time: false,
+      tone: pnlTone(s.realizedPnlUsd)
+    },
     { label: '最近 tick', value: fmtTime(s.lastTickAtMs), sub: '耗时 ' + dur, time: true },
     {
       label: '最近体检',

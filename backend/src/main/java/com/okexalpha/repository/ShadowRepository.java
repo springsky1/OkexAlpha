@@ -4,10 +4,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.okexalpha.domain.HealthCheckRow;
 import com.okexalpha.domain.MinOrderRow;
@@ -420,6 +422,24 @@ public class ShadowRepository {
                 """, checkedAt, rule, level, scope, instId, message, metricJson);
     }
 
+    /**
+     * 写入一条带 V3 维度信息的体检结论。
+     *
+     * <p>老的 7 参 {@link #insertHealth} 保留给既有测试与旧调用点（签名被单测 verify 钉住）；
+     * 新链路走这里，多写 object_kind / object_id / k_value / p_value / blocking / confirmation_count，
+     * 门禁与前端「按币 / 按机器人」都靠这几列区分对象与等级。</p>
+     */
+    public void insertHealthDetail(java.time.OffsetDateTime checkedAt, String rule, String level, String scope,
+            String instId, String message, String metricJson, String objectKind, String objectId, Double kValue,
+            Double pValue, boolean blocking, int confirmationCount) {
+        jdbcTemplate.update("""
+                INSERT INTO okx_health_check (checked_at, rule, level, scope, inst_id, message, metric,
+                    object_kind, object_id, k_value, p_value, blocking, confirmation_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?)
+                """, checkedAt, rule, level, scope, instId, message, metricJson, objectKind, objectId, kValue,
+                pValue, blocking, confirmationCount);
+    }
+
     public List<HealthCheckRow> healthChecks(String level, int limit, int offset) {
         if (level == null || level.isBlank()) {
             return jdbcTemplate.query("""
@@ -490,6 +510,67 @@ public class ShadowRepository {
         }, String.valueOf(minutes));
     }
 
+    /**
+     * 接口调用按端点组拆开的成功/失败计数（60 分钟窗口）：[行情总数, 行情失败, 交易总数, 交易失败]。
+     *
+     * <p>为什么必须拆组：行情接口偶尔抽风不该阻断下单，交易接口失败才是真危险。合成一个总数会让
+     * 任意一侧的抖动都顶到阈值上——那正是「误杀」的典型来源。</p>
+     */
+    public long[] apiOutcomeCountsByGroup(int minutes) {
+        return jdbcTemplate.query("""
+                SELECT
+                  count(*) FILTER (WHERE endpoint LIKE '/api/v5/market/%' OR endpoint LIKE '/api/v5/public/%') AS market_total,
+                  count(*) FILTER (WHERE (endpoint LIKE '/api/v5/market/%' OR endpoint LIKE '/api/v5/public/%')
+                                     AND ((okx_code IS NOT NULL AND okx_code <> '0') OR http_status >= 400)) AS market_failed,
+                  count(*) FILTER (WHERE endpoint LIKE '/api/v5/trade/%' OR endpoint LIKE '/api/v5/account/%'
+                                     OR endpoint LIKE '/api/v5/tradingBot/%') AS trade_total,
+                  count(*) FILTER (WHERE (endpoint LIKE '/api/v5/trade/%' OR endpoint LIKE '/api/v5/account/%'
+                                      OR endpoint LIKE '/api/v5/tradingBot/%')
+                                     AND ((okx_code IS NOT NULL AND okx_code <> '0') OR http_status >= 400)) AS trade_failed
+                FROM okx_api_call_log WHERE requested_at > now() - (? || ' minutes')::interval
+                """, rs -> {
+            if (!rs.next()) {
+                return new long[] {0L, 0L, 0L, 0L};
+            }
+            return new long[] {rs.getLong("market_total"), rs.getLong("market_failed"),
+                    rs.getLong("trade_total"), rs.getLong("trade_failed")};
+        }, String.valueOf(minutes));
+    }
+
+    /** 组合层权益统计：窗口内最新权益、峰值权益、最新未实现盈亏。 */
+    public record EquityStats(double latestEquityUsd, double peakEquityUsd, double latestUnrealizedPnlUsd,
+            long latestTsMs) {
+        static EquityStats empty() {
+            return new EquityStats(0d, 0d, 0d, 0L);
+        }
+    }
+
+    /**
+     * 取回撤判定需要的权益统计。
+     *
+     * <p>峰值的窗口是 30 天而不是全历史：太长的窗口会让「曾经的高点」永远压在头上，账户刚入金后的
+     * 正常回撤也会被判成重大回撤。出入金污染由调用方再用「未实现盈亏是否为负」二次过滤。</p>
+     */
+    public EquityStats portfolioEquityStats(long nowMs) {
+        long since = nowMs - 30L * 24L * 3600_000L;
+        return jdbcTemplate.query("""
+                SELECT coalesce(max(equity_usd), 0) AS peak,
+                       coalesce(max(equity_usd) FILTER (WHERE ts_ms = (SELECT max(ts_ms) FROM okx_portfolio_snapshot
+                                                                      WHERE ts_ms >= ?)), 0) AS latest_equity,
+                       coalesce(max(unrealized_pnl_usd) FILTER (WHERE ts_ms = (SELECT max(ts_ms) FROM okx_portfolio_snapshot
+                                                                             WHERE ts_ms >= ?)), 0) AS latest_upnl,
+                       coalesce(max(ts_ms) FILTER (WHERE ts_ms = (SELECT max(ts_ms) FROM okx_portfolio_snapshot
+                                                                 WHERE ts_ms >= ?)), 0) AS latest_ts
+                FROM okx_portfolio_snapshot WHERE ts_ms >= ?
+                """, rs -> {
+            if (!rs.next()) {
+                return EquityStats.empty();
+            }
+            return new EquityStats(rs.getDouble("latest_equity"), rs.getDouble("peak"),
+                    rs.getDouble("latest_upnl"), rs.getLong("latest_ts"));
+        }, since, since, since, since);
+    }
+
     public long countRunningBackfills() {
         Long count = jdbcTemplate.queryForObject(
                 "SELECT count(*) FROM okx_backfill_job WHERE status = 'RUNNING'", Long.class);
@@ -530,6 +611,22 @@ public class ShadowRepository {
         return count == null ? 0L : count;
     }
 
+    /**
+     * 最近一轮体检里<b>会阻断下单</b>的条数。
+     *
+     * <p>与 {@link #latestHealthFailCount()} 的区别：这里只数 {@code blocking = true} 的行，也就是
+     * 「可信数据 + 已确认 + 该规则被标记为阻断」的 CRITICAL。新币样本不足、单轮抖动、被 pin 抑制的
+     * 结论都会留在 FAIL/WARN 里展示，但不会进这个计数——门禁读的是它，不是 FAIL 总数。</p>
+     */
+    public long latestBlockingCriticalCount() {
+        Long count = jdbcTemplate.queryForObject("""
+                SELECT count(*) FROM okx_health_check
+                WHERE blocking = true AND level = 'FAIL'
+                  AND checked_at = (SELECT max(checked_at) FROM okx_health_check)
+                """, Long.class);
+        return count == null ? 0L : count;
+    }
+
     /** 最近一轮体检里 WARN 级结论的条数。 */
     public long latestHealthWarnCount() {
         Long count = jdbcTemplate.queryForObject("""
@@ -537,5 +634,54 @@ public class ShadowRepository {
                 WHERE level = 'WARN' AND checked_at = (SELECT max(checked_at) FROM okx_health_check)
                 """, Long.class);
         return count == null ? 0L : count;
+    }
+
+    // ---------------------------------------------------------------- 账本重建（清空）
+
+    /** 清空前的账本快照，用于确认「删掉的是哪些数据」而不是盲删。 */
+    public record LedgerCounts(long positions, long openPositions, long orders, long realOrders, long healthChecks,
+            long portfolioSnapshots) {
+    }
+
+    public LedgerCounts ledgerCounts() {
+        return new LedgerCounts(count("okx_shadow_position"), countOpenPositions(), count("okx_shadow_order"),
+                realOrderCount(), count("okx_health_check"), count("okx_portfolio_snapshot"));
+    }
+
+    private long count(String table) {
+        Long value = jdbcTemplate.queryForObject("SELECT count(*) FROM " + table, Long.class);
+        return value == null ? 0L : value;
+    }
+
+    /** 真实下单流水条数（reason = 'LIVE_ORDER:*'）。清账本时这些行不跟随影子行情删除。 */
+    public long realOrderCount() {
+        Long value = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM okx_shadow_order WHERE reason LIKE 'LIVE_ORDER%'", Long.class);
+        return value == null ? 0L : value;
+    }
+
+    /**
+     * 清空影子行情账本：删除全部<b>影子</b>订单、全部持仓、体检结论与组合快照。
+     *
+     * <p>为什么这批数据要一起删：盈亏、仓位、体检、组合快照都是同一套影子行情的下游，只删仓位会让
+     * {@code realizedPnl} / {@code pnlSummary} 继续带着上一批的已实现盈亏，复盘时历史与新区间混在一起，
+     * 这正是「清空历史记录」要避免的。</p>
+     *
+     * <p>为什么 <b>不</b>删 {@code reason LIKE 'LIVE_ORDER%'} 的订单：那是真实下单的审计流水，不是影子行情，
+     * 而且实盘日额度（{@link #realNotionalSince(long)}）就靠它统计；一并删掉就等于把当日已下单的名义清零，
+     * 当天会超出真实单的日上限。</p>
+     *
+     * <p>单事务：要么整批清干净，要么一行不动，不留下「仓位没了但体检还是上一批」的半套状态。</p>
+     */
+    @Transactional
+    public Map<String, Long> clearLedger() {
+        Map<String, Long> removed = new java.util.LinkedHashMap<>();
+        removed.put("orders", (long) jdbcTemplate.update(
+                "DELETE FROM okx_shadow_order WHERE reason IS NULL OR reason NOT LIKE 'LIVE_ORDER%'"));
+        removed.put("positions", (long) jdbcTemplate.update("DELETE FROM okx_shadow_position"));
+        removed.put("healthChecks", (long) jdbcTemplate.update("DELETE FROM okx_health_check"));
+        removed.put("portfolioSnapshots", (long) jdbcTemplate.update("DELETE FROM okx_portfolio_snapshot"));
+        removed.put("realOrdersKept", realOrderCount());
+        return removed;
     }
 }

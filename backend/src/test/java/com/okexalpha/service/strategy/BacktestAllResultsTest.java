@@ -137,7 +137,7 @@ class BacktestAllResultsTest {
     @DisplayName("多币回测默认权益随币数放大：每币预算恒为 margin×8，不被币数稀释")
     void defaultAccountCapitalScalesWithCoinCount() {
         service.submit(new BacktestRequest(List.of("BTC-USDT-SWAP", "ETH-USDT-SWAP"), "1m", START_MS, END_MS,
-                null, 4, 1, 100d, null, 48, 0.01d, 1L, "all", null, null));
+                null, 4, 1, 100d, null, 48, 0.01d, 1L, "all", null, null, null, null));
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<BacktestRepository.ResultInsert>> rows = ArgumentCaptor.forClass(List.class);
@@ -157,7 +157,7 @@ class BacktestAllResultsTest {
 
     private static BacktestRequest request(List<String> instIds, int combos) {
         return new BacktestRequest(instIds, "1m", START_MS, END_MS, null, combos, 1, 100d, 800d,
-                48, 0.01d, 1L, "all", null, null);
+                48, 0.01d, 1L, "all", null, null, null, null);
     }
 
     /** 30 根等距 1m K 线：样本内/样本外都够跑，价格来回震荡以产生成交。 */

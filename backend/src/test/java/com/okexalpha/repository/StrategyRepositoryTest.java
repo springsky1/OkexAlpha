@@ -142,6 +142,47 @@ class StrategyRepositoryTest {
     }
 
     @Test
+    @DisplayName("stopIds：批量停策略必须带运行中谓词，免得把已停的策略也算进变更行数")
+    void stopIdsKeepsRunningPredicate() {
+        when(jdbc.update(anyString(), any(Object[].class))).thenAnswer(inv -> {
+            sqls.add(inv.getArgument(0));
+            argumentArrays.add((Object[]) inv.getRawArguments()[1]);
+            return 2;
+        });
+
+        int stopped = repository.stopIds(List.of(12L, 13L));
+
+        assertThat(stopped).isEqualTo(2);
+        assertThat(sqls.get(0))
+                .contains("UPDATE okx_strategy SET status = 'STOPPED'")
+                .contains("WHERE id IN (?,?)")
+                .contains("AND " + PREDICATE);
+        assertThat(argumentArray(0)).containsExactly(12L, 13L);
+    }
+
+    @Test
+    @DisplayName("stopIds：空列表直接返回 0，不发 SQL")
+    void stopIdsEmptyDoesNotHitDatabase() {
+        assertThat(repository.stopIds(List.of())).isZero();
+        assertThat(repository.stopIds(null)).isZero();
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    @DisplayName("stopRunning：一次停掉全部运行中策略")
+    void stopRunningUsesPredicate() {
+        when(jdbc.update(anyString())).thenAnswer(inv -> {
+            sqls.add(inv.getArgument(0));
+            return 3;
+        });
+
+        assertThat(repository.stopRunning()).isEqualTo(3);
+        assertThat(sqls.get(0))
+                .contains("UPDATE okx_strategy SET status = 'STOPPED'")
+                .contains(PREDICATE);
+    }
+
+    @Test
     @DisplayName("find 无行时返回 Optional.empty")
     void findReturnsEmptyWhenNoRows() {
         stubList(List.of());

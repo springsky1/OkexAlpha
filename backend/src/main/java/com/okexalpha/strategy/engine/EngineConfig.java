@@ -14,6 +14,9 @@ import java.util.List;
  * @param fundings               真实资金费结算序列（按时间升序）；空 = 用 params 的常量费率合成 8h 结算点
  * @param contract               合约规格（面值/最小变动张数/最小张数）；null = 不做取整（纯理论回放）
  * @param marginTiers            仓位档位表（按张数区间取 MMR）；空 = 全局用 maintenanceMarginRate
+ * @param minLotOnly             只按平台最小张数开仓（每层都是 minSz 张，与真实单口径一致）；false = 按目标名义换算张数
+ * @param layerStepMode          加仓触发口径：RECURSIVE（逐层递推，默认）/ BOT_LADDER（首层等差，
+ *                               与 OKX 合约马丁机器人 contract_dca 及影子引擎同口径）
  */
 public record EngineConfig(
         FillMode fillMode,
@@ -22,7 +25,9 @@ public record EngineConfig(
         double maintenanceMarginRate,
         List<FundingPoint> fundings,
         ContractSpec contract,
-        List<MarginTier> marginTiers) {
+        List<MarginTier> marginTiers,
+        boolean minLotOnly,
+        LayerStepMode layerStepMode) {
 
     public static final double DEFAULT_MMR = 0.005d;
     public static final int DEFAULT_LOOKBACK = 20;
@@ -36,45 +41,67 @@ public record EngineConfig(
                 : maintenanceMarginRate;
         fundings = fundings == null ? List.of() : List.copyOf(fundings);
         marginTiers = marginTiers == null ? List.of() : List.copyOf(marginTiers);
+        layerStepMode = layerStepMode == null ? LayerStepMode.RECURSIVE : layerStepMode;
     }
 
-    /** 兼容老调用点（无合约规格、无档位表）。 */
+    /** 兼容老调用点（无合约规格、无档位表、逐层递推）。 */
     public EngineConfig(FillMode fillMode, EntryRule entryRule, int entryLookback, double maintenanceMarginRate,
             List<FundingPoint> fundings) {
-        this(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, null, List.of());
+        this(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings,
+                null, List.of(), false, LayerStepMode.RECURSIVE);
     }
 
     /** NEXT_OPEN + ALWAYS_IN + 0.5% MMR + 合成资金费：与旧实现的对照基线。 */
     public static EngineConfig standard() {
-        return new EngineConfig(FillMode.NEXT_OPEN, EntryRule.ALWAYS_IN, DEFAULT_LOOKBACK, DEFAULT_MMR, List.of());
+        return new EngineConfig(FillMode.NEXT_OPEN, EntryRule.ALWAYS_IN, DEFAULT_LOOKBACK, DEFAULT_MMR, List.of(),
+                null, List.of(), false, LayerStepMode.RECURSIVE);
     }
 
     public EngineConfig withFillMode(FillMode mode) {
-        return new EngineConfig(mode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers);
+        return new EngineConfig(mode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers,
+                minLotOnly, layerStepMode);
     }
 
     public EngineConfig withEntryRule(EntryRule rule) {
-        return new EngineConfig(fillMode, rule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers);
+        return new EngineConfig(fillMode, rule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers,
+                minLotOnly, layerStepMode);
     }
 
     public EngineConfig withEntryLookback(int lookback) {
-        return new EngineConfig(fillMode, entryRule, lookback, maintenanceMarginRate, fundings, contract, marginTiers);
+        return new EngineConfig(fillMode, entryRule, lookback, maintenanceMarginRate, fundings, contract, marginTiers,
+                minLotOnly, layerStepMode);
     }
 
     public EngineConfig withMaintenanceMarginRate(double mmr) {
-        return new EngineConfig(fillMode, entryRule, entryLookback, mmr, fundings, contract, marginTiers);
+        return new EngineConfig(fillMode, entryRule, entryLookback, mmr, fundings, contract, marginTiers, minLotOnly,
+                layerStepMode);
     }
 
     public EngineConfig withFundings(List<FundingPoint> points) {
-        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, points, contract, marginTiers);
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, points, contract, marginTiers,
+                minLotOnly, layerStepMode);
     }
 
     public EngineConfig withContract(ContractSpec spec) {
-        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, spec, marginTiers);
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, spec, marginTiers,
+                minLotOnly, layerStepMode);
     }
 
     public EngineConfig withMarginTiers(List<MarginTier> tiers) {
-        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, tiers);
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, tiers,
+                minLotOnly, layerStepMode);
+    }
+
+    /** 只按平台最小张数开仓：与真实单（本就只开 minSz）同一口径。 */
+    public EngineConfig withMinLotOnly(boolean only) {
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers,
+                only, layerStepMode);
+    }
+
+    /** 加仓触发口径：BOT_LADDER = 官方合约马丁机器人（首层等差），RECURSIVE = 本地策略的逐层递推。 */
+    public EngineConfig withLayerStepMode(LayerStepMode mode) {
+        return new EngineConfig(fillMode, entryRule, entryLookback, maintenanceMarginRate, fundings, contract, marginTiers,
+                minLotOnly, mode);
     }
 
     /**

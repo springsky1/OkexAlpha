@@ -91,6 +91,12 @@ public class StrategyRepository {
         return total == null ? 0L : total;
     }
 
+    /** 当前所有运行中（影子会继续开仓）的策略 id，用来在重建账本时先停掉它们。 */
+    public List<Long> runningIds() {
+        return jdbcTemplate.queryForList("SELECT id FROM okx_strategy WHERE " + RUNNING_PREDICATE + " ORDER BY id",
+                Long.class);
+    }
+
     public Optional<StrategyRow> find(long id) {
         List<StrategyRow> rows = jdbcTemplate.query(BASE_COLUMNS + " WHERE id = ?", MAPPER, id);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
@@ -207,6 +213,33 @@ public class StrategyRepository {
     public int updateStatus(long id, String status) {
         return jdbcTemplate.update("UPDATE okx_strategy SET status = ?, updated_at = now() WHERE id = ?",
                 normalizeStatus(status), id);
+    }
+
+    /**
+     * 停掉所有「运行中」策略（{@link #RUNNING_PREDICATE}），返回被停掉的行数。
+     *
+     * <p>只动 CANDIDATE/PROMOTED + SHADOW 那一批，STOPPED / ARCHIVED 原样保留：账本重建要停的是
+     * 「影子引擎下一轮还会再开仓」的那些策略，历史归档策略不需要碰。</p>
+     */
+    public int stopRunning() {
+        return jdbcTemplate.update("UPDATE okx_strategy SET status = 'STOPPED', updated_at = now() WHERE "
+                + RUNNING_PREDICATE);
+    }
+
+    /**
+     * 只停 running 的那批里 id 命中的策略。
+     *
+     * <p>谓词必须一起带上：回测候选 id 也可能指向一个已经 STOPPED 的历史策略，
+     * 无条件 UPDATE 会把「本来就没在跑」的策略也记一次变更，调用方数不清到底停了几个。</p>
+     */
+    public int stopIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return 0;
+        }
+        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        List<Object> args = new ArrayList<>(ids);
+        return jdbcTemplate.update("UPDATE okx_strategy SET status = 'STOPPED', updated_at = now()"
+                + " WHERE id IN (" + placeholders + ") AND " + RUNNING_PREDICATE, args.toArray());
     }
 
     private static String where(String state, String status, String mode, List<Object> args) {

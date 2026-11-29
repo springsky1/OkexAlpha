@@ -6,8 +6,10 @@ import { levelBadge, metricFold, timeText } from '../shadow/logic'
 export const HEALTH_PAGE_LIMIT = 100
 export const HEALTH_POLL_MS = 15000
 
-/* 体检覆盖的 9 类规则（顺序固定，用于补齐缺失项） */
-export const HEALTH_RULES: string[] = [
+/* V3 之后规则名一律来自后端 /health/rules，前端不再抄一份清单：
+ * 过去这里写死 9 条规则名，后端一改名，页面上就出现对不上的历史记录。
+ * 这里保留的只是旧口径的兜底顺序，仅在拿不到规则元数据时用来补齐展示。 */
+export const LEGACY_HEALTH_RULES: string[] = [
   'SHADOW_SCHEDULER',
   'MARKET_DATA_FRESH',
   'UTILIZATION',
@@ -19,7 +21,10 @@ export const HEALTH_RULES: string[] = [
   'BACKFILL_LOAD'
 ]
 
-export const HEALTH_LEVELS: string[] = ['OK', 'WARN', 'FAIL']
+/* 兼容旧引用：新代码请从 /health/rules 获取规则清单，这里只作为兜底默认值 */
+export const HEALTH_RULES: string[] = LEGACY_HEALTH_RULES
+
+export const HEALTH_LEVELS: string[] = ['OK', 'WATCH', 'WARN', 'FAIL', 'CRITICAL', 'UNKNOWN']
 
 export interface HealthSummary {
   ok: number
@@ -33,7 +38,7 @@ export interface HealthSummary {
 }
 
 /* 由最近一轮体检明细汇总计数；空数组返回 null */
-export function summarizeHealth(rows: any[]): HealthSummary | null {
+export function summarizeHealth(rows: any[], knownRules?: string[]): HealthSummary | null {
   const list = Array.isArray(rows) ? rows : []
   if (!list.length) return null
   let ok = 0
@@ -55,8 +60,9 @@ export function summarizeHealth(rows: any[]): HealthSummary | null {
     if (rule && seen.indexOf(rule) < 0) seen.push(rule)
   }
   const rules = seen.slice()
-  for (let i = 0; i < HEALTH_RULES.length; i++) {
-    if (rules.indexOf(HEALTH_RULES[i]) < 0) rules.push(HEALTH_RULES[i])
+  const fill = Array.isArray(knownRules) && knownRules.length ? knownRules : LEGACY_HEALTH_RULES
+  for (let i = 0; i < fill.length; i++) {
+    if (rules.indexOf(fill[i]) < 0) rules.push(fill[i])
   }
   const verdict = fail > 0 ? 'FAIL' : warn > 0 ? 'WARN' : 'OK'
   return { ok, warn, fail, other, total: list.length, rules, latestMs, verdict }

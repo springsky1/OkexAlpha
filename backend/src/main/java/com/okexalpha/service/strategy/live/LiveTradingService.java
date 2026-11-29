@@ -20,6 +20,7 @@ import com.okexalpha.repository.MinOrderRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.security.OkxCredentials;
 import com.okexalpha.service.strategy.shadow.ShadowEngine;
+import com.okexalpha.strategy.engine.ShadowSizing;
 import com.okexalpha.web.dto.LiveLeverageRequest;
 import com.okexalpha.web.dto.LiveOrderRequest;
 
@@ -249,14 +250,20 @@ public class LiveTradingService {
     }
 
     /**
-     * 一笔订单的美元名义。优先 sz × ctVal × px（线性合约标准口径）；快照缺面值时退回
-     * 「一张面值 × 张数」；两者都没有就返回 0，由门禁以 AVAILABLE_MARGIN 明确挡下，而不是猜一个数。
+     * 一笔订单的美元名义。
+     *
+     * <p>线性合约 = sz × ctVal × px（一张 = ctVal 个币）；反向合约（ctValCcy=USD）一张名义恒为 ctVal
+     * 美元，与价格无关，写成 sz × ctVal × px 会把 1 张 BTC-USD-SWAP 算成 590 万美元。
+     * 两者都没有就返回 0，由门禁以 AVAILABLE_MARGIN 明确挡下，而不是猜一个数。</p>
      */
     private static double orderNotionalUsd(double sz, MinOrderRow contract, double px) {
         if (contract == null) {
             return 0d;
         }
         Double ctVal = contract.ctVal();
+        if (ctVal != null && ctVal > 0d && ShadowSizing.isInverse(contract.ctValCcy())) {
+            return sz * ctVal;
+        }
         if (ctVal != null && ctVal > 0d && px > 0d) {
             return sz * ctVal * px;
         }

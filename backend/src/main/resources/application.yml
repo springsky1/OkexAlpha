@@ -53,6 +53,8 @@ okx:
     candles-per-2s: 16
     funding-per-2s: 8
     rubik-per-2s: 4
+    # 盘口 /market/books 单独成组：健康度 V3 的点差采样用它，避开与行情/合约规格抢配额。
+    books-per-2s: 4
     # 所有 REST 调用（含交易）共享的总配额，取官方单接口上限的 1.5 倍左右，
     # 保证端点组满额时也不会把整站 IP 额度打穿。
     global-per-2s: 30
@@ -136,11 +138,28 @@ okx:
     shadow:
       tick-interval-ms: 5000
     health:
+      # V3 体检主循环间隔（每轮 25 条规则 × 全部对象）。
       interval-ms: 60000
-      # 触发 FAIL 级规则时是否自动清空影子持仓（只影响影子账本，不发单）
-      auto-exit: true
+      # 自动平仓模式：OFF / REDUCE / FULL。
+      # OFF    仅判定与告警，永不自动平仓（首版默认，见 docs 四阶段 P1 的 dry-run）
+      # REDUCE 只平「距强平 < 5%」这类立刻要命的仓，其余仍只告警
+      # FULL   旧的激进口径：命中 near-exit 就全平
+      # 注意：只有 REDUCE/FULL 会真的动影子持仓，且只影响影子账本，不发单。
+      auto-exit-mode: OFF
+      # 兼容旧键：auto-exit=true 且未显式写 auto-exit-mode 时映射为 FULL。
+      auto-exit: false
       min-utilization-pct: 20
       max-utilization-pct: 60
+      # 概率折算的时间尺度（小时）：距离类判定统一折成「H 小时内被击穿的概率」。
+      horizon-hours: 4
+      # 币种画像（sigma / 盘口 / 成交额 / 资金费分位）刷新间隔。
+      profile-interval-ms: 300000
+      # 盘口点差采样间隔（滚动 24h 窗口的 spreadBpsMed / P99 来源）。
+      book-sample-interval-ms: 120000
+      # 马丁 DCA 生命周期对账间隔（发现漏登记、对账消失的机器人）。
+      dca-reconcile-interval-ms: 300000
+      # 判定结果 1h/4h/24h 回填（校准命中率）的批处理间隔。
+      verdict-interval-ms: 600000
     backtest:
       threads: 2
       # 未显式指定 combos 时的抽样数；0 = 全网格（受 ParamRanges.DEFAULT_EXPAND_LIMIT 100000 组护栏）
@@ -161,7 +180,11 @@ okx:
       fee-taker: 0.0005
       fee-maker: 0.0002
       slippage-bps: 2
+      # 真实账户侧的同时持仓上限（REAL_POSITION_LIMIT 用它比对交易所真实持仓数）
       max-positions: 50
+      # 影子账本自己的名额（POSITION_LIMIT 只看它，且只提示不阻塞真实单）；
+      # 影子只做策略跟踪复盘，与真实账户金额/持仓彻底解耦
+      max-shadow-positions: 50
       capital-per-coin-usd: 0
       max-daily-notional-usd: 500
       # true = 影子开仓只开平台最小张数（保证金 ≈ 1 张名义 ÷ 杠杆），不按「每币保证金 × 杠杆」放大

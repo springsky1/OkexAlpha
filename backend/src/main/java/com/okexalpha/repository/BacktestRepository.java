@@ -167,6 +167,16 @@ public class BacktestRepository {
                 """, error);
     }
 
+    /**
+     * 删掉所有已结束的批次（结果/成交/资金曲线由外键 ON DELETE CASCADE 一起清），返回删掉的批次数。
+     *
+     * <p>只删 NOT IN ('PENDING','RUNNING')：正在跑的批次删了会让 {@link #countActive()} 与内存里的
+     * 任务对不上，前面 {@link #markInterrupted(String)} 的教训就是这么来的。</p>
+     */
+    public int deleteFinishedRuns() {
+        return jdbcTemplate.update("DELETE FROM okx_backtest_run WHERE status NOT IN ('PENDING', 'RUNNING')");
+    }
+
     public BacktestRunRow findRun(long id) {
         List<BacktestRunRow> rows = jdbcTemplate.query(COLUMNS + " WHERE id = ?", RUN_MAPPER, id);
         return rows.isEmpty() ? null : rows.get(0);

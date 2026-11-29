@@ -44,9 +44,14 @@ import {
 } from '../src/views/strategy-backtest/btLogic'
 import { createBtSession } from '../src/views/strategy-backtest/btSession'
 import {
+  BT_BOT_CONTRACT_DCA,
+  BT_BOT_LOCAL,
+  BT_BOT_MODES,
   BT_MAX_COMBOS,
   BT_PRESETS,
   BT_RANGE_DEFAULT_COMBOS,
+  botLabel,
+  botOfPreset,
   emptyRangesForm,
   estimateCombos,
   rangesFromPreset,
@@ -355,7 +360,7 @@ describe('回测纯逻辑：参数范围（可选）', () => {
     })
     expect(built.body.ranges?.sides).toBeUndefined()
     expect(estimateCombos(ranges)).toBe(486)
-    expect(BT_PRESETS.map((p) => p.key)).toEqual(['conservative', 'balanced', 'aggressive'])
+    expect(BT_PRESETS.map((p) => p.key)).toEqual(['conservative', 'balanced', 'aggressive', 'okx_dca'])
     // 预设返回深拷贝：改表单不会污染常量
     ranges.leverage.min = '99'
     expect(rangesFromPreset('conservative').leverage.min).toBe('3')
@@ -400,6 +405,46 @@ describe('回测纯逻辑：参数范围（可选）', () => {
     const fracLeverage = emptyRangesForm()
     fracLeverage.leverage = { min: '3', max: '10', step: '0.5' }
     expect(() => rangesToPayload(fracLeverage)).toThrowError(/整数/)
+  })
+
+  it('OKX 合约马丁预设：机器人口径 + 页面区间，组合数 51200', () => {
+    const preset = BT_PRESETS.find((p) => p.key === 'okx_dca')
+    expect(preset).toBeTruthy()
+    expect(preset!.bot).toBe(BT_BOT_CONTRACT_DCA)
+    expect(botOfPreset('okx_dca')).toBe(BT_BOT_CONTRACT_DCA)
+    expect(botOfPreset('conservative')).toBe(BT_BOT_LOCAL)
+    expect(botOfPreset('nope')).toBe(BT_BOT_LOCAL)
+    expect(botOfPreset(null)).toBe(BT_BOT_LOCAL)
+    const ranges = rangesFromPreset('okx_dca')
+    expect(estimateCombos(ranges)).toBe(51200)
+    expect(estimateCombos(ranges)).toBeLessThan(BT_MAX_COMBOS)
+    expect(rangesToPayload(ranges)).toMatchObject({
+      leverage: { min: 3, max: 10, step: 1 },
+      maxLayers: { min: 2, max: 9, step: 1 },
+      layerStepPct: { min: 1, max: 5, step: 1 },
+      takeProfitPct: { min: 0.5, max: 4, step: 0.5 }
+    })
+    // 形态下拉的文案与默认形态
+    expect(BT_BOT_MODES.map((m) => m.key)).toEqual([BT_BOT_LOCAL, BT_BOT_CONTRACT_DCA])
+    expect(BT_FORM_DEFAULTS.bot).toBe(BT_BOT_LOCAL)
+    expect(botLabel(BT_BOT_CONTRACT_DCA)).toBe('合约马丁机器人')
+    expect(botLabel('')).toBe('本地马丁回放')
+  })
+
+  it('机器人形态才下发 body.bot，本地回放省略该字段', () => {
+    const local = btBuildPayload(form())
+    expect(local.ok).toBe(true)
+    if (!local.ok) return
+    expect(local.body.bot).toBeUndefined()
+
+    const dca = btBuildPayload(form({ bot: BT_BOT_CONTRACT_DCA }))
+    expect(dca.ok).toBe(true)
+    if (!dca.ok) return
+    expect(dca.body.bot).toBe('CONTRACT_DCA')
+  })
+
+  it('小样本预设同样是本地回放形态', () => {
+    expect(btSampleForm(Date.now()).bot).toBe(BT_BOT_LOCAL)
   })
 
   it('预设组合数都在网格展开护栏内（护栏已放宽到 10 万组）', () => {

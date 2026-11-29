@@ -30,9 +30,10 @@ public record OkxProperties(
      * @param fundingPer2s     资金费率相关接口每 2 秒配额
      * @param rubikPer2s       rubik 统计接口每 2 秒配额
      * @param globalPer2s      所有 REST 调用合计的每 2 秒配额（保护 IP 级总配额）
+     * @param booksPer2s       盘口 /market/books 每 2 秒配额（健康度 V3 的点差采样专用，单独成组避免与行情抢额）
      */
     public record RateLimit(boolean enabled, int instrumentsPer2s, int candlesPer2s, int fundingPer2s, int rubikPer2s,
-            int globalPer2s) {
+            int globalPer2s, int booksPer2s) {
     }
 
     /**
@@ -87,9 +88,30 @@ public record OkxProperties(
          * @param autoExit          触发 FAIL 级规则时是否自动清空影子持仓
          * @param minUtilizationPct 资金利用率下限（低于则 WARN）
          * @param maxUtilizationPct 资金利用率上限（高于则 WARN）
+         * @param autoExitMode      自动处置档位：OFF 只提示 / REDUCE 减半 / FULL 全平；空值按 autoExit 折算
+         * @param horizonHours      概率折算的时间窗（小时）：P 表示这么多小时内被击穿的概率
          */
-        public record Health(long intervalMs, boolean autoExit, int minUtilizationPct, int maxUtilizationPct) {
-        }
+        public record Health(long intervalMs, boolean autoExit, int minUtilizationPct, int maxUtilizationPct,
+                String autoExitMode, double horizonHours) {
+
+            /** 规范化后的处置档位：只认 OFF / REDUCE / FULL，其余一律 OFF（宁可不动手）。 */
+             public String effectiveAutoExitMode() {
+                 if (autoExitMode == null) {
+                     return autoExit ? "FULL" : "OFF";
+                 }
+                 String mode = autoExitMode.trim().toUpperCase(java.util.Locale.ROOT);
+                 return switch (mode) {
+                     case "FULL" -> "FULL";
+                     case "REDUCE" -> "REDUCE";
+                     default -> "OFF";
+                 };
+             }
+
+             /** 概率折算时间窗（小时），非法值退回 4h。 */
+             public double effectiveHorizonHours() {
+                 return horizonHours > 0d && Double.isFinite(horizonHours) ? horizonHours : 4d;
+             }
+         }
 
         /**
          * @param threads          回测并行线程数
@@ -108,14 +130,15 @@ public record OkxProperties(
          * @param feeTaker           吃单手续费率
          * @param feeMaker           挂单手续费率
          * @param slippageBps        回测/影子撮合的滑点（基点）
-         * @param maxPositions       最大同时持仓数
+         * @param maxPositions       最大同时持仓数（真实账户侧：REAL_POSITION_LIMIT 用它比对真实持仓数）
+         * @param maxShadowPositions 影子账本自己的同时持仓名额（与真实账户无关；影子只做策略跟踪复盘）
          * @param capitalPerCoinUsd  每币分配资金（0 = 平均分配）
          * @param maxDailyNotionalUsd 每日批次最大名义金额
          * @param minLotSizing       开仓只开平台最小张数（保证金 = 1 张名义 ÷ 杠杆），不按资金放大
          */
         public record Trading(boolean enabled, String mode, String apiKey, String secretKey, String passphrase,
-                double feeTaker, double feeMaker, double slippageBps, int maxPositions, double capitalPerCoinUsd,
-                double maxDailyNotionalUsd, boolean minLotSizing, DailyBatch dailyBatch) {
+                double feeTaker, double feeMaker, double slippageBps, int maxPositions, int maxShadowPositions,
+                double capitalPerCoinUsd, double maxDailyNotionalUsd, boolean minLotSizing, DailyBatch dailyBatch) {
 
             /** @param cron 每日批次时间（默认 08:30，默认关闭） */
             public record DailyBatch(boolean enabled, String cron) {
@@ -128,7 +151,7 @@ public record OkxProperties(
         return new OkxProperties(
                 "https://www.okx.com", 10000, 20000, "OkexAlpha/0.1 (+https://github.com/springsky1/OkexAlpha)",
                 new Retry(3, 500),
-                new RateLimit(true, 16, 16, 8, 4, 30),
+                new RateLimit(true, 16, 16, 8, 4, 30, 4),
                 new Backfill(8, 64, 300, true, 5000, true, 86_400_000L),
                 new Sync(true),
                 new Schedule(false),
@@ -136,9 +159,9 @@ public record OkxProperties(
                 new Db(true, true, true, 5),
                 new Strategy(true,
                         new Strategy.Shadow(5000L),
-                        new Strategy.Health(60000L, true, 20, 60),
+                        new Strategy.Health(60000L, true, 20, 60, "FULL", 4d),
                         new Strategy.Backtest(2, 400, 0, 6.3d),
-                        new Strategy.Trading(false, "SHADOW", null, null, null, 0.0005d, 0.0002d, 2d, 50, 0d, 500d,
-                                false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *"))));
+                        new Strategy.Trading(false, "SHADOW", null, null, null, 0.0005d, 0.0002d, 2d, 50, 50, 0d,
+                                500d, false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *"))));
     }
 }

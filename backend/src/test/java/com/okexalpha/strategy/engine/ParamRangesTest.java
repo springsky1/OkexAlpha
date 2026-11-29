@@ -120,11 +120,11 @@ class ParamRangesTest {
     }
 
     @Test
-    @DisplayName("预设目录：三个预设可查、组合数自洽、区间合法")
+    @DisplayName("预设目录：四个预设可查、组合数自洽、区间合法")
     void presetsAreConsistent() {
         List<ParamPresets> catalog = ParamPresets.catalog();
         assertThat(catalog).extracting(ParamPresets::key)
-                .containsExactly("conservative", "balanced", "aggressive");
+                .containsExactly("conservative", "balanced", "aggressive", "okx_dca");
         assertThat(catalog).allSatisfy(preset -> {
             preset.ranges().validate();
             assertThat(preset.note()).isNotBlank();
@@ -133,5 +133,40 @@ class ParamRangesTest {
         assertThat(ParamPresets.byKey("conservative")).isNotNull();
         assertThat(ParamPresets.byKey("nope")).isNull();
         assertThat(ParamPresets.byKey(null)).isNull();
+    }
+
+    @Test
+    @DisplayName("OKX 合约马丁预设：走机器人口径（CONTRACT_DCA + 首层等差），组合数 51200")
+    void okxDcaPresetUsesBotLadder() {
+        ParamPresets preset = ParamPresets.byKey("okx_dca");
+        assertThat(preset).isNotNull();
+        assertThat(preset.bot()).isEqualTo(BotMode.CONTRACT_DCA);
+        assertThat(preset.bot().bot()).isTrue();
+        assertThat(preset.bot().layerStepMode()).isEqualTo(LayerStepMode.BOT_LADDER);
+        assertThat(preset.bot().algoOrdType()).isEqualTo("contract_dca");
+        // 8 杠杆 × 8 层数 × 5 间隔 × 2 倍数 × 8 止盈 × 5 止损 × 2 方向
+        assertThat(preset.combos()).isEqualTo(51_200);
+        assertThat(preset.combos()).isLessThan(ParamRanges.DEFAULT_EXPAND_LIMIT);
+        assertThat(preset.ranges().expand(BASE)).hasSize(51_200);
+        // 既有预设不受影响：仍是本地递推口径
+        assertThat(ParamPresets.byKey("conservative").bot()).isEqualTo(BotMode.LOCAL);
+    }
+
+    @Test
+    @DisplayName("BotMode / LayerStepMode 解析：未知字符串回落到保守默认，不抛异常")
+    void botModeParsingFallsBackToLocal() {
+        assertThat(BotMode.of(null)).isEqualTo(BotMode.LOCAL);
+        assertThat(BotMode.of(" ")).isEqualTo(BotMode.LOCAL);
+        assertThat(BotMode.of("wat")).isEqualTo(BotMode.LOCAL);
+        assertThat(BotMode.of("LOCAL")).isEqualTo(BotMode.LOCAL);
+        assertThat(BotMode.of("contract-dca")).isEqualTo(BotMode.CONTRACT_DCA);
+        assertThat(BotMode.of("dca")).isEqualTo(BotMode.CONTRACT_DCA);
+        assertThat(BotMode.of("bot")).isEqualTo(BotMode.CONTRACT_DCA);
+        assertThat(BotMode.of("martingale_bot")).isEqualTo(BotMode.CONTRACT_DCA);
+        assertThat(BotMode.LOCAL.algoOrdType()).isNull();
+
+        assertThat(LayerStepMode.of(null)).isEqualTo(LayerStepMode.RECURSIVE);
+        assertThat(LayerStepMode.of("nope")).isEqualTo(LayerStepMode.RECURSIVE);
+        assertThat(LayerStepMode.of("bot_ladder")).isEqualTo(LayerStepMode.BOT_LADDER);
     }
 }
