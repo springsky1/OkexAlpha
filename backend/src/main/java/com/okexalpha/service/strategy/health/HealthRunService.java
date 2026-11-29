@@ -49,6 +49,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -83,8 +85,20 @@ public class HealthRunService {
     /** starting 状态的宽限期（比其它状态短：卡在启动通常意味着上游拒单）。 */
     private static final long STARTING_STUCK_MS = 10L * 60_000L;
 
-    /** 1m K 线滞后超过这个量，可信度降为 DELAYED（高于此值只降级、不升级）。 */
-    private static final long KLINE_DELAYED_MS = 3L * 60_000L;
+    /** 1 分钟 K 线的周期；也是「单币最快多久能更新一次」的物理下限。 */
+    private static final long ONE_MINUTE_MS = 60_000L;
+
+    /**
+     * 该币 1m K 线在<strong>健康运行</strong>时最老能有多旧（毫秒）。
+     *
+     * <p>这不是「K 线周期」而是「数据管道的节奏」：数据只由定时增量同步写入，所以最新一根的年龄
+     * 由 同步间隔 + 同步滞后 + 一根 K 线周期 决定。写死 60 秒（周期）会让判据比管道快 6 倍——
+     * 实测每轮同步之间必然有 2/3 的时间被判陈旧，规则变成随机闪烁的噪音，这个判据就失效了。</p>
+     */
+    private final long expectedKlineIntervalMs;
+
+    /** 1m K 线滞后超过这个量，可信度降为 DELAYED（只降级、不升级）：正常节奏之上又整整错过一轮同步。 */
+    private final long klineDelayedMs;
 
     private final ShadowRepository shadowRepository;
     private final ShadowEngine shadowEngine;
@@ -105,6 +119,7 @@ public class HealthRunService {
     /** 上一轮体检的开始时刻（SYSTEM.SHADOW_SCHEDULER 用它判「体检自身是否停摆」）。 */
     private final AtomicLong lastRunAtMs = new AtomicLong(0L);
 
+    /** 单测入口：按默认同步节奏（5 分钟一轮 + 60 秒滞后）折算行情新鲜度判据。 */
     public HealthRunService(ShadowRepository shadowRepository, ShadowEngine shadowEngine,
             MartingaleBotService martingaleBotService, DcaBotService dcaBotService,
             CoinProfileService coinProfileService, HealthStateRepository stateRepository,
@@ -112,6 +127,28 @@ public class HealthRunService {
             KlineRepository klineRepository, FundingRateRepository fundingRateRepository,
             OkxApiClient okxApiClient, OkxTradeClient tradeClient, RealAccountSource realAccountSource,
             OkxProperties properties, ObjectMapper objectMapper) {
+        this(shadowRepository, shadowEngine, martingaleBotService, dcaBotService, coinProfileService,
+                stateRepository, verdictRepository, positionTierService, klineRepository,
+                fundingRateRepository, okxApiClient, tradeClient, realAccountSource, properties, objectMapper,
+                300_000L, 60_000L);
+    }
+
+    /**
+     * 生产入口：要多两个同步节奏参数，用于把「行情新鲜」判据对齐真实数据管道。
+     *
+     * @param incrementalIntervalMs 增量同步间隔（{@code okx.sync.incremental.interval-ms}）
+     * @param incrementalLagMs      增量同步的写入滞后（{@code okx.sync.incremental.lag-ms}）
+     */
+    @Autowired
+    public HealthRunService(ShadowRepository shadowRepository, ShadowEngine shadowEngine,
+            MartingaleBotService martingaleBotService, DcaBotService dcaBotService,
+            CoinProfileService coinProfileService, HealthStateRepository stateRepository,
+            HealthVerdictRepository verdictRepository, PositionTierService positionTierService,
+            KlineRepository klineRepository, FundingRateRepository fundingRateRepository,
+            OkxApiClient okxApiClient, OkxTradeClient tradeClient, RealAccountSource realAccountSource,
+            OkxProperties properties, ObjectMapper objectMapper,
+            @Value("${okx.sync.incremental.interval-ms:300000}") long incrementalIntervalMs,
+            @Value("${okx.sync.incremental.lag-ms:60000}") long incrementalLagMs) {
         this.shadowRepository = shadowRepository;
         this.shadowEngine = shadowEngine;
         this.martingaleBotService = martingaleBotService;
@@ -127,6 +164,20 @@ public class HealthRunService {
         this.realAccountSource = realAccountSource;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.expectedKlineIntervalMs = expectedKlineIntervalMs(incrementalIntervalMs, incrementalLagMs);
+        this.klineDelayedMs = this.expectedKlineIntervalMs + this.expectedKlineIntervalMs / 2L;
+    }
+
+    /**
+     * 该币 1m K 线在健康状态下的最大年龄：同步间隔 + 写入滞后 + 一根 K 线周期。
+     *
+     * <p>三个来源都可能给不出合法值（配置写错、开关关掉），任一非法就退回默认节奏，
+     * 绝不让一个坏配置把判据变成「永远新鲜」或「永远陈旧」——那两种失败都会让风险看不见。</p>
+     */
+    static long expectedKlineIntervalMs(long incrementalIntervalMs, long incrementalLagMs) {
+        long interval = incrementalIntervalMs > 0L ? incrementalIntervalMs : 300_000L;
+        long lag = incrementalLagMs >= 0L ? incrementalLagMs : 60_000L;
+        return Math.max(ONE_MINUTE_MS, interval + lag + ONE_MINUTE_MS);
     }
 
     /** 一轮体检的结果统计。 */
@@ -145,7 +196,24 @@ public class HealthRunService {
      */
     public RunResult run() {
         long startedAtMs = Instant.now().toEpochMilli();
-        OffsetDateTime batch = OffsetDateTime.ofInstant(Instant.ofEpochMilli(startedAtMs), ZoneOffset.UTC);
+        return run(null);
+    }
+
+    /**
+     * 跑一轮体检，并复用调用方给出的批次时刻。
+     *
+     * <p>批次时刻必须是<strong>同一个值</strong>：旧九条规则（{@code HealthCheckEngine}）、V3 规则、
+     * 以及门禁读的 {@code latestBlockingCriticalCount()} 都靠 {@code checked_at = max(checked_at)} 对齐。
+     * 如果各自取一次 {@code now()}，两个批次只差几毫秒，门禁就会只看见其中一批——V3 的阻断结论可能被
+     * 旧规则的批次挤掉，等于门禁形同虚设。所以由最外层（一轮体检）决定时刻，剩下的全部引用它。</p>
+     *
+     * @param batchOverride 本轮批次时刻；传 null 表示自己取当前时刻（手动触发 {@code POST /health/run} 走这条路）
+     */
+    public RunResult run(OffsetDateTime batchOverride) {
+        long startedAtMs = Instant.now().toEpochMilli();
+        OffsetDateTime batch = batchOverride != null
+                ? batchOverride
+                : OffsetDateTime.ofInstant(Instant.ofEpochMilli(startedAtMs), ZoneOffset.UTC);
         Tally tally = new Tally();
         int coins = 0;
         int bots = 0;
@@ -282,7 +350,8 @@ public class HealthRunService {
                 params == null ? 0d : params.maxHoldHours(), mmr, profile,
                 profile == null ? Double.NaN : safe(profile.er4h()),
                 profile == null ? Double.NaN : safe(profile.er30m()),
-                shadowRepository.latestFundingRate(instId), nextFundingTimeMs(instId), lastKlineTsMs, 60_000L,
+                shadowRepository.latestFundingRate(instId), nextFundingTimeMs(instId), lastKlineTsMs,
+                expectedKlineIntervalMs,
                 coinProfileService.currentSpreadBps(instId), coinQuality(profile, lastKlineTsMs, nowMs), nowMs);
         return CoinHealthRules.evaluate(ctx);
     }
@@ -475,7 +544,7 @@ public class HealthRunService {
                 continue;
             }
             anyLag = true;
-            worstLagRatio = Math.max(worstLagRatio, (double) lag / 60_000d);
+            worstLagRatio = Math.max(worstLagRatio, (double) lag / (double) expectedKlineIntervalMs);
         }
         if (!anyLag) {
             // 没有任何币需要校验：不是「一切正常」，而是「本轮无对象」。用 -1 让规则层明确说「没有需要校验的币」。
@@ -668,8 +737,10 @@ public class HealthRunService {
                 if (pos.instId() == null) {
                     continue;
                 }
-                double px = shadowEngine.lastPrice(pos.instId());
-                if (px > 0d) {
+                // lastPrice 返回可空 Double（引擎还没 tick 过、或该币不在本轮价格表里）——直接拆箱会 NPE，
+                // 而 NPE 会打断整段循环，让所有持仓一起退回自身 markPx 行，价格快照等于失效。
+                Double px = shadowEngine.lastPrice(pos.instId());
+                if (px != null && px > 0d) {
                     out.put(pos.instId(), px);
                 }
             }
@@ -840,7 +911,7 @@ public class HealthRunService {
         if (lastKlineTsMs <= 0L) {
             return DataQuality.PARTIAL;
         }
-        if (nowMs - lastKlineTsMs > KLINE_DELAYED_MS) {
+        if (nowMs - lastKlineTsMs > klineDelayedMs) {
             return DataQuality.DELAYED;
         }
         return DataQuality.GOOD;
@@ -941,6 +1012,17 @@ public class HealthRunService {
 
     private static double safe(double value) {
         return Double.isFinite(value) ? value : 0d;
+    }
+
+    /**
+     * 可空版本：画像里的可选指标（er30m/er4h 等）在样本不足时是 null。
+     *
+     * <p>直接传给 {@link #safe(double)} 会在调用点自动拆箱抛 NPE，而调用点被整段 try/catch 包着，
+     * 结果是<b>整个币的所有规则一起变成「采集异常」</b>—— 一个可选指标缺失把强平距离这种关键规则
+     * 一起拖成 UNKNOWN，正是方案里 G1「数据先行」要避免的误伤。所以这里单独提供一个收 null 的重载。</p>
+     */
+    private static double safe(Double value) {
+        return value == null ? Double.NaN : safe(value.doubleValue());
     }
 
     private static String fmt(double value) {

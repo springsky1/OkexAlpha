@@ -71,6 +71,7 @@ public class DcaBotService {
     /** algoId → 首次发现它在官方列表里缺失的时刻。只在内存里，重启清零（重启后重新计时是正确行为）。 */
     private final Map<String, Long> missingSinceMs = new ConcurrentHashMap<>();
 
+    @org.springframework.beans.factory.annotation.Autowired
     public DcaBotService(MartingaleBotService botService, DcaBotRepository repository,
             CoinProfileService coinProfileService, OkxProperties properties, ObjectMapper objectMapper) {
         this(botService, repository, coinProfileService, properties, objectMapper, Clock.systemUTC());

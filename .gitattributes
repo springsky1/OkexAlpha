@@ -1,0 +1,5 @@
+# 迁移脚本必须是 LF：SchemaMigrationRunner 按字节算 SHA-256 记进 okx_schema_migration，
+# 而 core.autocrlf=true 会让 checkout 把 LF 换成 CRLF，同一个文件在不同机器上校验和不同，
+# 每次启动都报 "already applied with a different checksum"。显式锁成 LF。
+db/migrations/*.sql text eol=lf
+db/schema.sql text eol=lf

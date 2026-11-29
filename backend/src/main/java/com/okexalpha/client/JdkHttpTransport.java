@@ -20,6 +20,14 @@ public class JdkHttpTransport implements HttpTransport {
     private final HttpClient client;
 
     public JdkHttpTransport(OkxProperties properties) {
+        // JDK HttpClient 默认把空闲连接留 1200 秒（jdk.httpclient.keepalive.timeout）。
+        // OKX 侧关得更早，复用到「已被对端关闭」的连接时不会立刻报错，而是一路挂到 read-timeout；
+        // 实测 /market/books 的失败请求 elapsed_ms 正好是 19999~20000（=okx.http.read-timeout-ms）。
+        // 盘口是每 2 分钟一批的突发流量，批间空闲几分钟，正好踩到这个坑。
+        // 把客户端侧空闲上限压到 30 秒，让连接由我们先关，就不会复用到死连接。
+        if (System.getProperty(KEEPALIVE_TIMEOUT_PROPERTY) == null) {
+            System.setProperty(KEEPALIVE_TIMEOUT_PROPERTY, String.valueOf(KEEPALIVE_TIMEOUT_SECONDS));
+        }
         this.client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(properties.connectTimeoutMs()))
                 .followRedirects(HttpClient.Redirect.NORMAL)
@@ -27,6 +35,11 @@ public class JdkHttpTransport implements HttpTransport {
         this.readTimeout = Duration.ofMillis(properties.readTimeoutMs());
     }
 
+    /** JDK HttpClient 空闲连接上限的系统属性名（秒）。 */
+    static final String KEEPALIVE_TIMEOUT_PROPERTY = "jdk.httpclient.keepalive.timeout";
+
+    /** 压到 30 秒：远大于单次请求耗时，又小于 OKX 侧的空闲关闭窗口。 */
+    static final int KEEPALIVE_TIMEOUT_SECONDS = 30;
     private final Duration readTimeout;
 
     @Override

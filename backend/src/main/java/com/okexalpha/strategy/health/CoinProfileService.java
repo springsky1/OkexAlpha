@@ -77,6 +77,14 @@ public class CoinProfileService {
     /** 24 小时盘口样本上限，防止长时间运行后无界增长。 */
     static final int BOOK_SAMPLE_CAP = 900;
 
+    /**
+     * 单轮盘口采样的时间预算。
+     *
+     * <p>实测单个盘口请求偶尔会一直等到 read-timeout（20 秒）再乘上重试次数，50 个币一轮能拖到十几分钟，
+     * 于是轮转位置以外的币长期采不到样本、规则恒为 UNKNOWN。给一轮设上限，超了就停，下一轮接着扫。</p>
+     */
+    static final long BOOK_SAMPLE_BUDGET_MS = 90_000L;
+
     /** 资金费率回看窗口。 */
     static final long FUNDING_LOOKBACK_MS = 90L * 24 * 3600 * 1000;
 
@@ -103,12 +111,36 @@ public class CoinProfileService {
     /** 需要画像的币从这些来源汇合；新增来源只要实现 HealthTargetSource 即可，不必改本类。 */
     private final List<HealthTargetSource> targetSources;
 
-    /** instId → 最近的盘口点差样本（只存内存：它只在生成画像时被消费一次）。 */
+    /**
+     * instId → 最近的盘口点差样本（只存内存）。
+     *
+     * <p>它<b>被两处消费</b>：生成画像时算中位点差与 P99；体检每轮用 {@link #currentSpreadBps(String)}
+     * 取「当前点差」判断流动性是否恶化。所以生成画像后<b>不能</b>清空样本窗口 ——
+     * 清掉会让紧接着的那几轮体检拿到 null，把 POS_LIQUIDITY_DEGRADE 误判成 UNKNOWN。
+     * 内存上限由 {@link BookSamples} 自己兜住（只留 24 小时、最多 900 个点）。</p>
+     */
     private final Map<String, BookSamples> bookSamples = new ConcurrentHashMap<>();
 
     /** instId → 上次落库时刻，用于 15 分钟节流。 */
     private final Map<String, Long> lastProfileAt = new ConcurrentHashMap<>();
 
+    /**
+     * 盘口采样的轮转起点。
+     *
+     * <p>采样是一轮一轮扫全部候选币的。只要有一个币的盘口请求卡住（实测 JDK HttpClient 复用
+     * 已被对方关闭的 keep-alive 连接时会一直等到 read-timeout，单次 20 秒 × 3 次重试 = 1 分钟），
+     * 从固定位置开始扫就会让排在后面的币永远轮不到。所以每轮从上次结束的位置接着扫，
+     * 并给整轮一个时间预算：超预算就停，下一轮继续，谁都饿不死。</p>
+     */
+    private final java.util.concurrent.atomic.AtomicInteger bookCursor = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** instId → 连续失败的采样次数（成功后清零），用于给卡住的币做退避。 */
+    private final Map<String, Integer> bookFailures = new ConcurrentHashMap<>();
+
+    /** 连续失败多少轮以内仍然每轮都试；超过后按倍数跳轮。 */
+    static final int BOOK_FAILURE_MAX_SKIP = 4;
+
+    @org.springframework.beans.factory.annotation.Autowired
     public CoinProfileService(OkxApiClient client,
             KlineRepository klineRepository,
             FundingRateRepository fundingRateRepository,
@@ -181,20 +213,53 @@ public class CoinProfileService {
      * <p>点差必须靠采样，因为 OKX 没有历史盘口接口。采样频率取 2 分钟：
      * 一天 720 个点足够稳住中位数与 P99，又不会让 4 次/2 秒的盘口配额爆掉。</p>
      */
-    @Scheduled(fixedDelayString = "${okx.strategy.health.book-sample-interval-ms:120000}", initialDelayString = "45000")
+    @Scheduled(fixedDelayString = "${okx.strategy.health.book-sample-interval-ms:120000}",
+            initialDelayString = "${okx.strategy.health.book-sample-initial-delay-ms:15000}")
     public void scheduledBookSample() {
         if (!properties.strategy().enabled()) {
             return;
         }
         try {
-            for (String instId : candidateInstIds()) {
-                sampleBookQuietly(instId);
-            }
+            sampleBooks(candidateInstIds(), BOOK_SAMPLE_BUDGET_MS);
         } catch (RuntimeException ex) {
             log.warn("book sampling failed: {}", ex.toString());
         }
     }
 
+    /**
+     * 按轮转顺序采盘口，最多花 {@code budgetMs} 毫秒。
+     *
+     * <p>不用「for 全部候选币」的原因见 {@link #bookCursor}：一次卡住就会让整轮不完整，
+     * 排在后面的币永远采不到样本。轮转 + 预算保证任何单个币最多等一轮。</p>
+     *
+     * @return 本轮实际采样的币数
+     */
+    int sampleBooks(List<String> candidates, long budgetMs) {
+        if (candidates == null || candidates.isEmpty()) {
+            return 0;
+        }
+        int n = candidates.size();
+        int start = Math.floorMod(bookCursor.get(), n);
+        long deadline = clock.millis() + Math.max(1_000L, budgetMs);
+        int sampled = 0;
+        int lastIndex = start - 1;
+        for (int k = 0; k < n; k++) {
+            String instId = candidates.get((start + k) % n);
+            lastIndex = (start + k) % n;
+            if (skipDueToFailure(instId)) {
+                continue;
+            }
+            sampleBookQuietly(instId);
+            sampled++;
+            if (clock.millis() >= deadline) {
+                bookCursor.set((lastIndex + 1) % n);
+                log.debug("book sampling budget {} ms exhausted after {} of {} instruments", budgetMs, sampled, n);
+                return sampled;
+            }
+        }
+        bookCursor.set((lastIndex + 1) % n);
+        return sampled;
+    }
     // ------------------------------------------------------------------ 对外查询
 
     /** 取该币最新画像；没有则返回 empty（下游必须按「无画像」处理，不能造一个默认值）。 */
@@ -214,7 +279,16 @@ public class CoinProfileService {
             return null;
         }
         BookSamples samples = bookSamples.get(instId);
-        return samples == null ? null : samples.lastSpreadBps();
+        if (samples == null) {
+            return null;
+        }
+        Long ts = samples.lastTsMs();
+        // 采样是异步的：样本一旦过旧，用「上一次采到的点差」判断「现在是否恶化」就是自欺。
+        // 超过 3 个采样周期（默认 6 分钟）就当作没有当前值，让规则走 UNKNOWN 而不是拿旧值下结论。
+        if (ts == null || clock.millis() - ts > 3L * BOOK_SAMPLE_INTERVAL_MS) {
+            return null;
+        }
+        return samples.lastSpreadBps();
     }
 
     /** 批量取最新画像。 */
@@ -281,7 +355,6 @@ public class CoinProfileService {
                 int version = coinProfileRepository.insert(profile);
                 profile = profile.withVersion(version);
                 lastProfileAt.put(profile.instId(), nowMs);
-                bookSamples.remove(profile.instId());
                 written++;
             } catch (RuntimeException ex) {
                 log.warn("coin profile insert failed for {}: {}", profile.instId(), ex.toString());
@@ -639,11 +712,29 @@ public class CoinProfileService {
             double depth = CoinProfileMath.topDepthNotional(book, BOOK_LEVELS, ctVal == null ? 1d : ctVal);
             BookSamples samples = bookSamples.computeIfAbsent(instId, k -> new BookSamples());
             samples.add(clock.millis(), spread, Double.isFinite(depth) ? depth : null);
+            bookFailures.remove(instId);
         } catch (RuntimeException ex) {
-            log.debug("book sample failed for {}: {}", instId, ex.toString());
+            // 失败退避：实测个别币的盘口请求会一直卡到 read-timeout（20 秒）× 重试次数，
+            // 每轮都去撞它等于把这个币的采样预算全烧掉。失败的币冷却若干轮再来。
+            int failures = bookFailures.merge(instId, 1, Integer::sum);
+            log.debug("book sample failed for {} ({} in a row): {}", instId, failures, ex.toString());
         }
     }
 
+    /**
+     * 该币这一轮是否因为连败而跳过。
+     *
+     * <p>连续失败 n 次就跳过 n-1 轮（上限 {@link #BOOK_FAILURE_MAX_SKIP} 轮），一次成功即清零。
+     * 这样卡住的币会自己退到队尾，不会每轮都把整轮预算吃光。</p>
+     */
+    boolean skipDueToFailure(String instId) {
+        Integer failures = bookFailures.get(instId);
+        if (failures == null || failures < 3) {
+            return false;
+        }
+        // 连败 3 次后每 4 轮再试一次：既不让卡住的币反复吃预算，也不把它永久踢出采样。
+        return failures % BOOK_FAILURE_MAX_SKIP != 0;
+    }
     private Double ctv(String instId) {
         InstrumentRow row = instrumentRepository.findById(instId);
         return row == null ? null : decimalOrNull(row.ctVal());
@@ -685,6 +776,11 @@ public class CoinProfileService {
 
         synchronized Double lastSpreadBps() {
             return lastSpreadBps;
+        }
+
+        /** 最近一次采样的时刻；没有采样返回 null。 */
+        synchronized Long lastTsMs() {
+            return stamps.isEmpty() ? null : stamps.get(stamps.size() - 1)[0];
         }
 
         synchronized Double lastNotionalUsd() {

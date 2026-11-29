@@ -254,7 +254,8 @@ class HealthRunServiceTest {
     @Test
     @DisplayName("行情滞后时概率类结论带 DELAYED 可信度，而不是被当成好数据")
     void delayedDataPropagatesToQuality() {
-        given(klineRepository.maxTs(anyString(), anyString(), anyString())).willReturn(nowMs() - 10L * 60_000L);
+        // 默认同步节奏下 1m K 线健康年龄是 7 分钟，降级线是 10.5 分钟；这里取 12 分钟，错过整整一轮同步。
+        given(klineRepository.maxTs(anyString(), anyString(), anyString())).willReturn(nowMs() - 12L * 60_000L);
         given(coinProfileService.latestAll(anyList())).willReturn(Map.of(INST, profile(3.0d)));
         given(positionTierService.mmrFor(anyString(), anyDouble())).willReturn(OptionalDouble.of(0.005d));
         // 3 倍杠杆下强平距离 33%，距强平 8%：概率路径（高于绝对底线）会给出 CRITICAL。
@@ -264,6 +265,21 @@ class HealthRunServiceTest {
 
         Saved liq = ruleOf(HealthRules.POS_LIQ_PROXIMITY);
         assertThat(liq.quality()).isEqualTo(DataQuality.DELAYED);
+    }
+
+    // ------------------------------------------------------------------ 判据与数据管道对齐
+
+    @Test
+    @DisplayName("行情新鲜判据按数据管道节奏折算，不是按 K 线周期——否则每轮同步之间必然误判陈旧")
+    void stalenessFollowsPipelineCadence() {
+        // 默认：同步 5 分钟一轮 + 滞后 60 秒 + 一根 1m K 线 → 健康状态下最老 7 分钟。
+        assertThat(HealthRunService.expectedKlineIntervalMs(300_000L, 60_000L)).isEqualTo(420_000L);
+        // 同步调快到 1 分钟时，判据跟着收紧；调慢到 15 分钟时跟着放宽（下限仍是一根 K 线）。
+        assertThat(HealthRunService.expectedKlineIntervalMs(60_000L, 30_000L)).isEqualTo(150_000L);
+        assertThat(HealthRunService.expectedKlineIntervalMs(900_000L, 60_000L)).isEqualTo(1_020_000L);
+        // 非法配置不能把判据变成「永远新鲜」或「永远陈旧」：同步间隔非正、滞后为负都退回默认值。
+        assertThat(HealthRunService.expectedKlineIntervalMs(-1L, -1L)).isEqualTo(420_000L);
+        assertThat(HealthRunService.expectedKlineIntervalMs(0L, 0L)).isEqualTo(360_000L);
     }
 
     // ------------------------------------------------------------------ 失败隔离

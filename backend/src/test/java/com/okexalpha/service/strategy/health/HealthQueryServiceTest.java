@@ -178,6 +178,17 @@ class HealthQueryServiceTest {
     }
 
     @Test
+    @DisplayName("无过滤的判定流水取最近记录，而不是回填任务的待办队列")
+    void verdictsWithoutFilterUseRecentAll() {
+        given(verdictRepository.recentAll(500)).willReturn(List.of());
+
+        service.verdicts(null, null, null, 100_000);
+
+        verify(verdictRepository).recentAll(500);
+        verify(verdictRepository, org.mockito.Mockito.never()).pendingOutcome(anyInt());
+    }
+
+    @Test
     @DisplayName("accuracy 在分母为 0 时给 null，不写 0% 误导成「全错」")
     void accuracyWithoutSamplesIsNull() {
         given(verdictRepository.accuracy(anyString(), anyInt())).willReturn(new long[] { 0L, 0L });

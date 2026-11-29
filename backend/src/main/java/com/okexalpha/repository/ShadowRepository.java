@@ -627,6 +627,25 @@ public class ShadowRepository {
         return count == null ? 0L : count;
     }
 
+    /**
+     * 按天清理体检明细，只保留最近 {@code keepDays} 天。
+     *
+     * <p>体检明细是「谁在什么时候因为什么被判了几级」的流水，写入量按对象数增长（V3 每轮数百行、
+     * 60 秒一轮≈一天 40 万行），但它的价值随时间指数衰减——只为回答「最近这轮怎么了」。
+     * 不清理的话表会以每天 1GB 量级膨胀，最终拖垮 {@code max(checked_at)} 这类全表聚合，
+     * 而那正是门禁每轮都要跑的查询。</p>
+     *
+     * <p>只删明细，不动 {@code okx_health_state}（跨轮状态）与 {@code okx_health_verdict}（判定账本）——
+     * 那两张是「结论」，本表是「过程」。删过程不能影响结论。</p>
+     *
+     * @return 实际删除的行数
+     */
+    public long purgeHealthChecks(int keepDays) {
+        int days = Math.max(1, keepDays);
+        return jdbcTemplate.update("DELETE FROM okx_health_check WHERE checked_at < now() - (? || ' days')::interval",
+                days);
+    }
+
     /** 最近一轮体检里 WARN 级结论的条数。 */
     public long latestHealthWarnCount() {
         Long count = jdbcTemplate.queryForObject("""

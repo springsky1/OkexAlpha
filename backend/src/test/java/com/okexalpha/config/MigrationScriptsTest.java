@@ -46,7 +46,9 @@ class MigrationScriptsTest {
                 "015_position_tier",
                 "016_autopilot_preset",
                 "017_health_coin_profile",
-                "018_dca_bot", "019_health_state_release");
+                "018_dca_bot",
+                "019_health_state_release",
+                "020_health_check_p_value");
     }
 
     @Test

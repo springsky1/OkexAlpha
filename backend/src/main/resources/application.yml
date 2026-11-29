@@ -93,8 +93,13 @@ okx:
       # （实测 11-06 → 11-14 落后 8 天），方案 §9.4 的根因就是这行。
       bars: "1m,5m,15m,1H,4H,1D"
       kline-types: "CANDLE,MARK"
-      # 每轮最多补多少个 live SWAP 品种（按 inst_id 升序取）
+      # 每轮最多补多少个 live SWAP 品种（按 24h USD 成交额排名取；排名失败才退字母序）
       max-inst-ids: 20
+      # 有影子持仓 / 活跃马丁机器人的币种会**无条件**并入上面的集合（不受 max-inst-ids 限制），
+      # 否则这些币的 1m K 线永远不刷新，健康度里所有依赖行情的规则会一直 UNKNOWN。
+      # 这些币的积压超过下面的窗口时直接跳到「最近这一段」，不追平整段历史
+      # （追平几小时历史会把增量队列堵住几十分钟）。默认 15 分钟。
+      tracked-catchup-ms: 900000
     # 每日数据保鲜（方案 §9.4 第二条修复建议）：增量同步不覆盖 FUNDING_RATE，
     # 4H/1D 也只在 incremental.bars 里，靠这条每天固定时刻兜一次底。
     # 08:05 Asia/Shanghai = 00:05 UTC，落在 OKX 结算点（00:00 UTC）之后，
@@ -139,7 +144,14 @@ okx:
       tick-interval-ms: 5000
     health:
       # V3 体检主循环间隔（每轮 25 条规则 × 全部对象）。
+      # 注意：POS_PRICE_STALE / MARKET_DATA_FRESH 的「行情新鲜」判据由
+      # okx.sync.incremental.interval-ms + lag-ms 折算（默认 5min+60s+1m = 7 分钟），
+      # 改同步节奏时判据会自动跟着变，不要再写死 K 线周期。
       interval-ms: 60000
+      # 体检首轮的延迟。必须排在盘口采样（book-sample-initial-delay-ms，默认 15s）之后：
+      # 体检要读「当前点差」，采样一次都没跑过时 POS_LIQUIDITY_DEGRADE 只能报 UNKNOWN，
+      # 一轮就写 45+ 条噪声进 okx_health_check。启动顺序是有依赖的，别把这两个值对调。
+      initial-delay-ms: 60000
       # 自动平仓模式：OFF / REDUCE / FULL。
       # OFF    仅判定与告警，永不自动平仓（首版默认，见 docs 四阶段 P1 的 dry-run）
       # REDUCE 只平「距强平 < 5%」这类立刻要命的仓，其余仍只告警
@@ -156,6 +168,8 @@ okx:
       profile-interval-ms: 300000
       # 盘口点差采样间隔（滚动 24h 窗口的 spreadBpsMed / P99 来源）。
       book-sample-interval-ms: 120000
+      # 盘口采样首轮延迟。必须早于 health.initial-delay-ms，见该处注释。
+      book-sample-initial-delay-ms: 15000
       # 马丁 DCA 生命周期对账间隔（发现漏登记、对账消失的机器人）。
       dca-reconcile-interval-ms: 300000
       # 判定结果 1h/4h/24h 回填（校准命中率）的批处理间隔。

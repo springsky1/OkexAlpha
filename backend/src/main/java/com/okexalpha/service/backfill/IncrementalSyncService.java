@@ -28,6 +28,7 @@ import com.okexalpha.repository.BackfillJobRepository;
 import com.okexalpha.repository.InstrumentRepository;
 import com.okexalpha.repository.KlineRepository;
 import com.okexalpha.repository.SyncCursorRepository;
+import com.okexalpha.strategy.health.HealthTargetSource;
 
 /**
  * <p>定时增量补数据（需求 #2）：按 okx_sync_cursor 里的 (instId, bar, klineType) 水位，
@@ -40,6 +41,10 @@ import com.okexalpha.repository.SyncCursorRepository;
  *   <li>已有 KLINE 作业在 RUNNING → 本轮跳过，避免和人工补拉撞同一个 task_key；</li>
  *   <li>选 maxInstIds 个增量品种：按 24h USD 成交额（tickers 的 volCcy24h×last）取 top-N，
  *       行情拉不到时退回字母序 —— 主力币种永远在集合里，且选择失败不拖垮整轮同步；</li>
+ *   <li>**并入「关注币种」**：有影子持仓或活跃马丁机器人的合约（{@link HealthTargetSource} 的实现）
+ *       无条件加进集合，否则这些币的 1m K 线永远不刷新，健康度里所有依赖行情的规则会一直 UNKNOWN。
+ *       关注币种的滞后游标按 tracked-catchup-ms 跳到 now-catchup 再补，避免一次追平几小时的历史
+ *       把增量队列堵住几十分钟；跳过的区间会在 note 与日志里显式记数。</li>
  *   <li>游标为空的组合只播种水位不提交（先建立基线）：优先接库内 max(ts)（距 now 不超过
  *       seed-max-age-ms 才可信），库内没有或太旧才退回 now-lookback；</li>
  *   <li>缺口不足一根 K 线 → 跳过；否则按 (bar, klineType) 分组提交补拉作业，start=组内最小游标+1、
@@ -70,6 +75,9 @@ public class IncrementalSyncService {
     /** 等待「作业完成后再推进水位」的内存登记上限；超出丢最旧的（那一段会按旧水位重提，宁重复不丢）。 */
     private static final int PENDING_LIMIT = 200;
 
+    /** 关注币种（有持仓/机器人的币）追平历史时的默认跳过量：只补最近 15 分钟，不追整段积压。 */
+    public static final long DEFAULT_TRACKED_CATCHUP_MS = 900_000L;
+
     private final BackfillService backfillService;
     private final BackfillJobRepository jobRepository;
     private final SyncCursorRepository cursorRepository;
@@ -86,6 +94,8 @@ public class IncrementalSyncService {
     private final List<String> bars;
     private final List<String> klineTypes;
     private final int maxInstIds;
+    private final List<HealthTargetSource> healthTargetSources;
+    private final long trackedCatchupMs;
 
     /** bar code → Bar（构造时校验过，运行期不再解析）。 */
     private final Map<String, Bar> barByCode = new LinkedHashMap<>();
@@ -110,10 +120,12 @@ public class IncrementalSyncService {
             @Value("${okx.sync.incremental.lag-ms:60000}") long lagMs,
             @Value("${okx.sync.incremental.bars:1m,5m,15m,1H}") String bars,
             @Value("${okx.sync.incremental.kline-types:CANDLE,MARK}") String klineTypes,
-            @Value("${okx.sync.incremental.max-inst-ids:20}") int maxInstIds) {
+            @Value("${okx.sync.incremental.max-inst-ids:20}") int maxInstIds,
+            @Value("${okx.sync.incremental.tracked-catchup-ms:900000}") long trackedCatchupMs,
+            List<HealthTargetSource> healthTargetSources) {
         this(backfillService, jobRepository, cursorRepository, instrumentRepository, klineRepository,
                 topVolumeSelector, enabled, intervalMs, lookbackMs, seedMaxAgeMs, lagMs, bars, klineTypes, maxInstIds,
-                System::currentTimeMillis);
+                healthTargetSources, trackedCatchupMs, System::currentTimeMillis);
     }
 
     /** 单测用：可注入时钟。 */
@@ -122,12 +134,26 @@ public class IncrementalSyncService {
             KlineRepository klineRepository, TopVolumeSelector topVolumeSelector, boolean enabled,
             long intervalMs, long lookbackMs, long seedMaxAgeMs, long lagMs, String bars, String klineTypes,
             int maxInstIds, LongSupplier nowMs) {
+        this(backfillService, jobRepository, cursorRepository, instrumentRepository, klineRepository,
+                topVolumeSelector, enabled, intervalMs, lookbackMs, seedMaxAgeMs, lagMs, bars, klineTypes, maxInstIds,
+                List.of(), DEFAULT_TRACKED_CATCHUP_MS, nowMs);
+    }
+
+    /** 单测用：可注入时钟 + 关注币种来源。 */
+    IncrementalSyncService(BackfillService backfillService, BackfillJobRepository jobRepository,
+            SyncCursorRepository cursorRepository, InstrumentRepository instrumentRepository,
+            KlineRepository klineRepository, TopVolumeSelector topVolumeSelector, boolean enabled,
+            long intervalMs, long lookbackMs, long seedMaxAgeMs, long lagMs, String bars, String klineTypes,
+            int maxInstIds, List<HealthTargetSource> healthTargetSources, long trackedCatchupMs,
+            LongSupplier nowMs) {
         this.backfillService = backfillService;
         this.jobRepository = jobRepository;
         this.cursorRepository = cursorRepository;
         this.instrumentRepository = instrumentRepository;
         this.klineRepository = klineRepository;
         this.topVolumeSelector = topVolumeSelector;
+        this.healthTargetSources = healthTargetSources == null ? List.of() : List.copyOf(healthTargetSources);
+        this.trackedCatchupMs = trackedCatchupMs > 0L ? trackedCatchupMs : DEFAULT_TRACKED_CATCHUP_MS;
         this.nowMs = nowMs;
         this.enabled = enabled;
         this.intervalMs = intervalMs;
@@ -235,13 +261,16 @@ public class IncrementalSyncService {
                         "已有 KLINE 作业在跑（job " + jobId + "），本轮跳过等它跑完" + pendingNote(), cursorAdvanced);
             }
 
-            List<String> instIds = selectInstIds();
+            Selection selection = selectInstIds();
+            List<String> instIds = selection.instIds();
             if (instIds.isEmpty()) {
                 return skip("no-instruments", null, "库内没有 live SWAP 品种，本轮跳过", cursorAdvanced);
             }
+            Set<String> tracked = selection.tracked();
 
             long endMs = now - lagMs;
             long seedMs = now - lookbackMs;
+            long catchupFloorMs = now - trackedCatchupMs;
             Map<String, Long> cursors = cursorRepository.all();
 
             // 1) 播种：游标为空的组合优先接库内水位 max(ts)（新鲜 = 距 now 不超过 seed-max-age-ms），
@@ -262,6 +291,11 @@ public class IncrementalSyncService {
                                 log.warn("查 {} 库内水位失败，退回 now-lookback 播种: {}", key, ex.toString());
                             }
                             long seed = dbMax != null && dbMax >= seedFreshFloor ? dbMax : seedMs;
+                            if (tracked.contains(instId)) {
+                                // 关注币种只补最近一段：追平几小时历史会把增量队列堵住几十分钟，
+                                // 而健康度要的只是「现在这根 K 线在不在」。
+                                seed = Math.max(seed, catchupFloorMs);
+                            }
                             cursorRepository.set(key, seed);
                             seededKeys.add(key);
                             seeded++;
@@ -273,6 +307,7 @@ public class IncrementalSyncService {
             // 2) 算缺口：缺口不足一根 K 线的组合不提交（避免为几秒的空档白建一个作业）
             Map<String, Group> groups = new LinkedHashMap<>();
             int tooNarrow = 0;
+            int caughtUp = 0;
             for (String barCode : bars) {
                 Bar bar = barByCode.get(barCode);
                 for (String klineType : klineTypes) {
@@ -284,6 +319,15 @@ public class IncrementalSyncService {
                         Long cursor = cursors.get(key);
                         if (cursor == null) {
                             continue;
+                        }
+                        if (tracked.contains(instId) && cursor < catchupFloorMs) {
+                            // 关注币种的积压太久（例如刚被机器人/持仓纳入）：跳过陈旧区间，
+                            // 把水位直接提到 now-catchup，本轮就只补最近这一小段。
+                            // 注意这里不能 continue：继续跳会让水位永远追着 now 跑，一个缺口都补不上。
+                            cursorRepository.set(key, catchupFloorMs);
+                            cursor = catchupFloorMs;
+                            cursors.put(key, cursor);
+                            caughtUp++;
                         }
                         if (endMs - cursor < bar.intervalMs()) {
                             tooNarrow++;
@@ -327,6 +371,7 @@ public class IncrementalSyncService {
                     + " 条游标" + (cursorAdvanced > 0 ? "，本轮对账推进 " + cursorAdvanced + " 个游标" : "")
                     + (reconcile.dropped() > 0 ? "，丢弃 " + reconcile.dropped() + " 个失败/失联作业登记（下轮重提）" : "")
                     + (tooNarrow > 0 ? "，" + tooNarrow + " 个组合缺口不足一根已跳过" : "")
+                    + (caughtUp > 0 ? "，" + caughtUp + " 个关注币种组合积压过久已跳到最近 " + (trackedCatchupMs / 60_000L) + " 分钟" : "")
                     + (conflicts.isEmpty() ? "" : "，" + String.join(",", conflicts) + " 已有未完成任务")
                     + pendingNote();
             lastNote = note;
@@ -419,23 +464,93 @@ public class IncrementalSyncService {
         return count == 0 ? "" : "，" + count + " 个作业待完成后推进水位";
     }
 
+    /** 一轮的品种选择结果：要补的 instId + 其中属于「有持仓/机器人」的关注集合。 */
+    private record Selection(List<String> instIds, Set<String> tracked) {
+    }
+
     /**
      * 选增量集合：优先 24h USD 成交额 top-N（BTC/ETH 这类主力币种天然排在前面），
      * 行情拉不到或全不可用时退回字母序（旧选择方式），保证整轮同步不因行情接口抖动而中断。
+     *
+     * <p>**无论排名是否成功，都会把关注币种（有影子持仓或活跃马丁机器人的合约）并入集合。**
+     * 排名只决定「顺便盯哪些主力币」，关注币种是「必须盯」的：漏了它们，健康度里所有依赖
+     * 1m K 线的规则（价格陈旧、强平距离概率、保证金侵蚀）都会永久 UNKNOWN，等于没在监控。</p>
      */
-    private List<String> selectInstIds() {
+    private Selection selectInstIds() {
+        Set<String> tracked = trackedInstIds();
+        Set<String> ordered = new LinkedHashSet<>(tracked);
         try {
             List<String> ranked = topVolumeSelector.select(maxInstIds);
             if (!ranked.isEmpty()) {
+                ordered.addAll(ranked);
                 log.info("incremental inst selection: top {} by 24h usd volume: {}", ranked.size(),
                         String.join(",", ranked));
-                return ranked;
+                logTracked(tracked, ranked);
+                return new Selection(List.copyOf(ordered), tracked);
             }
             log.warn("incremental 24h volume selection returned nothing, falling back to alphabetical");
         } catch (RuntimeException ex) {
             log.warn("incremental 24h volume selection failed, falling back to alphabetical: {}", ex.toString());
         }
-        return instrumentRepository.findInstIds(InstType.SWAP.code(), null, maxInstIds);
+        ordered.addAll(instrumentRepository.findInstIds(InstType.SWAP.code(), null, maxInstIds));
+        logTracked(tracked, null);
+        return new Selection(List.copyOf(ordered), tracked);
+    }
+
+    /**
+     * 关注币种：有影子持仓或活跃马丁机器人的合约。
+     *
+     * <p>接口约定实现方不抛异常，这里仍然兜一层：天气类接口抖动不该让整轮增量补数据停摆，
+     * 漏一轮排名可以接受，漏一轮持仓币的行情会在健康度里变成 UNKNOWN。</p>
+     */
+    private Set<String> trackedInstIds() {
+        if (healthTargetSources.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (HealthTargetSource source : healthTargetSources) {
+            if (source == null) {
+                continue;
+            }
+            try {
+                List<String> ids = source.healthTargetInstIds();
+                if (ids == null) {
+                    continue;
+                }
+                for (String instId : ids) {
+                    if (instId != null && !instId.isBlank()) {
+                        out.add(instId);
+                    }
+                }
+            } catch (RuntimeException ex) {
+                log.warn("读取关注币种来源 {} 失败（本轮增量集合可能缺少持仓币）：{}",
+                        source.getClass().getSimpleName(), ex.toString());
+            }
+        }
+        return out;
+    }
+
+    /** 关注币种里有多少个不在排名集合内（这些就是原来会漏掉的持仓币），用一行日志留证据。 */
+    private void logTracked(Set<String> tracked, List<String> ranked) {
+        if (tracked.isEmpty()) {
+            return;
+        }
+        if (ranked == null || ranked.isEmpty()) {
+            log.info("incremental inst selection: {} tracked (position/bot) instIds added: {}", tracked.size(),
+                    String.join(",", tracked));
+            return;
+        }
+        List<String> extra = new ArrayList<>();
+        Set<String> rankedSet = new LinkedHashSet<>(ranked);
+        for (String instId : tracked) {
+            if (!rankedSet.contains(instId)) {
+                extra.add(instId);
+            }
+        }
+        if (!extra.isEmpty()) {
+            log.info("incremental inst selection: {} tracked instIds not in volume top-{} were added: {}",
+                    extra.size(), ranked.size(), String.join(",", extra));
+        }
     }
 
     private int runningKlineJobs() {

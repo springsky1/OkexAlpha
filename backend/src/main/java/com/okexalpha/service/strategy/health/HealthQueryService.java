@@ -179,7 +179,9 @@ public class HealthQueryService {
         } else if (objectKind != null && !objectKind.isBlank() && objectId != null && !objectId.isBlank()) {
             rows = verdictRepository.recent(objectKind, objectId, cap);
         } else {
-            rows = verdictRepository.pendingOutcome(cap);
+            // 无过滤时给「最近发生了什么」。不能用 pendingOutcome：那是回填任务的待办队列
+            // （只含已过 24h 未回填的行），拿它当默认视图会让流水页在数据正常时永远空白。
+            rows = verdictRepository.recentAll(cap);
         }
         List<Map<String, Object>> out = new ArrayList<>();
         for (HealthVerdictRow row : rows) {

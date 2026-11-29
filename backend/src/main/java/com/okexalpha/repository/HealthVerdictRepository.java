@@ -115,6 +115,19 @@ public class HealthVerdictRepository {
     }
 
     /**
+     * 全表最近若干条（判定流水页的默认视图）。
+     *
+     * <p>与 pendingOutcome 的区别是语义完全不同：那个返回「已过观察窗但还没回填」的队列，给回填任务消费；
+     * 这里返回「最近发生了什么」，供人看。两者混用会让页面在数据正常时显示空白——只有回填积压时才有内容，
+     * 正是最不该看流水的时候。</p>
+     */
+    public List<HealthVerdictRow> recentAll(int limit) {
+        return jdbcTemplate.query(
+                "SELECT " + COLUMNS + " FROM okx_health_verdict ORDER BY checked_at DESC, id DESC LIMIT ?",
+                MAPPER, limit);
+    }
+
+    /**
      * 某规则在窗口内的准确率：返回 [命中数, 已回填数]。
      *
      * <p>用来回答「这条规则到底靠不靠谱」——命中率长期低于两成的规则，要么阈值太松，要么假设错了。</p>
@@ -142,4 +155,3 @@ public class HealthVerdictRepository {
         return n == null ? 0L : n;
     }
 }
-

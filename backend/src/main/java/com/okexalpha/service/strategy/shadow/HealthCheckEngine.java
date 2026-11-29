@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +50,11 @@ public class HealthCheckEngine {
     public static final String LEVEL_WARN = "WARN";
     public static final String LEVEL_FAIL = "FAIL";
 
+    /** 体检明细保留天数：只为回答「最近这轮怎么了」，更早的流水按天清理。 */
+    private static final int HEALTH_RETENTION_DAYS = 7;
+    /** 清理节流：每 6 小时最多一次，不必每轮体检都去扫一遍时间条件。 */
+    private static final long PURGE_INTERVAL_MS = 6L * 3600_000L;
+
     private final ShadowRepository repository;
     private final ShadowEngine shadowEngine;
     private final OkxProperties properties;
@@ -59,6 +65,8 @@ public class HealthCheckEngine {
     private final HealthRunService healthRunService;
 
     private volatile long lastCheckAtMs;
+    /** 上次清理体检明细的时刻（0 表示本进程还没清过）。 */
+    private final AtomicLong lastPurgeAtMs = new AtomicLong(0L);
     private volatile String lastSummary = "尚未运行";
     private int ok;
     private int warn;
@@ -88,7 +96,8 @@ public class HealthCheckEngine {
         this.healthRunService = healthRunService;
     }
 
-    @Scheduled(fixedDelayString = "${okx.strategy.health.interval-ms:60000}", initialDelayString = "30000")
+    @Scheduled(fixedDelayString = "${okx.strategy.health.interval-ms:60000}",
+            initialDelayString = "${okx.strategy.health.initial-delay-ms:60000}")
     public void scheduledCheck() {
         check();
     }
@@ -121,6 +130,7 @@ public class HealthCheckEngine {
         fail = 0;
         int autoExited = 0;
         try {
+            purgeHealthChecksQuietly();
             List<ShadowStrategyRow> strategies = shadowEngine.activeStrategies();
             Map<Long, StrategyParams> paramsById = shadowEngine.strategyParams();
             List<ShadowPositionRow> positions = repository.openPositions();
@@ -321,7 +331,8 @@ public class HealthCheckEngine {
             return;
         }
         try {
-            HealthRunService.RunResult result = healthRunService.run();
+            // 必须复用本轮 batch：门禁用 checked_at = max(checked_at) 对齐，各写各的批次会让 V3 结论被漏读。
+            HealthRunService.RunResult result = healthRunService.run(batch);
             if (result != null) {
                 log.info("health v3 {}", result.summary());
             }
@@ -332,6 +343,31 @@ public class HealthCheckEngine {
 
     /** 兼容旧调用点的无操作形参（计数在 record 内完成）。 */
     private void count(Object ignored) {
+    }
+
+    /**
+     * 按天清理体检明细（保留 {@value #HEALTH_RETENTION_DAYS} 天）。
+     *
+     * <p>不做的话这张表按 60 秒一轮、每轮数百行无限增长，最终连门禁每轮都要跑的
+     * {@code max(checked_at)} 都变慢——一个监控表拖慢它自己监控的链路。</p>
+     */
+    private void purgeHealthChecksQuietly() {
+        long now = System.currentTimeMillis();
+        long last = lastPurgeAtMs.get();
+        if (last != 0L && now - last < PURGE_INTERVAL_MS) {
+            return;
+        }
+        if (!lastPurgeAtMs.compareAndSet(last, now)) {
+            return;
+        }
+        try {
+            long removed = repository.purgeHealthChecks(HEALTH_RETENTION_DAYS);
+            if (removed > 0L) {
+                log.info("health checks purged: {} rows older than {} days", removed, HEALTH_RETENTION_DAYS);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("清理体检明细失败（不影响本轮判定）：{}", ex.toString());
+        }
     }
 
     private Object record(OffsetDateTime batch, String rule, String level, String scope, String instId,

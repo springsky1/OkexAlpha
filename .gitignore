@@ -2,6 +2,7 @@ target/
 .tools/
 .run/
 *.log
+.tmp-*
 logs/
 .idea/
 .vscode/

@@ -32,6 +32,7 @@ import com.okexalpha.repository.BackfillJobRepository;
 import com.okexalpha.repository.InstrumentRepository;
 import com.okexalpha.repository.KlineRepository;
 import com.okexalpha.repository.SyncCursorRepository;
+import com.okexalpha.strategy.health.HealthTargetSource;
 
 /**
  * IncrementalSyncService：播种 / 缺口提交 / 水位推进 / RUNNING 跳过 / 开关关闭。
@@ -47,6 +48,8 @@ class IncrementalSyncServiceTest {
     private static final long LAG = 60_000L;
     private static final String INST = "BTC-USDT-SWAP";
     private static final String KEY = "kline|CANDLE|" + INST + "|1m";
+    private static final String HELD = "SOL-USDT-SWAP";
+    private static final String HELD_KEY = "kline|CANDLE|" + HELD + "|1m";
 
     private BackfillService backfillService;
     private BackfillJobRepository jobRepository;
@@ -472,6 +475,83 @@ class IncrementalSyncServiceTest {
 
     private static BackfillJobRow job(long id) {
         return jobWithStatus(id, JobStatus.RUNNING);
+    }
+
+    @Test
+    @DisplayName("持仓/机器人币种无条件并入增量集合：排名里没有它也要补（否则健康度永远 UNKNOWN）")
+    void trackedInstIdsAreAddedEvenWhenRankingSucceeds() {
+        when(topVolumeSelector.select(20)).thenReturn(List.of(INST));
+        HealthTargetSource source = mock(HealthTargetSource.class);
+        when(source.healthTargetInstIds()).thenReturn(List.of(HELD));
+
+        IncrementalSyncService service = new IncrementalSyncService(backfillService, jobRepository,
+                cursorRepository, instrumentRepository, klineRepository, topVolumeSelector, true, 300_000L, LOOKBACK,
+                SEED_MAX_AGE, LAG, "1m", "CANDLE", 20, List.of(source),
+                IncrementalSyncService.DEFAULT_TRACKED_CATCHUP_MS, () -> NOW);
+        IncrementalSyncService.RunResult result = service.runOnce();
+
+        assertThat(result.seeded()).isEqualTo(2);
+        assertThat(cursors).containsKey(KEY);
+        assertThat(cursors).containsKey(HELD_KEY);
+        // 排名成功时不走字母序
+        verify(instrumentRepository, never()).findInstIds(any(), any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("排名失败退回字母序时，关注币种同样并入")
+    void trackedInstIdsSurviveAlphabeticalFallback() {
+        when(topVolumeSelector.select(anyInt())).thenThrow(new IllegalStateException("tickers down"));
+        HealthTargetSource source = mock(HealthTargetSource.class);
+        when(source.healthTargetInstIds()).thenReturn(List.of(HELD));
+
+        IncrementalSyncService service = new IncrementalSyncService(backfillService, jobRepository,
+                cursorRepository, instrumentRepository, klineRepository, topVolumeSelector, true, 300_000L, LOOKBACK,
+                SEED_MAX_AGE, LAG, "1m", "CANDLE", 20, List.of(source),
+                IncrementalSyncService.DEFAULT_TRACKED_CATCHUP_MS, () -> NOW);
+        IncrementalSyncService.RunResult result = service.runOnce();
+
+        assertThat(result.seeded()).isEqualTo(2);
+        assertThat(cursors).containsKey(KEY);
+        assertThat(cursors).containsKey(HELD_KEY);
+    }
+
+    @Test
+    @DisplayName("关注币种来源抛异常：只降级少补几个币，整轮同步照常跑")
+    void trackedSourceFailureDoesNotAbortRound() {
+        HealthTargetSource broken = mock(HealthTargetSource.class);
+        when(broken.healthTargetInstIds()).thenThrow(new IllegalStateException("ledger down"));
+
+        IncrementalSyncService service = new IncrementalSyncService(backfillService, jobRepository,
+                cursorRepository, instrumentRepository, klineRepository, topVolumeSelector, true, 300_000L, LOOKBACK,
+                SEED_MAX_AGE, LAG, "1m", "CANDLE", 20, List.of(broken),
+                IncrementalSyncService.DEFAULT_TRACKED_CATCHUP_MS, () -> NOW);
+        IncrementalSyncService.RunResult result = service.runOnce();
+
+        assertThat(result.seeded()).isEqualTo(1);
+        assertThat(cursors).containsKey(KEY);
+    }
+
+    @Test
+    @DisplayName("关注币种积压过久：水位跳到 now-catchup，只提交最近这一小段（不追平整段历史）")
+    void staleTrackedCursorIsSkippedForward() {
+        long end = NOW - LAG;
+        cursors.put(KEY, end); // 主力币刚好补到 end，无缺口
+        cursors.put(HELD_KEY, NOW - 22 * 3_600_000L); // 持仓币积压 22 小时
+        HealthTargetSource source = mock(HealthTargetSource.class);
+        when(source.healthTargetInstIds()).thenReturn(List.of(HELD));
+        when(backfillService.submitKlines(any())).thenReturn(new BackfillService.JobSubmission(51L, 1));
+
+        IncrementalSyncService service = new IncrementalSyncService(backfillService, jobRepository,
+                cursorRepository, instrumentRepository, klineRepository, topVolumeSelector, true, 300_000L, LOOKBACK,
+                SEED_MAX_AGE, LAG, "1m", "CANDLE", 20, List.of(source), 900_000L, () -> NOW);
+        IncrementalSyncService.RunResult result = service.runOnce();
+
+        assertThat(cursors).containsEntry(HELD_KEY, NOW - 900_000L);
+        assertThat(result.note()).contains("跳到最近");
+        // 积压的 22 小时不补，只补最近 15 分钟：作业起点必须贴着 catchup 水位，而不是 22 小时前
+        ArgumentCaptor<KlineBackfillRequest> captor = ArgumentCaptor.forClass(KlineBackfillRequest.class);
+        verify(backfillService).submitKlines(captor.capture());
+        assertThat(captor.getValue().startMs()).isEqualTo(NOW - 900_000L + 1);
     }
 
     private static BackfillJobRow jobWithStatus(long id, JobStatus status) {

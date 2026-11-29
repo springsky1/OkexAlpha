@@ -421,10 +421,22 @@ CREATE TABLE IF NOT EXISTS okx_health_check (
     object_kind        text,
     object_id          text,
     k_value            double precision,
+    p_value            double precision,
     blocking           boolean NOT NULL DEFAULT false,
     confirmation_count integer NOT NULL DEFAULT 0,
     CONSTRAINT ck_okx_health_level CHECK (level IN ('OK', 'WARN', 'FAIL', 'UNKNOWN'))
 );
+-- 老库（表已存在）走 CREATE TABLE IF NOT EXISTS 不会补列，但下面的索引/约束要用到 V3 新列，
+-- 所以这里显式幂等补列，与 db/migrations/017_health_coin_profile.sql 的第 154-167 行等价。
+ALTER TABLE okx_health_check ADD COLUMN IF NOT EXISTS object_kind text;
+ALTER TABLE okx_health_check ADD COLUMN IF NOT EXISTS object_id text;
+ALTER TABLE okx_health_check ADD COLUMN IF NOT EXISTS k_value double precision;
+ALTER TABLE okx_health_check ADD COLUMN IF NOT EXISTS p_value double precision;
+ALTER TABLE okx_health_check ADD COLUMN IF NOT EXISTS blocking boolean NOT NULL DEFAULT false;
+ALTER TABLE okx_health_check ADD COLUMN IF NOT EXISTS confirmation_count integer NOT NULL DEFAULT 0;
+ALTER TABLE okx_health_check DROP CONSTRAINT IF EXISTS ck_okx_health_level;
+ALTER TABLE okx_health_check
+    ADD CONSTRAINT ck_okx_health_level CHECK (level IN ('OK', 'WARN', 'FAIL', 'UNKNOWN'));
 CREATE INDEX IF NOT EXISTS idx_okx_health_time ON okx_health_check (checked_at DESC);
 CREATE INDEX IF NOT EXISTS idx_okx_health_rule ON okx_health_check (rule, checked_at DESC);
 CREATE INDEX IF NOT EXISTS idx_okx_health_object ON okx_health_check (object_kind, object_id, checked_at DESC);
@@ -434,6 +446,8 @@ COMMENT ON COLUMN okx_health_check.blocking IS
     'true 才允许阻断下单；advisory 级结论 blocking=false，只提示不动交易';
 COMMENT ON COLUMN okx_health_check.k_value IS
     '本条判定用的归一化距离（几倍 sigma），与币种无关，便于复盘阈值';
+COMMENT ON COLUMN okx_health_check.p_value IS
+    'H 小时窗口内被击穿的概率 P = 2*Φ(-k)；没有概率语义的规则留空';
 
 -- 22b. 数据质量快照（每日 00:10 UTC 留档：缺口 C1/C2、合法性 C4、对齐 C5、聚合一致性 C6）
 -- 与 db/migrations/011_daily_martingale.sql 等价：全新库建表在这里，老库靠迁移补齐。
