@@ -381,7 +381,7 @@ onMounted(() => {
         <span class="muted">{{ pfMetaText }}</span>
       </div>
       <div class="chart-wrap shadow-chart"><canvas ref="canvasEl"></canvas></div>
-      <div class="table-wrap" style="margin-top: 12px">
+      <div class="table-wrap u-mt-6">
         <StateBlock v-if="pfLoading && !pfRows.length" kind="loading" text="加载中…" />
         <StateBlock v-else-if="pfFailed && !pfRows.length" kind="error" :text="pfError" />
         <DataTable v-else :cols="pfCols" :rows="pfTableRows" empty-text="暂无数据" />

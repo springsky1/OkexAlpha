@@ -103,7 +103,7 @@ function kvTime(v: unknown): string {
         </div>
       </div>
 
-      <div v-if="run.error" class="alert danger" style="margin-top: 12px">{{ run.error }}</div>
+      <div v-if="run.error" class="alert danger u-mt-6">{{ run.error }}</div>
 
       <details v-if="req" class="bt-req">
         <summary class="hint">

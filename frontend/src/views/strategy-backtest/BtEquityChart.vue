@@ -42,7 +42,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="card-head" style="margin-top: 16px">
+  <div class="card-head u-mt-8">
     <h2>资金曲线</h2>
     <span class="muted">{{ meta }}</span>
   </div>

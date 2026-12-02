@@ -99,23 +99,23 @@ function pickCoin(coinId: number) {
       </div>
 
       <template v-if="metrics">
-        <div v-if="showInSample && inSample" class="kv-grid" style="margin-top: 10px">
+        <div v-if="showInSample && inSample" class="kv-grid u-mt-5">
           <div class="kv"><span class="kv-key">样本内收益</span><span class="kv-val" v-html="btPctCell(inSample.returnPct)"></span></div>
           <div class="kv"><span class="kv-key">样本内回撤</span><span class="kv-val">{{ fmtNum(inSample.maxDrawdownPct) }}%</span></div>
           <div class="kv"><span class="kv-key">样本内交易</span><span class="kv-val">{{ fmtInt(inSample.trades) }}</span></div>
           <div class="kv"><span class="kv-key">样本内 Sharpe</span><span class="kv-val">{{ fmtNum(inSample.sharpe) }}</span></div>
         </div>
-        <div v-if="outOfSample" class="kv-grid" style="margin-top: 10px">
+        <div v-if="outOfSample" class="kv-grid u-mt-5">
           <div class="kv"><span class="kv-key">样本外回撤</span><span class="kv-val">{{ fmtNum(outOfSample.maxDrawdownPct) }}%</span></div>
           <div class="kv"><span class="kv-key">样本外交易</span><span class="kv-val">{{ fmtInt(outOfSample.trades) }}</span></div>
           <div v-if="!isNil(score)" class="kv"><span class="kv-key">score</span><span class="kv-val">{{ fmtNum(score) }}</span></div>
         </div>
-        <p v-if="inSample && !showInSample" class="hint" style="margin-top: 8px">
+        <p v-if="inSample && !showInSample" class="hint u-mt-4">
           接口 metrics.inSample 与整体指标同值（后端未区分样本内外），已省略样本内分组。
         </p>
       </template>
 
-      <div v-if="coin" class="kv-grid" style="margin-top: 10px">
+      <div v-if="coin" class="kv-grid u-mt-5">
         <div class="kv"><span class="kv-key">当前币</span><span class="kv-val mono">{{ coin.instId }}</span></div>
         <div class="kv"><span class="kv-key">币净收益率</span><span class="kv-val" v-html="btPctCell(coin.netPnlPct)"></span></div>
         <div class="kv"><span class="kv-key">币最大回撤</span><span class="kv-val">{{ fmtNum(coin.maxDrawdownPct) }}%</span></div>
@@ -123,7 +123,7 @@ function pickCoin(coinId: number) {
         <div class="kv"><span class="kv-key">币胜率</span><span class="kv-val">{{ winRateText(coin.winRate) }}</span></div>
         <div class="kv"><span class="kv-key">币交易数</span><span class="kv-val">{{ fmtInt(coin.tradeCount) }}</span></div>
       </div>
-      <p v-else class="hint" style="margin-top: 10px">
+      <p v-else class="hint u-mt-5">
         聚合行（segment=ALL）没有资金曲线数据；用下方「查看某个币的资金曲线」选择单个币，或在结果排行里展开「逐币」后点某个币的「看曲线」。
       </p>
 

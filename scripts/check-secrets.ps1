@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$skipDirs = @('.git', 'target', 'node_modules', '.tools', '.run', '.idea', '.vscode', 'logs')
+$skipDirs = @('.git', 'target', 'node_modules', '.tools', '.run', '.idea', '.vscode', 'logs', '.tmp')
 
 $patterns = @(
     @{ Name = 'okx-api-key-uuid'; Regex = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b' },

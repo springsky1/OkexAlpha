@@ -305,18 +305,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 </template>
 
 <style scoped>
-.modal-body .form-grid {
-  margin-bottom: 12px;
-}
-.modal-body .alert {
-  margin-bottom: 12px;
-}
+/* 弹窗内部排版：只负责节奏，外观沿用全局 .modal / .form-grid / .alert */
+.modal-body .form-grid { margin-bottom: var(--space-6); }
+.modal-body .alert { margin-bottom: var(--space-6); }
 .modal-body .chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-3);
 }
-.modal-body .chip input {
-  margin: 0;
-}
+.modal-body .chip input { margin: 0; }
 </style>
+

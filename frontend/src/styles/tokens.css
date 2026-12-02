@@ -1,0 +1,233 @@
+/* ==========================================================================
+   OkexAlpha 设计令牌（Design Tokens）—— 样式的唯一数值来源
+   引入方式：由 styles/global.css 首行 @import 引入，禁止在业务代码里再引入，
+   以免与 global.css 形成重复加载。
+
+   命名约定（三层）：
+     1. 原始值 --c-{色名}-{阶}   例：--c-gray-200，只在本文件里被引用
+     2. 语义值 --color-{角色}-{变体}  例：--color-text-muted，业务代码只用这一层
+     3. 尺寸 --{类别}-{n}       例：--space-4 = 8px，--radius-md = 7px
+   规则：新增样式一律引用语义值；原始值只在语义层出现。
+   ========================================================================== */
+
+:root {
+  /* ---------- 1. 原始色板（Palette）---------- */
+  /* 中性灰：页面底 / 面板 / 描边 / 文本，阶越高越深 */
+  --c-gray-25: #fafbfd;
+  --c-gray-50: #f4f6f9;
+  --c-gray-75: #f7f9fc;
+  --c-gray-100: #f0f2f6;
+  --c-gray-120: #eef1f6;
+  --c-gray-150: #e9edf3;
+  --c-gray-200: #e4e8ef;
+  --c-gray-250: #dde3ec;
+  --c-gray-300: #cfd6e2;
+  --c-gray-400: #98a2b3;
+  --c-gray-500: #7b8698;
+  --c-gray-600: #5b6879; /* 旧文字辅助色已退役，改用此值满足 WCAG AA */
+  --c-gray-650: #46536a;
+  --c-gray-900: #1e2733;
+  /* 冷灰（标签底/描边，略带蓝调） */
+  --c-slate-50: #eef2f8;
+  --c-slate-200: #e2e8f2;
+  --c-slate-600: #4a5a72;
+  /* 深色侧边栏 / 代码块 / toast 背景 */
+  --c-navy-700: #2a1620;
+  --c-navy-800: #16243a;
+  --c-navy-900: #0f1a2b;
+  /* 品牌蓝 */
+  --c-blue-50: #eaf1fe;
+  --c-blue-100: #eef4ff;
+  --c-blue-200: #c7dbfb;
+  --c-blue-300: #cbdcf8;
+  --c-blue-400: #3b82f6;
+  --c-blue-500: #2f6fed;
+  --c-blue-600: #2f6fd0;
+  --c-blue-700: #1f56c4;
+  --c-blue-800: #1d4ed8;
+  /* 涨 / 成功 */
+  --c-green-50: #e8f7ef;
+  --c-green-200: #b9e3ca;
+  --c-green-500: #12a45c;
+  --c-green-700: #0d7a45;
+  /* 跌 / 危险 */
+  --c-red-50: #fdecec;
+  --c-red-200: #f3c3c3;
+  --c-red-300: #f0c9c9;
+  --c-red-500: #e0533c;
+  --c-red-600: #d64545;
+  --c-red-700: #a72c2c;
+  /* 警告（琥珀） */
+  --c-amber-50: #fdf6e3;
+  --c-amber-100: #fff8e6;
+  --c-amber-300: #f0dcae;
+  --c-amber-500: #b7791f;
+  --c-amber-700: #8a6415;
+  /* 提示蓝（toast 左边框） */
+  --c-sky-400: #58a6ff;
+  /* 纯白 / 纯黑 */
+  --c-white: #ffffff;
+  --c-black: #000000;
+
+  /* ---------- 2. 语义色（业务代码只用这一层）---------- */
+  /* 2.1 底色与面板 */
+  --color-bg-page: var(--c-gray-50);
+  --color-bg-panel: var(--c-white);
+  --color-bg-panel-alt: var(--c-gray-25);
+  --color-bg-subtle: var(--c-gray-75);      /* 表头、次级条带 */
+  --color-bg-hover: #f8fafd;                /* 表格行 hover */
+  --color-bg-sunken: #eceff4;               /* tab 槽底 */
+  --color-bg-track: var(--c-gray-150);      /* 进度条轨道 */
+  --color-bg-disabled: #f2f4f7;
+  --color-bg-code: var(--c-gray-120);       /* 行内 code / 中性徽标底 */
+  --color-bg-detail: #fbfcfe;               /* 表格展开区底色 */
+  /* 2.2 描边 */
+  --color-border: var(--c-gray-200);
+  --color-border-strong: var(--c-gray-300);
+  --color-border-subtle: var(--c-gray-100); /* 表格行分隔线 */
+  --color-border-control: var(--c-gray-300);/* 输入框描边 */
+  /* 2.3 文本：修正后全部满足 WCAG AA 4.5:1（白底/页底/表头底三种背景） */
+  --color-text: var(--c-gray-900);
+  --color-text-soft: var(--c-gray-650);
+  --color-text-muted: var(--c-gray-600);    /* 4.03:1 -> 5.24:1 */
+  --color-text-disabled: var(--c-gray-500); /* 2.34:1 -> 3.34:1（禁用态可豁免，仅作改善） */
+  --color-text-on-brand: var(--c-white);
+  /* 2.4 品牌 */
+  --color-brand: var(--c-blue-500);
+  --color-brand-hover: var(--c-blue-700);
+  --color-brand-ink: var(--c-blue-700);     /* 品牌色文本，白底 6.59:1 */
+  --color-brand-soft: var(--c-blue-50);
+  --gradient-brand: linear-gradient(135deg, var(--c-blue-400), var(--c-blue-800));
+  --color-focus-ring: var(--c-blue-500);
+  --color-focus-ring-soft: rgba(47, 111, 237, 0.14);
+  /* 2.5 状态：每态固定 前景 / 背景 / 描边 三件套 */
+  --color-state-ok-fg: var(--c-green-700);
+  --color-state-ok-bg: var(--c-green-50);
+  --color-state-ok-border: var(--c-green-200);
+  --color-state-warn-fg: var(--c-amber-700);
+  --color-state-warn-bg: var(--c-amber-50);
+  --color-state-warn-border: var(--c-amber-300);
+  --color-state-danger-fg: var(--c-red-700);
+  --color-state-danger-bg: var(--c-red-50);
+  --color-state-danger-border: var(--c-red-200);
+  --color-state-info-fg: var(--c-blue-700);
+  --color-state-info-bg: var(--c-blue-100);
+  --color-state-info-border: var(--c-blue-300);
+  --color-state-neutral-fg: #5f6b7d;        /* 3.29:1 -> 4.83:1 */
+  --color-state-neutral-bg: #f1f2f5;
+  --color-state-neutral-border: #e2e5eb;
+  /* 2.6 行情语义（涨跌，K 线图与表格共用） */
+  --color-up: var(--c-green-500);
+  --color-down: var(--c-red-500);
+  --color-danger: var(--c-red-600);         /* 仅用于 14px 粗体以上的文本/图标 */
+  --color-warn: var(--c-amber-500);
+  --color-overlay: rgba(15, 26, 43, 0.48);
+  /* 2.7 深色区域（侧边栏 / toast / 代码块） */
+  --color-sidebar-bg: var(--c-navy-900);
+  --color-sidebar-bg-2: var(--c-navy-800);
+  --color-sidebar-text: #b9c4d4;
+  --color-sidebar-text-dim: #7d8b9f;
+  --color-sidebar-text-strong: #d7dee9;
+  --color-sidebar-active: var(--c-blue-500);
+  --color-toast-bg: var(--c-navy-800);
+  --color-toast-text: #eef3fb;
+  --color-toast-err-bg: var(--c-navy-700);
+  --color-toast-info: var(--c-sky-400);
+  --color-json-bg: var(--c-navy-900);
+  --color-json-fg: #d6e2f5;
+  /* 2.8 标签与指示点 */
+  --color-tag-bg: var(--c-slate-50);
+  --color-tag-fg: var(--c-slate-600);
+  --color-tag-border: var(--c-slate-200);
+  --color-dot-idle: var(--c-gray-400);
+
+  /* ---------- 3. 间距（4px 基准 + 2px 细调）---------- */
+  --space-0: 0;
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 10px;
+  --space-6: 12px;
+  --space-7: 14px;
+  --space-8: 16px;
+  --space-9: 18px;
+  --space-10: 20px;
+  --space-12: 24px;
+  --space-14: 32px;
+  --space-16: 40px;
+
+  /* ---------- 4. 字体 ---------- */
+  --font-family-base: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  --font-family-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace;
+  /* 字号梯度：覆盖工程中实际出现的每一档，先 1:1 落地保证零视觉回归 */
+  --font-size-3xs: 10px;      /* 极小角标 */
+  --font-size-2xs: 10.5px;    /* 徽标、硬折行提示 */
+  --font-size-xs: 11px;       /* 侧栏脚注 */
+  --font-size-xs-plus: 11.5px;/* 辅助说明 .hint/.muted */
+  --font-size-sm: 12px;       /* 表格单元格、标签 */
+  --font-size-sm-plus: 12.5px;/* 表单标签、正文次要 */
+  --font-size-md: 13px;       /* 按钮、控件、正文 */
+  --font-size-md-plus: 13.5px;/* 顶栏标题 */
+  --font-size-base: 14px;     /* 卡片标题 */
+  --font-size-lg: 15px;       /* 页面小标题 */
+  --font-size-xl: 16px;       /* 页面标题 */
+  --font-size-2xl: 18px;      /* 强调数值 */
+  --font-size-3xl: 20px;      /* 统计数字 */
+  --font-size-4xl: 22px;      /* 大号数值 */
+  --font-size-5xl: 24px;      /* 首屏数字 */
+  --font-size-6xl: 34px;      /* 门禁大字 */
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 650;
+  --line-height-tight: 1.35;
+  --line-height-base: 1.55;
+  --line-height-relaxed: 1.65;
+  --letter-spacing-tight: 0.2px;
+
+  /* ---------- 5. 圆角 ---------- */
+  --radius-none: 0;
+  --radius-xs: 4px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-pill: 999px;
+  --radius-circle: 50%;
+
+  /* ---------- 6. 阴影 ---------- */
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --shadow-md: 0 4px 16px rgba(16, 24, 40, 0.10);
+  --shadow-lg: 0 12px 40px rgba(16, 24, 40, 0.18);
+  --shadow-focus: 0 0 0 3px var(--color-focus-ring-soft);
+
+  /* ---------- 7. 层级（z-index）---------- */
+  --z-sticky: 1;
+  --z-raised: 20;
+  --z-popover: 40;
+  --z-toast: 90;
+  --z-modal: 100;
+
+  /* ---------- 8. 动效 ---------- */
+  --dur-fast: 0.15s;
+  --dur-base: 0.2s;
+  --ease-standard: ease;
+  --ease-out: ease-out;
+
+  /* ---------- 9. 断点（媒体查询里不支持 var()，此处只作约定与查阅）---------- */
+  --bp-sm: 640px;   /* 移动端竖屏 */
+  --bp-md: 860px;   /* 侧栏折叠 / 卡片单列 */
+  --bp-lg: 900px;   /* 顶栏换行 */
+  --bp-xl: 1200px;  /* 宽屏表格 */
+}
+
+/* 系统级降级：尊重「减少动态效果」偏好 */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0.01ms;
+    --dur-base: 0.01ms;
+  }
+}

@@ -21,7 +21,7 @@ const meta = computed(() => {
 </script>
 
 <template>
-  <div class="card-head" style="margin-top: 16px">
+  <div class="card-head u-mt-8">
     <h2>逐笔成交</h2>
     <span class="muted">{{ meta }}</span>
   </div>

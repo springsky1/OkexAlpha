@@ -259,40 +259,42 @@ onUnmounted(stopPolling)
 </template>
 
 <style scoped>
-.ap-card { margin-bottom: 16px; }
+/* 自动跟单卡片：布局与间距走令牌，外观沿用全局 .card/.chip/.btn */
+.ap-card { margin-bottom: var(--space-8); }
 .ap-order {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-4);
 }
 .ap-order select { min-width: 150px; }
 .ap-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  margin-top: 14px;
+  gap: var(--space-5);
+  margin-top: var(--space-7);
 }
-.ap-status { margin-top: 14px; }
+.ap-status { margin-top: var(--space-7); }
 .ap-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
+  gap: var(--space-4);
+  font-size: var(--font-size-md);
 }
 .ap-detail {
-  margin: 6px 0 0;
-  padding-left: 18px;
-  font-size: 12.5px;
+  margin: var(--space-3) 0 0;
+  padding-left: var(--space-9);
+  font-size: var(--font-size-sm-plus);
   color: var(--text-soft);
   line-height: 1.7;
 }
-.ap-runs { margin-top: 16px; }
+.ap-runs { margin-top: var(--space-8); }
 .ap-runs-head {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: var(--space-4);
+  margin-bottom: var(--space-3);
 }
 </style>
+

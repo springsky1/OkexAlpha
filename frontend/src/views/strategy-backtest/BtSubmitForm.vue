@@ -205,30 +205,31 @@ function ph(meta: BtRangeDimMeta, index: number): string {
         <button class="btn btn-primary" type="submit" :disabled="busy" :aria-busy="busy ? 'true' : 'false'">创建回测</button>
       </div>
     </div>
-    <p class="hint" style="margin-top: 8px">
+    <p class="hint u-mt-4">
       窗口最短 7 天；起止时间留空 = 结束于 now、开始于 now-90 天。已有 PENDING/RUNNING 批次时提交返回 409。
     </p>
   </form>
 </template>
 
 <style scoped>
-/* 参数范围区块：复用全局 .chip/.hint/.field 风格，只补布局 */
+/* 参数范围区块：复用全局 .chip/.hint/.field 风格，只补布局。
+   间距/字号走 tokens.css 令牌；5px 7px 这类不在刻度上的输入内边距保持原值（见文档待确认项）。 */
 .range-block {
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: var(--space-7);
+  padding-top: var(--space-6);
   border-top: 1px dashed var(--border);
 }
 
 .range-head {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: var(--space-4);
   flex-wrap: wrap;
 }
 
 .range-head h3 {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-size-md);
   font-weight: 600;
   color: var(--text-soft);
 }
@@ -236,16 +237,14 @@ function ph(meta: BtRangeDimMeta, index: number): string {
 .range-bot {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-4);
   flex-wrap: wrap;
-  margin: 8px 0 4px;
-  font-size: 12.5px;
+  margin: var(--space-4) 0 var(--space-2);
+  font-size: var(--font-size-sm-plus);
   color: var(--text-soft);
 }
 
-.range-bot select {
-  min-width: 150px;
-}
+.range-bot select { min-width: 150px; }
 
 .range-bot .hint {
   flex: 1 1 260px;
@@ -255,9 +254,9 @@ function ph(meta: BtRangeDimMeta, index: number): string {
 .range-presets {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-4);
   flex-wrap: wrap;
-  margin: 8px 0 10px;
+  margin: var(--space-4) 0 var(--space-5);
 }
 
 .chip.is-active {
@@ -270,18 +269,18 @@ function ph(meta: BtRangeDimMeta, index: number): string {
 .range-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px 14px;
+  gap: var(--space-5) var(--space-7);
 }
 
 .range-dim {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--space-2);
   min-width: 0;
 }
 
 .range-dim > label {
-  font-size: 12.5px;
+  font-size: var(--font-size-sm-plus);
   color: var(--text-soft);
   font-weight: 500;
 }
@@ -289,27 +288,27 @@ function ph(meta: BtRangeDimMeta, index: number): string {
 .range-inputs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: var(--space-3);
 }
 
 .range-inputs input {
   padding: 5px 7px;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
 }
 
 .range-sides {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-6);
   flex-wrap: wrap;
-  margin-top: 10px;
+  margin-top: var(--space-5);
 }
 
 .range-side {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 12.5px;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm-plus);
   color: var(--text-soft);
   cursor: pointer;
 }
@@ -320,12 +319,17 @@ function ph(meta: BtRangeDimMeta, index: number): string {
 }
 
 .range-estimate {
-  margin: 8px 0 0;
-  font-size: 11.5px;
+  margin: var(--space-4) 0 0;
+  font-size: var(--font-size-xs-plus);
   color: var(--muted);
 }
 
-.range-estimate.is-over {
-  color: var(--danger, #d9534f);
+.range-estimate.is-over { color: var(--danger); }
+
+/* 断点 --bp-sm = 640px：三列区间输入改单列，避免控件被压到不可用宽度 */
+@media (max-width: 640px) {
+  .range-inputs { grid-template-columns: 1fr; }
+  .range-bot select { min-width: 0; width: 100%; }
 }
 </style>
+
