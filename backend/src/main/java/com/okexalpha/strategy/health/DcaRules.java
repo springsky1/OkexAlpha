@@ -71,7 +71,9 @@ public final class DcaRules {
             return RuleResult.unknown(id, kind, ctx.algoId(), "缺少层位计划，无法判断止损是否有效", Map.of());
         }
         if (!(ctx.plan().slPct() > 0d)) {
-            return RuleResult.ok(id, kind, ctx.algoId(), "该机器人未设止损，强平是唯一出口（策略如此配置）",
+            // 没有止损就谈不上「止损失效」，不能报不一致；但也不能报 OK——裸仓的风险边界只剩强平。
+            return RuleResult.of(id, kind, ctx.algoId(), HealthLevel.WATCH, ctx.dataQuality(), Double.NaN,
+                    Double.NaN, "该机器人未设止损，强平价是唯一的风险边界",
                     RuleResult.map("slPct", ctx.plan().slPct()));
         }
         StressEngine.Result stress = StressEngine.stress(ctx.plan(), ctx.mmrLookup());
@@ -197,7 +199,11 @@ public final class DcaRules {
             return RuleResult.unknown(id, kind, ctx.algoId(), "缺少层位计划，无法做生存推演", Map.of());
         }
         StressEngine.Result stress = StressEngine.stress(ctx.plan(), ctx.mmrLookup());
-        if (!stress.usable() || !Double.isFinite(stress.breakMovePct())) {
+        if (!stress.usable()) {
+            // 算不出来 ≠ 不会爆。算不出来只能 UNKNOWN，否则「采集失败」会被读成「很安全」。
+            return RuleResult.unknown(id, kind, ctx.algoId(), "层位计划不可用，无法推演强平距离", Map.of());
+        }
+        if (!Double.isFinite(stress.breakMovePct())) {
             return RuleResult.ok(id, kind, ctx.algoId(), "继续逆行到腰斩都触发不了强平",
                     RuleResult.map("breakMovePct", stress.breakMovePct()));
         }

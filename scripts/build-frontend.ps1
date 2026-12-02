@@ -37,24 +37,42 @@ if (-not (Test-Path (Join-Path $frontendDir 'package.json'))) {
 $env:Path = "$nodeDir;$env:Path"
 Write-Host '[1/4] toolchain node' (& node --version)
 
+# Keep the npm cache inside the repo. npm itself runs on node, and node processes
+# confined to the workspace cannot write %LOCALAPPDATA%; with the default cache the
+# install dies with EPERM: operation not permitted, open ...\npm-cache\_logs\...
+$npmCache = Join-Path $root '.tmp\npm-cache'
+if (-not (Test-Path $npmCache)) { New-Item -ItemType Directory -Path $npmCache -Force | Out-Null }
+
+$viteEntry = Join-Path $frontendDir 'node_modules\vite\bin\vite.js'
+
 Push-Location $frontendDir
 try {
     $lockFile = Join-Path $frontendDir 'package-lock.json'
     if (-not $SkipInstall) {
         if (Test-Path $lockFile) {
             Write-Host '[2/4] npm ci'
-            & npm ci --no-audit --no-fund
+            & npm ci --no-audit --no-fund --cache $npmCache
         } else {
             Write-Host '[2/4] npm install'
-            & npm install --no-audit --no-fund
+            & npm install --no-audit --no-fund --cache $npmCache
         }
         if ($LASTEXITCODE -ne 0) { throw ('dependency install failed with exit code ' + $LASTEXITCODE) }
     } else {
         Write-Host '[2/4] dependency install skipped'
     }
 
+    # node_modules can exist yet be a half-materialized pnpm layout with an empty
+    # .bin, which surfaces as "''vite'' is not recognized". Say so plainly instead of
+    # leaking that error.
+    if (-not (Test-Path $viteEntry)) {
+        throw ('vite is missing from frontend\node_modules - the dependency tree is incomplete. ' +
+               'Re-run this script without -SkipInstall.')
+    }
+
+    # Call vite through node rather than "npm run build" + the .bin shims, so the
+    # build does not depend on .bin being populated or on PATH.
     Write-Host '[3/4] vite build'
-    & npm run build
+    & node $viteEntry build
     if ($LASTEXITCODE -ne 0) { throw ('vite build failed with exit code ' + $LASTEXITCODE) }
 } finally {
     Pop-Location

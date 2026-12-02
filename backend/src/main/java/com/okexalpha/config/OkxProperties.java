@@ -77,7 +77,8 @@ public record OkxProperties(
      *
      * @param enabled 总开关；false 时不注册影子引擎与健康度调度
      */
-    public record Strategy(boolean enabled, Shadow shadow, Health health, Backtest backtest, Trading trading) {
+    public record Strategy(boolean enabled, Shadow shadow, Health health, Backtest backtest, Trading trading,
+            Screener screener) {
 
         /** @param tickIntervalMs 影子引擎每轮间隔（默认 5s） */
         public record Shadow(long tickIntervalMs) {
@@ -149,6 +150,41 @@ public record OkxProperties(
             public record DailyBatch(boolean enabled, String cron) {
             }
         }
+
+        /**
+         * 独立「筛选 → 开单」模块（StrategyScreener）配置。
+         *
+         * <p>与 AutopilotService 的自动策略互不影响：这里只负责周期性地把全市场 USDT 永续过一遍硬过滤、
+         * 打分排名，再对排名前列且当前没有持仓的标的开一张影子单。默认关闭。</p>
+         *
+         * @param enabled      总开关；false 时不跑定时筛选
+         * @param intervalMs   两轮筛选之间的间隔（默认 5 分钟：1H K 线窗口一天只变 24 次，更密没有信息增益）
+         * @param topN         每轮参与开单的前 N 名
+         * @param maxPositions 影子账本总名额上限（与 okx.strategy.trading.max-shadow-positions 取小）
+         * @param capitalUsd   单笔分配的保证金（默认 100；实际下单仍受 okx_min_order 最小张数约束）
+         * @param entryRule    进场规则：ALWAYS_IN / BREAKOUT / EMA_CROSS；v1 只实现 ALWAYS_IN
+         * @param ttlMs        信号有效期；超时未采纳即置 EXPIRED
+         * @param weights       打分权重（见 {@link Weights}）
+         */
+        public record Screener(boolean enabled, long intervalMs, int topN, int maxPositions, double capitalUsd,
+                String entryRule, long ttlMs, Weights weights) {
+
+            /**
+             * 打分权重，五项都作用在「分位」上而不是原始值上。
+             *
+             * <p>分位域里 0.5 是中位数、1 是最大；正向因子（成交额、波动）直接加权，
+             * 负向因子（点差、离场冲击、逆向反弹）在 yml 里写成负数，这样总分 =
+             * sum(weight * pctl)，越大越好，不需要在代码里再区分方向。</p>
+             *
+             * @param turnover   24h 成交额分位（正向，默认 0.35）
+             * @param spread     中位点差分位（负向，默认 -0.20）
+             * @param exitImpact 离场冲击分位（负向，默认 -0.20）
+             * @param sigma      1h 波动分位（正向，默认 0.15）
+             * @param bounce     30d 最大逆向反弹分位（负向，默认 -0.10）
+             */
+            public record Weights(double turnover, double spread, double exitImpact, double sigma, double bounce) {
+            }
+        }
     }
 
     /** 单测/工具用默认配置。 */
@@ -167,6 +203,8 @@ public record OkxProperties(
                         new Strategy.Health(60000L, true, 20, 60, "FULL", 4d, 1_800_000L),
                         new Strategy.Backtest(2, 400, 0, 6.3d),
                         new Strategy.Trading(false, "SHADOW", null, null, null, 0.0005d, 0.0002d, 2d, 50, 50, 0d,
-                                500d, false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *"))));
+                                500d, false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *")),
+                        new Strategy.Screener(false, 300_000L, 10, 10, 100d, "ALWAYS_IN", 900_000L,
+                                new Strategy.Screener.Weights(0.35d, -0.20d, -0.20d, 0.15d, -0.10d))));
     }
 }

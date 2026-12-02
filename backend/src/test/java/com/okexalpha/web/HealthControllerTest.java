@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 
 import com.okexalpha.service.strategy.health.HealthQueryService;
 import com.okexalpha.service.strategy.health.HealthRunService;
+import com.okexalpha.service.strategy.health.PositionDisposalService;
 import com.okexalpha.web.dto.ApiResponse;
 
 /**
@@ -23,12 +24,14 @@ import com.okexalpha.web.dto.ApiResponse;
 class HealthControllerTest {
 
     private HealthQueryService service;
+    private PositionDisposalService disposal;
     private HealthController controller;
 
     @BeforeEach
     void setUp() {
         service = mock(HealthQueryService.class);
-        controller = new HealthController(service);
+        disposal = mock(PositionDisposalService.class);
+        controller = new HealthController(service, disposal);
     }
 
     @Test

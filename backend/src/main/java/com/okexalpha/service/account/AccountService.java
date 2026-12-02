@@ -197,6 +197,12 @@ public class AccountService {
                 row.put("margin", text(node, "margin"));
                 row.put("mgnRatio", text(node, "mgnRatio"));
                 row.put("adl", text(node, "adl"));
+                // 持仓口径的「已实现盈亏」：OKX 在部分平仓后会把累计已实现放在这里（可能缺失）。
+                // 必须原样透传，不能在这里补 0 —— 调用方要靠 null 区分「交易所没给」和「刚好不赚不亏」。
+                row.put("realizedPnl", text(node, "realizedPnl"));
+                row.put("pnl", text(node, "pnl"));
+                row.put("fee", text(node, "fee"));
+                row.put("fundingFee", text(node, "fundingFee"));
                 row.put("cTime", text(node, "cTime"));
                 row.put("uTime", text(node, "uTime"));
                 rows.add(row);

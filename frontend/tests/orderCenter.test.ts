@@ -2,7 +2,19 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 
-/* 确认弹窗的返回值由测试控制，避免真去点全局 modal */
+/* 合并页默认停在「运行中」tab，收益曲线组件会读 canvas 2d 上下文（jsdom 没有），这里用桩对象接住 */
+const ctxStub = new Proxy(
+  {},
+  {
+    get: (_t, prop) => {
+      if (prop === 'canvas') return { width: 600, height: 300 }
+      return () => undefined
+    },
+    set: () => true
+  }
+)
+vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => ctxStub) as any)
+
 const uiMocks = vi.hoisted(() => ({
   toast: vi.fn(),
   confirmDialog: vi.fn(async () => true),
@@ -21,7 +33,7 @@ vi.mock('../src/stores/ui', () => ({
 
 import { apiGet, apiPost } from '../src/api/client'
 import { EP } from '../src/api/endpoints'
-import OrderCenterView from '../src/views/OrderCenterView.vue'
+import OrdersView from '../src/views/OrdersView.vue'
 import {
   OC_EMPTY,
   OC_FILLS_COLS,
@@ -33,7 +45,6 @@ import {
   ocMetaText
 } from '../src/views/order-center/oc'
 import { ORDER_EX_COLS } from '../src/views/account/acc'
-
 type GetMock = {
   mockImplementation: (f: (p: string, q?: unknown) => unknown) => void
   mockRejectedValue: (v: unknown) => void
@@ -44,6 +55,8 @@ const mockedPost = apiPost as unknown as {
   mockResolvedValue: (v: unknown) => void
   mock: { calls: unknown[][] }
 }
+
+const runningEmpty = { kind: 'all', ok: true, total: 0, items: [], issues: [] }
 
 const pendingPayload = {
   state: 'pending',
@@ -137,6 +150,8 @@ const billsPayload = {
 
 function mockAll() {
   mocked.mockImplementation((path: string, params?: unknown) => {
+    if (path === EP.accountRunning) return Promise.resolve(runningEmpty)
+    if (path === EP.accountRunningEquity) return Promise.resolve({ ok: true, total: 0, points: [] })
     if (path === EP.accountExchangeOrders) {
       const state = String((params as { state?: string } | undefined)?.state || '')
       if (state === 'pending') return Promise.resolve(pendingPayload)
@@ -152,7 +167,7 @@ function mockAll() {
 }
 
 function mountView() {
-  return mount(OrderCenterView, { global: { plugins: [createPinia()] } })
+  return mount(OrdersView, { global: { plugins: [createPinia()] } })
 }
 
 function callsFor(path: string): number {
@@ -163,8 +178,8 @@ function callsFor(path: string): number {
   return n
 }
 
-describe('订单中心常量与格式化', () => {
-  it('6 个 tab 的顺序与标签与 OKX 订单中心一致（策略已归「策略」菜单）', () => {
+describe('订单中心六 tab 常量与格式化（已并入我的订单）', () => {
+  it('6 个镜像 tab 的顺序与标签与 OKX 订单中心一致（策略已归「策略」菜单）', () => {
     expect(OC_TABS.map((t) => t.name)).toEqual(['pending', 'history', 'positions', 'fills', 'borrow', 'bills'])
     expect(OC_TABS.map((t) => t.label)).toEqual([
       '当前委托',
@@ -194,7 +209,7 @@ describe('订单中心常量与格式化', () => {
   })
 })
 
-describe('OrderCenterView', () => {
+describe('OrdersView 里的订单中心 tab', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     uiMocks.confirmDialog.mockResolvedValue(true)
@@ -202,8 +217,16 @@ describe('OrderCenterView', () => {
     mockAll()
   })
 
-  it('首屏先同步一次镜像，再请求当前委托，其余 tab 懒加载', async () => {
+  it('进页面先看运行中的订单；切到当前委托才同步镜像并读本地库', async () => {
     const w = mountView()
+    await flushPromises()
+
+    /* 首屏只查运行中的订单，不碰交易所镜像 */
+    expect(apiGet).toHaveBeenCalledTimes(1)
+    expect(apiGet).toHaveBeenCalledWith(EP.accountRunning, { kind: 'all', limit: 100 })
+    expect(apiPost).not.toHaveBeenCalled()
+
+    await w.find('[data-tab="pending"]').trigger('click')
     await flushPromises()
 
     expect(apiPost).toHaveBeenCalledWith(EP.accountExchangeSync, undefined, {
@@ -211,17 +234,16 @@ describe('OrderCenterView', () => {
       limit: 100,
       force: false
     })
-    expect(apiGet).toHaveBeenCalledTimes(1)
     expect(apiGet).toHaveBeenCalledWith(EP.accountExchangeOrders, {
       state: 'pending',
       instType: 'SWAP',
       limit: 100,
       offset: 0
     })
-    expect(w.findAll('#oc-tabs .tab').length).toBe(6)
+    expect(w.findAll('#orders-tabs .tab').length).toBe(7)
     expect(w.find('[data-tab="strategy"]').exists()).toBe(false)
-    expect(w.find('#oc-pending-wrap').text()).toContain('BTC-USDT-SWAP')
-    expect(w.find('#oc-pending-meta').text()).toBe('共 1 条（limit=100）')
+    expect(w.find('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
+    expect(w.find('#orders-pending-meta').text()).toBe('共 1 条（limit=100）')
     w.unmount()
   })
 
@@ -267,37 +289,44 @@ describe('OrderCenterView', () => {
 
     await w.find('[data-tab="positions"]').trigger('click')
     await flushPromises()
-    expect(w.findAll('#oc-positions-wrap tbody tr').length).toBe(1)
-    /* 第一处负值是方向 short，盈亏列也要带负色 */
-    expect(w.find('#oc-positions-wrap tbody tr .val-neg').text()).toBe('short')
-    expect(w.find('#oc-positions-wrap tbody').text()).toContain('-12.50')
+    expect(w.findAll('#orders-positions-wrap tbody tr').length).toBe(1)
+    expect(w.find('#orders-positions-wrap tbody tr .val-neg').text()).toBe('short')
+    expect(w.find('#orders-positions-wrap tbody').text()).toContain('-12.50')
 
     await w.find('[data-tab="bills"]').trigger('click')
     await flushPromises()
-    expect(w.find('#oc-bills-wrap').text()).toContain('USDT')
-    expect(w.findAll('#oc-bills-wrap tbody tr').length).toBe(1)
+    expect(w.find('#orders-bills-wrap').text()).toContain('USDT')
+    expect(w.findAll('#orders-bills-wrap tbody tr').length).toBe(1)
     w.unmount()
   })
 
-  it('接口失败时顶部与 tab 内都有错误条，meta 变「加载失败」', async () => {
-    mocked.mockRejectedValue(new Error('boom'))
+  it('镜像接口失败时顶部与 tab 内都有错误条，meta 变「加载失败」', async () => {
+    mocked.mockImplementation((path: string) => {
+      if (path === EP.accountRunning) return Promise.resolve(runningEmpty)
+      return Promise.reject(new Error('boom'))
+    })
     const w = mountView()
     await flushPromises()
+    await w.find('[data-tab="pending"]').trigger('click')
+    await flushPromises()
 
-    expect(w.find('#oc-error').text()).toBe('当前委托加载失败：boom')
-    expect(w.find('#oc-pending-wrap').text()).toContain('当前委托加载失败：boom')
-    expect(w.find('#oc-pending-meta').text()).toBe('加载失败')
+    expect(w.find('#orders-error').text()).toBe('当前委托加载失败：boom')
+    expect(w.find('#orders-pending-wrap').text()).toContain('当前委托加载失败：boom')
+    expect(w.find('#orders-pending-meta').text()).toBe('加载失败')
     w.unmount()
   })
 
   it('接口返回 error 对象时在 tab 内展示错误并保留空态列', async () => {
-    mocked.mockImplementation(() =>
-      Promise.resolve({ ok: false, items: [], error: { code: '50011', message: '限流', kind: 'RATE_LIMITED' } })
-    )
+    mocked.mockImplementation((path: string) => {
+      if (path === EP.accountRunning) return Promise.resolve(runningEmpty)
+      return Promise.resolve({ ok: false, items: [], error: { code: '50011', message: '限流', kind: 'RATE_LIMITED' } })
+    })
     const w = mountView()
     await flushPromises()
+    await w.find('[data-tab="pending"]').trigger('click')
+    await flushPromises()
 
-    expect(w.find('#oc-pending-wrap .alert.danger').text()).toContain('50011')
+    expect(w.find('#orders-pending-wrap .alert.danger').text()).toContain('50011')
     w.unmount()
   })
 })

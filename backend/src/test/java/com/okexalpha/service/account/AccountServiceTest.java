@@ -271,6 +271,26 @@ class AccountServiceTest {
                 .containsEntry("lever", "5")
                 .containsEntry("upl", "300")
                 .containsEntry("adl", null);
+        // 交易所没给这几个字段时必须留 null：补 0 会让「已实现 = 0」和「交易所没给」混为一谈
+        assertThat(items.get(0)).containsEntry("realizedPnl", null).containsEntry("fee", null);
+    }
+
+    @Test
+    @DisplayName("positions 原样透传交易所给的 realizedPnl / fee / fundingFee")
+    void positionsPassThroughRealizedFields() {
+        AccountService service = service(configured(), "OkexAlpha");
+        given(tradeClient.positions("SWAP")).willReturn(List.of(json("""
+                {"instId":"ETH-USDT-SWAP","posSide":"long","margin":"100","upl":"-5",
+                 "realizedPnl":"30.5","pnl":"25.5","fee":"-1.2","fundingFee":"0.3"}
+                """)));
+
+        Map<String, Object> out = service.positions("SWAP");
+
+        assertThat(list(out.get("items")).get(0))
+                .containsEntry("realizedPnl", "30.5")
+                .containsEntry("pnl", "25.5")
+                .containsEntry("fee", "-1.2")
+                .containsEntry("fundingFee", "0.3");
     }
 
     @Test
@@ -663,7 +683,7 @@ class AccountServiceTest {
                 defaults.userAgent(), defaults.retry(), defaults.rateLimit(), defaults.backfill(), defaults.sync(),
                 defaults.schedule(), defaults.apiLog(), defaults.db(),
                 new OkxProperties.Strategy(strategy.enabled(), strategy.shadow(), strategy.health(),
-                        strategy.backtest(), trading));
+                        strategy.backtest(), trading, strategy.screener()));
     }
 
     private static StrategyRepository.StrategyRow strategyRow(long id, String name, String status, String mode,

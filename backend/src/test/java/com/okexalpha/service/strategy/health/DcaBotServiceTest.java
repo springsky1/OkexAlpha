@@ -394,7 +394,8 @@ class DcaBotServiceTest {
                 properties.readTimeoutMs(), properties.userAgent(), properties.retry(), properties.rateLimit(),
                 properties.backfill(), properties.sync(), properties.schedule(), properties.apiLog(), properties.db(),
                 new OkxProperties.Strategy(false, properties.strategy().shadow(), properties.strategy().health(),
-                        properties.strategy().backtest(), properties.strategy().trading()));
+                        properties.strategy().backtest(), properties.strategy().trading(),
+                        properties.strategy().screener()));
         new DcaBotService(botService, repository, coinProfileService, disabled, MAPPER, clock).scheduledReconcile();
 
         verify(botService, never()).ongoing(anyString());

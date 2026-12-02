@@ -38,6 +38,7 @@ import com.okexalpha.service.strategy.BacktestService;
 import com.okexalpha.service.strategy.bot.MartingaleBotService;
 import com.okexalpha.service.strategy.live.GateReport;
 import com.okexalpha.service.strategy.live.LiveTradingService;
+import com.okexalpha.service.strategy.live.RealAccountSource;
 import com.okexalpha.service.strategy.shadow.ShadowEngine;
 import com.okexalpha.strategy.engine.BotMode;
 import com.okexalpha.strategy.engine.ParamPresets;
@@ -110,6 +111,8 @@ public class AutopilotService {
     private final OkxProperties properties;
     private final ObjectMapper objectMapper;
     private final Executor executor;
+    /** 真实账户权益：回测的共享账户口径必须用这个，不能用「首层保证金 × 8 层 × 币数」推导。 */
+    private final RealAccountSource realAccountSource;
 
     /** 进程内幂等位：scheduledTick 与手动运行互斥（DB 侧还有 hasRunningRun 兜底）。 */
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -124,7 +127,8 @@ public class AutopilotService {
             BacktestService backtestService, ShadowEngine shadowEngine, ShadowRepository shadowRepository,
             LiveTradingService liveTradingService, MartingaleBotService martingaleBotService,
             OkxTradeClient tradeClient, OkxProperties properties,
-            ObjectMapper objectMapper, @Qualifier("autopilotExecutor") Executor executor) {
+            ObjectMapper objectMapper, @Qualifier("autopilotExecutor") Executor executor,
+            RealAccountSource realAccountSource) {
         this.repository = repository;
         this.backtestRepository = backtestRepository;
         this.backtestService = backtestService;
@@ -136,6 +140,29 @@ public class AutopilotService {
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.executor = executor;
+        this.realAccountSource = realAccountSource;
+    }
+
+    /**
+     * 回测的共享账户权益：必须取真实账户，不能用「首层保证金 × 8 层 × 币数」推导。
+     *
+     * <p>推导口径在实测里给出 444000U（100U 首层 × 8 层 × 555 币），而真实权益 867.9U、真实单币投入
+     * 2~98U，差 511 倍：每币预算被放大成 800U 之后，加仓闸门几乎永不触发，回测里能加到 8 层的组合到了
+     * 真实账户一层都开不出来。取不到权益时整批跳过，宁可不跑也不要用一个虚构的账户规模去选策略。</p>
+     */
+    private double realEquityUsdOrZero() {
+        try {
+            RealAccountSource.Funds funds = realAccountSource.funds();
+            if (funds != null && funds.available() && funds.equityUsd() > 0d) {
+                return funds.equityUsd();
+            }
+            log.warn("自动寻优：真实账户权益不可用（{}），本批不提交回测",
+                    funds == null ? "null" : funds.note());
+            return 0d;
+        } catch (RuntimeException ex) {
+            log.warn("自动寻优：读取真实账户权益失败 {}", ex.toString());
+            return 0d;
+        }
     }
 
     /** 启动恢复：上次进程遗留的 RUNNING 没有可续进度，标 FAILED 释放幂等位。 */
@@ -517,6 +544,16 @@ public class AutopilotService {
         // 一个预设一批回测：配置的 preset=all 时逐一遍历（default → 保守 → 均衡 → 激进 → OKX 合约马丁）。
         // minLotOnly=true：回测开仓口径与真实单一致（每层只开平台最小张数），筛出来的策略才可直接影子/实盘；
         // bot=contract_dca 的预设还会把加仓口径切到首层等差（与官方机器人、影子引擎一致）。
+        // 账户权益先行：取不到就不提交回测，避免用虚构权益选出「纸上 8 层」的组合。
+        double accountCapitalUsd = realEquityUsdOrZero();
+        if (!(accountCapitalUsd > 0d)) {
+            repository.finishRun(runId, "SKIPPED", 0, 0, toJson(detail),
+                    "读不到真实账户权益，本次不跑回测（共享账户口径无法确定）", null);
+            log.warn("自动寻优 #{} 跳过：真实账户权益不可用", runId);
+            return;
+        }
+        detail.put("accountCapitalUsd", Math.round(accountCapitalUsd * 100d) / 100d);
+
         List<String> presets = presetsToRun(config.preset());
         detail.put("presets", presets);
         List<Map<String, Object>> batches = new ArrayList<>();
@@ -537,7 +574,7 @@ public class AutopilotService {
             }
             BotMode bot = botOfPreset(preset);
             long btRunId = backtestService.submit(new BacktestRequest(null, config.bar(), null, null,
-                    config.coinLimit(), config.combos(), null, null, null, null, null, null,
+                    config.coinLimit(), config.combos(), null, null, accountCapitalUsd, null, null, null,
                     label + "-" + preset, null, ranges, Boolean.TRUE, bot.name()));
             Map<String, Object> batch = new LinkedHashMap<>();
             batch.put("preset", preset);

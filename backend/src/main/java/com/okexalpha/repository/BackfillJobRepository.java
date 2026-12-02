@@ -275,6 +275,33 @@ public class BackfillJobRepository {
         return count != null && count > 0;
     }
 
+    /**
+     * 分批清理终态补拉任务，只保留最近 {@code keepDays} 天。
+     *
+     * <p>okx_backfill_task 是「每个 job 的每个 (合约, 周期) 一行」的排期表，2026-12-02 实测
+     * 77.6 万行 / 360 MB。补拉任务完成后除了审计没有读者，而 job 列表页只用 count 汇总。</p>
+     *
+     * <p>两道保护：① 只删 status 为 DONE/FAILED/SKIPPED 的任务（PENDING/RUNNING 还在队列里）；
+     * ② 只删所属 job 也已终态的任务——否则 job 还在跑时删掉它的历史任务行，
+     * task_done / task_failed 计数会小得莫名其妙。</p>
+     *
+     * @return 本批实际删除的行数（&lt; limit 表示已经删到头）
+     */
+    public int purgeTerminalTasks(int keepDays, int limit) {
+        int days = Math.max(1, keepDays);
+        int batch = Math.max(1, limit);
+        return jdbcTemplate.update("""
+                DELETE FROM okx_backfill_task
+                 WHERE id IN (SELECT t.id FROM okx_backfill_task t
+                                JOIN okx_backfill_job j ON j.id = t.job_id
+                               WHERE t.status IN ('DONE', 'FAILED', 'SKIPPED')
+                                 AND j.status IN ('DONE', 'FAILED', 'CANCELED')
+                                 AND t.finished_at IS NOT NULL
+                                 AND t.finished_at < now() - (? || ' days')::interval
+                               ORDER BY t.finished_at LIMIT ?)
+                """, days, batch);
+    }
+
     public List<java.util.Map<String, Object>> statusSummary() {
         return jdbcTemplate.queryForList("""
                 SELECT data_type, status, count(*) AS jobs FROM okx_backfill_job GROUP BY 1, 2 ORDER BY 1, 2

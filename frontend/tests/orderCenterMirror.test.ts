@@ -2,6 +2,19 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 
+/* 合并页默认停在「运行中」tab，收益曲线组件会读 canvas 2d 上下文（jsdom 没有），这里用桩对象接住 */
+const ctxStub = new Proxy(
+  {},
+  {
+    get: (_t, prop) => {
+      if (prop === 'canvas') return { width: 600, height: 300 }
+      return () => undefined
+    },
+    set: () => true
+  }
+)
+vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => ctxStub) as any)
+
 const uiMocks = vi.hoisted(() => ({
   toast: vi.fn(),
   confirmDialog: vi.fn(async () => true),
@@ -20,12 +33,14 @@ vi.mock('../src/stores/ui', () => ({
 
 import { apiGet, apiPost } from '../src/api/client'
 import { EP } from '../src/api/endpoints'
-import OrderCenterView from '../src/views/OrderCenterView.vue'
+import OrdersView from '../src/views/OrdersView.vue'
 
 const SYNC_PATH = '/api/v1/account/exchange/sync'
 const EXCHANGE_ORDERS = '/api/v1/account/exchange/orders'
 const EXCHANGE_POSITIONS = '/api/v1/account/exchange/positions'
 const EXCHANGE_FILLS = '/api/v1/account/exchange/fills'
+
+const runningEmpty = { kind: 'all', ok: true, total: 0, items: [], issues: [] }
 
 const ordersPayload = {
   ok: true,
@@ -86,6 +101,8 @@ const postMock = apiPost as unknown as {
 
 function mockAll() {
   getMock.mockImplementation((path: string) => {
+    if (path === EP.accountRunning) return Promise.resolve(runningEmpty)
+    if (path === EP.accountRunningEquity) return Promise.resolve({ ok: true, total: 0, points: [] })
     if (path === EXCHANGE_ORDERS) return Promise.resolve(ordersPayload)
     if (path === EXCHANGE_POSITIONS) return Promise.resolve(emptyPayload)
     if (path === EXCHANGE_FILLS) return Promise.resolve(emptyPayload)
@@ -96,18 +113,21 @@ function mockAll() {
 }
 
 function mountView() {
-  return mount(OrderCenterView, { global: { plugins: [createPinia()] } })
+  return mount(OrdersView, { global: { plugins: [createPinia()] } })
 }
 
-describe('OrderCenterView 本地镜像与勾选汇总', () => {
+describe('OrdersView 本地镜像与勾选汇总', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     postMock.mockResolvedValue(syncPayload)
     mockAll()
   })
 
-  it('挂载后自动同步一次，并从本地镜像读当前委托', async () => {
+  it('切到当前委托后自动同步一次，并从本地镜像读委托', async () => {
     const w = mountView()
+    await flushPromises()
+
+    await w.find('[data-tab="pending"]').trigger('click')
     await flushPromises()
 
     expect(apiPost).toHaveBeenCalledWith(SYNC_PATH, undefined, { instType: 'SWAP', limit: 100, force: false })
@@ -117,15 +137,17 @@ describe('OrderCenterView 本地镜像与勾选汇总', () => {
       limit: 100,
       offset: 0
     })
-    expect(w.find('#oc-pending-wrap').text()).toContain('BTC-USDT-SWAP')
+    expect(w.find('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
     w.unmount()
   })
 
-  it('强制刷新按钮带 force=true 再同步一次', async () => {
+  it('刷新按钮带 force=true 再同步一次', async () => {
     const w = mountView()
     await flushPromises()
 
-    await w.find('#oc-refresh').trigger('click')
+    await w.find('[data-tab="pending"]').trigger('click')
+    await flushPromises()
+    await w.find('#orders-refresh').trigger('click')
     await flushPromises()
 
     const syncCalls = postMock.mock.calls.filter((call) => call[0] === SYNC_PATH)
@@ -139,7 +161,10 @@ describe('OrderCenterView 本地镜像与勾选汇总', () => {
     const w = mountView()
     await flushPromises()
 
-    const boxes = w.findAll('#oc-pending-wrap tbody input[type="checkbox"]')
+    await w.find('[data-tab="pending"]').trigger('click')
+    await flushPromises()
+
+    const boxes = w.findAll('#orders-pending-wrap tbody input[type="checkbox"]')
     expect(boxes.length).toBe(2)
     await boxes[0].setValue(true)
     await boxes[1].setValue(true)
@@ -154,15 +179,43 @@ describe('OrderCenterView 本地镜像与勾选汇总', () => {
     w.unmount()
   })
 
+
+  it('汇总卡「立即同步」强制打交易所一遍后重读当前 tab，勾选按行键保留', async () => {
+    const w = mountView()
+    await flushPromises()
+
+    await w.find('[data-tab="pending"]').trigger('click')
+    await flushPromises()
+
+    const boxes = w.findAll('#orders-pending-wrap tbody input[type="checkbox"]')
+    await boxes[0].setValue(true)
+    await boxes[1].setValue(true)
+    await flushPromises()
+    expect(w.find('#oc-selection').text()).toContain('已选 2 笔')
+
+    await w.find('#oc-selection-sync').trigger('click')
+    await flushPromises()
+
+    const syncCalls = postMock.mock.calls.filter((call) => call[0] === SYNC_PATH)
+    expect(syncCalls.length).toBe(2)
+    expect(syncCalls[1][2]).toEqual({ instType: 'SWAP', limit: 100, force: true })
+    /* 重读本地镜像后勾选不清空：汇总卡仍在，仍是 2 笔 */
+    expect(w.find('#oc-selection').exists()).toBe(true)
+    expect(w.find('#oc-selection').text()).toContain('已选 2 笔')
+    w.unmount()
+  })
+
   it('同步失败只提示，本地列表照常展示', async () => {
     postMock.mockResolvedValue({ ok: false, error: { kind: 'NETWORK', message: 'boom' } })
 
     const w = mountView()
     await flushPromises()
+    await w.find('[data-tab="pending"]').trigger('click')
+    await flushPromises()
 
     expect(uiMocks.toast).toHaveBeenCalled()
     expect(String(uiMocks.toast.mock.calls[0][0])).toContain('同步失败')
-    expect(w.find('#oc-pending-wrap').text()).toContain('BTC-USDT-SWAP')
+    expect(w.find('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
     w.unmount()
   })
 })

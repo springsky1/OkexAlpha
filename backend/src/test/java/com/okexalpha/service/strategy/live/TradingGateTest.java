@@ -332,6 +332,7 @@ class TradingGateTest {
         OkxProperties.Strategy s = d.strategy();
         return new OkxProperties(d.baseUrl(), d.connectTimeoutMs(), d.readTimeoutMs(), d.userAgent(), d.retry(),
                 d.rateLimit(), d.backfill(), d.sync(), d.schedule(), d.apiLog(), d.db(),
-                new OkxProperties.Strategy(s.enabled(), s.shadow(), s.health(), s.backtest(), trading));
+                new OkxProperties.Strategy(s.enabled(), s.shadow(), s.health(), s.backtest(), trading,
+                        s.screener()));
     }
 }

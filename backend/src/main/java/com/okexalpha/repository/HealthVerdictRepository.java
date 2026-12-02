@@ -150,6 +150,29 @@ public class HealthVerdictRepository {
         return value instanceof Number n ? n.longValue() : 0L;
     }
 
+    /**
+     * 分批清理判定流水，只保留最近 {@code keepDays} 天。
+     *
+     * <p>这张表是「判定账本」：每条判定都要等 1h/4h/24h 观察窗回填结果，回填之后它的价值
+     * 就只剩校准准确率。2026-12-02 实测 120 万行 / 477 MB 仍在涨，而 page 只查最近若干条。</p>
+     *
+     * <p>保护逻辑：只删已经回填过 outcome_24h 的行。没回填的是「待观察队列」，删了回填任务就
+     * 永远等不到它，准确率统计会凭空少一批样本。</p>
+     *
+     * @return 本批实际删除的行数（&lt; limit 表示已经删到头）
+     */
+    public int purgeOlderThan(int keepDays, int limit) {
+        int days = Math.max(1, keepDays);
+        int batch = Math.max(1, limit);
+        return jdbcTemplate.update("""
+                DELETE FROM okx_health_verdict
+                 WHERE id IN (SELECT id FROM okx_health_verdict
+                               WHERE checked_at < now() - (? || ' days')::interval
+                                 AND outcome_24h IS NOT NULL
+                               ORDER BY checked_at LIMIT ?)
+                """, days, batch);
+    }
+
     public long count() {
         Long n = jdbcTemplate.queryForObject("SELECT count(*) FROM okx_health_verdict", Long.class);
         return n == null ? 0L : n;

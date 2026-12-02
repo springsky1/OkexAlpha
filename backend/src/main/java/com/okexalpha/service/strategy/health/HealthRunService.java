@@ -92,6 +92,12 @@ public class HealthRunService {
     /** 1 分钟 K 线的周期；也是「单币最快多久能更新一次」的物理下限。 */
     private static final long ONE_MINUTE_MS = 60_000L;
 
+    /** 持仓来源：影子账本里的一笔仓。 */
+    public static final String SOURCE_SHADOW = "SHADOW";
+
+    /** 持仓来源：交易所账户里的真实仓（手动下单或机器人下单）。 */
+    public static final String SOURCE_REAL = "REAL";
+
     /**
      * 该币 1m K 线在<strong>健康运行</strong>时最老能有多旧（毫秒）。
      *
@@ -226,10 +232,19 @@ public class HealthRunService {
             Map<String, Double> prices = prices();
             List<ShadowPositionRow> positions = shadowRepository.openPositions();
             List<DcaBotRow> liveBots = dcaBotService.liveBots();
+            // 真实账户的在场持仓是本轮体检的一等对象，不是机器人的附属数据：
+            // 过去只体检影子账本，导致 46 笔真实永续仓在页面上完全没有健康结论（表现为「无事发生」）。
+            // 这里只采集一次，同时用于「币种画像预热」与 projects 内的按币/组合判断。
+            List<ExPos> exchangePositions = exchangePositions();
             Set<String> instIds = new LinkedHashSet<>();
             for (ShadowPositionRow pos : positions) {
                 if (pos.instId() != null && !pos.instId().isBlank()) {
                     instIds.add(pos.instId());
+                }
+            }
+            for (ExPos real : exchangePositions) {
+                if (real.instId() != null && !real.instId().isBlank()) {
+                    instIds.add(real.instId());
                 }
             }
             for (DcaBotRow bot : liveBots) {
@@ -241,8 +256,9 @@ public class HealthRunService {
                     ? Map.of()
                     : coinProfileService.latestAll(List.copyOf(instIds));
 
-            projects(positions, liveBots, profiles, prices, klineLagMs, batch, startedAtMs, tally);
-            coins = positions.size();
+            projects(positions, exchangePositions, liveBots, profiles, prices, klineLagMs, batch, startedAtMs,
+                    tally);
+            coins = instIds.size();
             bots = liveBots.size();
         } catch (RuntimeException ex) {
             // 整体失败不能伪装成「全绿」，也不能清空上一轮状态：只记一条 UNKNOWN 让门禁看得见。
@@ -260,19 +276,54 @@ public class HealthRunService {
                 tally.watch, tally.unknown, tally.blocking, durationMs, summary);
     }
 
-    private void projects(List<ShadowPositionRow> positions, List<DcaBotRow> liveBots,
+    private void projects(List<ShadowPositionRow> positions, List<ExPos> exchangePositions, List<DcaBotRow> liveBots,
             Map<String, CoinProfile> profiles, Map<String, Double> prices, Map<String, Long> klineLagMs,
             OffsetDateTime batch, long nowMs, Tally tally) {
         Map<String, List<RuleResult>> byCoin = new LinkedHashMap<>();
         Map<Long, StrategyParams> paramsById = shadowEngine.strategyParams();
+
+        // 同一个 instId 上可能同时挂着影子账本的仓、真实账户的仓（手动仓 + 机器人仓），甚至多空两边。
+        // 而 COIN 对象的 id 就是 instId——所以必须先按币归拢，再对每条规则取「最严重的那一条」。
+        // 早先用 map.put 覆盖，等于让最后读到的那笔仓代表整个币：空头快爆了、多头很安全时，
+        // 整币会因为遍历顺序而随机显示成 OK。真实账户的 46 笔永续仓过去完全不在对象集里，
+        // 页面上的「无事发生」是漏检而不是安全。
+        Map<String, List<HeldPosition>> byInst = new LinkedHashMap<>();
         for (ShadowPositionRow pos : positions) {
+            if (pos.instId() == null || pos.instId().isBlank()) {
+                continue;
+            }
+            byInst.computeIfAbsent(pos.instId(), k -> new ArrayList<>())
+                    .add(heldOfShadow(pos, paramsById, prices));
+        }
+        for (ExPos real : exchangePositions) {
+            if (real.instId() == null || real.instId().isBlank()) {
+                continue;
+            }
+            byInst.computeIfAbsent(real.instId(), k -> new ArrayList<>()).add(heldOfExchange(real));
+        }
+        for (Map.Entry<String, List<HeldPosition>> entry : byInst.entrySet()) {
+            String instId = entry.getKey();
+            List<HeldPosition> held = entry.getValue();
             try {
-                byCoin.put(pos.instId(), coinRules(pos, paramsById, profiles.get(pos.instId()), prices,
-                        klineLagMs, nowMs));
+                Map<String, RuleResult> worst = new LinkedHashMap<>();
+                for (HeldPosition one : held) {
+                    for (RuleResult raw : coinRules(one, profiles.get(instId), klineLagMs, nowMs)) {
+                        RuleResult prev = worst.get(raw.ruleId());
+                        if (prev == null
+                                || HealthLevel.severity(raw.level()) > HealthLevel.severity(prev.level())) {
+                            worst.put(raw.ruleId(), raw);
+                        }
+                    }
+                }
+                List<RuleResult> merged = new ArrayList<>(worst.size());
+                for (RuleResult one : worst.values()) {
+                    merged.add(held.size() > 1 ? one.withMetric("coinPositions", held.size()) : one);
+                }
+                byCoin.put(instId, merged);
             } catch (RuntimeException ex) {
-                byCoin.put(pos.instId(), List.of(RuleResult.unknown(HealthRules.POS_LIQ_PROXIMITY,
-                        HealthObjectKind.COIN, String.valueOf(pos.instId()),
-                        "该持仓的健康度采集异常，本轮跳过：" + ex.getMessage(), Map.of())));
+                byCoin.put(instId, List.of(RuleResult.unknown(HealthRules.POS_LIQ_PROXIMITY,
+                        HealthObjectKind.COIN, instId,
+                        "该币的健康度采集异常，本轮跳过：" + ex.getMessage(), Map.of())));
             }
         }
         // M3 覆盖自检：应该产出结论的对象 = 持仓币 + 在册机器人；实际产出的在这里累加。
@@ -286,7 +337,6 @@ public class HealthRunService {
             }
         }
 
-        List<ExPos> exchangePositions = exchangePositions();
         List<BotFacts> botFacts = new ArrayList<>();
         Map<String, JsonNode> ongoingById = indexByAlgoId(ongoingQuietly());
         int subOrderBudget = MAX_SUB_ORDER_BOTS;
@@ -319,7 +369,8 @@ public class HealthRunService {
         }
 
         try {
-            persist(portfolioRules(positions, botFacts, profiles, nowMs), batch, nowMs, tally);
+            persist(portfolioRules(positions, exchangePositions, botFacts, profiles, nowMs), batch, nowMs,
+                    tally);
         } catch (RuntimeException ex) {
             log.warn("组合层健康度计算失败：{}", ex.toString());
         }
@@ -333,44 +384,94 @@ public class HealthRunService {
 
     // ------------------------------------------------------------------ 按币
 
-    private List<RuleResult> coinRules(ShadowPositionRow pos, Map<Long, StrategyParams> paramsById,
-            CoinProfile profile, Map<String, Double> prices, Map<String, Long> klineLagMs, long nowMs) {
-        String instId = pos.instId();
+    /**
+     * 持仓的归一化视图：影子账本的一笔仓与真实账户的一笔仓，除了来源不同，规则需要的东西完全一样。
+     *
+     * <p>做成一个中间结构而不是给规则加两套入口，是因为「同一币的两种仓必须用同一套阈值」——
+     * 真实手动仓与影子仓如果在页面上一套宽、一套松，人就会拿两套数字互相说服。</p>
+     *
+     * @param stopPx        0 表示没有止损；真实手动仓永远是 0
+     * @param maxHoldHours  0 表示没有计划持有时间（手动仓不设超时）
+     * @param source        {@link #SOURCE_SHADOW} 或 {@link #SOURCE_REAL}
+     */
+    private record HeldPosition(String instId, boolean longSide, double entryPx, double markPx, double liqPx,
+            double leverage, double notionalUsd, double marginUsd, double unrealizedPnlPct, long openedAtMs,
+            double stopPx, double maxHoldHours, String source) {
+    }
+
+    /** 影子账本的一笔仓 → 归一化视图。止损价从策略参数现算（账本上没有这一列）。 */
+    private static HeldPosition heldOfShadow(ShadowPositionRow pos, Map<Long, StrategyParams> paramsById,
+            Map<String, Double> prices) {
         boolean longSide = !StrategyParams.SHORT.equalsIgnoreCase(pos.side());
         double markPx = markOf(pos, prices);
-        if (!(markPx > 0d)) {
-            // 价格拿不到：只产出 UNKNOWN。绝不能按 0 价去算距离——那会同时算出「100% 安全」与「已爆仓」。
-            return List.of(RuleResult.unknown(HealthRules.POS_PRICE_STALE, HealthObjectKind.COIN, instId,
-                    "拿不到该币标记价，本轮无法判断强平/止损距离", RuleResult.map("markPx", markPx)));
-        }
         double leverage = positive(pos.leverage() == null ? 0d : pos.leverage(), 1d);
         double entryPx = positive(pos.entryPx() == null ? 0d : pos.entryPx(), markPx);
         double notionalUsd = positive(pos.notionalUsd() == null ? 0d : pos.notionalUsd(), 0d);
         double marginUsd = positive(pos.marginUsd() == null ? 0d : pos.marginUsd(),
                 leverage > 0d ? notionalUsd / leverage : 0d);
-        double qty = entryPx > 0d ? notionalUsd / entryPx : 0d;
-        double contracts = contracts(notionalUsd, markPx, profile);
-        double mmr = mmrOf(instId, contracts);
-        double liqPx = positive(pos.liqPx() == null ? 0d : pos.liqPx(),
-                ShadowMath.liqPrice(entryPx, longSide, leverage));
-
         StrategyParams params = pos.strategyId() == null ? null : paramsById.get(pos.strategyId());
         double stopPx = 0d;
-        if (params != null && params.stopLossPct() > 0d && qty > 0d) {
-            stopPx = ShadowMath.stopPrice(entryPx, longSide, params.stopLossPct(), marginUsd, qty);
+        if (params != null && params.stopLossPct() > 0d && entryPx > 0d && marginUsd > 0d && notionalUsd > 0d) {
+            double qty = notionalUsd / entryPx;
+            if (qty > 0d) {
+                stopPx = ShadowMath.stopPrice(entryPx, longSide, params.stopLossPct(), marginUsd, qty);
+            }
         }
         long openedAtMs = pos.openedAt() == null ? 0L : pos.openedAt().toInstant().toEpochMilli();
         double uPnl = pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl();
         double pnlPct = marginUsd > 0d
                 ? uPnl / marginUsd * 100d
                 : (longSide ? (markPx - entryPx) / entryPx : (entryPx - markPx) / entryPx) * 100d * leverage;
+        return new HeldPosition(pos.instId(), longSide, entryPx, markPx,
+                positive(pos.liqPx() == null ? 0d : pos.liqPx(), 0d), leverage, notionalUsd, marginUsd, pnlPct,
+                openedAtMs, stopPx, params == null ? 0d : params.maxHoldHours(), SOURCE_SHADOW);
+    }
+
+    /**
+     * 交易所的一笔真实持仓 → 归一化视图。
+     *
+     * <p>账户持仓接口不给保证金与浮亏，所以两者都由名义额与价格反算：保证金 = 名义 / 杠杆，
+     * 浮亏率 = 价格变动 × 杠杆。这两个量正好是规则要的口径（强平距离与浮亏相对波动），
+     * 拿合约张数去凑反而会引入 ctVal 误差。</p>
+     */
+    private static HeldPosition heldOfExchange(ExPos real) {
+        double leverage = positive(real.leverage(), 1d);
+        double entryPx = positive(real.avgPx(), real.markPx());
+        double notionalUsd = positive(real.notionalUsd(), 0d);
+        double marginUsd = leverage > 0d ? notionalUsd / leverage : 0d;
+        double pnlPct = entryPx > 0d
+                ? (real.longSide() ? (real.markPx() - entryPx) / entryPx : (entryPx - real.markPx()) / entryPx)
+                        * 100d * leverage
+                : 0d;
+        return new HeldPosition(real.instId(), real.longSide(), entryPx, real.markPx(), positive(real.liqPx(), 0d),
+                leverage, notionalUsd, marginUsd, pnlPct, 0L, 0d, 0d, SOURCE_REAL);
+    }
+
+    private List<RuleResult> coinRules(HeldPosition held, CoinProfile profile, Map<String, Long> klineLagMs,
+            long nowMs) {
+        String instId = held.instId();
+        boolean longSide = held.longSide();
+        double markPx = held.markPx();
+        if (!(markPx > 0d)) {
+            // 价格拿不到：只产出 UNKNOWN。绝不能按 0 价去算距离——那会同时算出「100% 安全」与「已爆仓」。
+            return List.of(RuleResult.unknown(HealthRules.POS_PRICE_STALE, HealthObjectKind.COIN, instId,
+                    "拿不到该币标记价，本轮无法判断强平/止损距离", RuleResult.map("markPx", markPx,
+                            "positionSource", held.source())));
+        }
+        double leverage = positive(held.leverage(), 1d);
+        double entryPx = positive(held.entryPx(), markPx);
+        double notionalUsd = positive(held.notionalUsd(), 0d);
+        double marginUsd = positive(held.marginUsd(), leverage > 0d ? notionalUsd / leverage : 0d);
+        double contracts = contracts(notionalUsd, markPx, profile);
+        double mmr = mmrOf(instId, contracts);
+        double liqPx = positive(held.liqPx(), ShadowMath.liqPrice(entryPx, longSide, leverage));
 
         long lastKlineTsMs = lastKlineTs(instId);
         klineLagMs.merge(instId,
                 lastKlineTsMs <= 0L ? Long.MAX_VALUE : Math.max(0L, nowMs - lastKlineTsMs), Math::max);
-        CoinContext ctx = new CoinContext(instId, longSide, markPx, liqPx, stopPx > 0d, stopPx, leverage,
-                notionalUsd, marginUsd, pnlPct, openedAtMs,
-                params == null ? 0d : params.maxHoldHours(), mmr, profile,
+        CoinContext ctx = new CoinContext(instId, longSide, markPx, liqPx, held.stopPx() > 0d, held.stopPx(),
+                leverage, notionalUsd, marginUsd, held.unrealizedPnlPct(), held.openedAtMs(), held.maxHoldHours(),
+                mmr, profile,
                 profile == null ? Double.NaN : safe(profile.er4h()),
                 profile == null ? Double.NaN : safe(profile.er30m()),
                 shadowRepository.latestFundingRate(instId), nextFundingTimeMs(instId), lastKlineTsMs,
@@ -533,8 +634,32 @@ public class HealthRunService {
 
     // ------------------------------------------------------------------ 组合层
 
-    private List<RuleResult> portfolioRules(List<ShadowPositionRow> positions, List<BotFacts> botFacts,
-            Map<String, CoinProfile> profiles, long nowMs) {
+    /**
+     * 组合层敞口。
+     *
+     * <p>敞口 = 影子账本名义 + <b>真实账户在场名义</b> + 机器人已成交名义。真实账户必须计入，
+     * 否则页面会一边显示 46 笔真实永续仓浮亏、一边告诉你是「0% 单币敞口」。
+     * 而真实账户持仓里本来就包含机器人开的那部分，所以先扣掉机器人已成交额，
+     * 剩下的才算「手动仓」，再把机器人部分单独加回来——否则机器人仓位会被算两遍，
+     * 那会让敞口上限在任何有机器人运行的币上直接爆掉。</p>
+     */
+    private List<RuleResult> portfolioRules(List<ShadowPositionRow> positions, List<ExPos> exchangePositions,
+            List<BotFacts> botFacts, Map<String, CoinProfile> profiles, long nowMs) {
+        Map<String, Double> botFilled = new LinkedHashMap<>();
+        for (BotFacts facts : botFacts) {
+            String instId = facts.context().instId();
+            if (instId == null) {
+                continue;
+            }
+            botFilled.merge(instId, facts.context().filledNotionalUsd(), Double::sum);
+        }
+        Map<String, Double> realNotional = new LinkedHashMap<>();
+        for (ExPos real : exchangePositions) {
+            if (real.instId() == null) {
+                continue;
+            }
+            realNotional.merge(real.instId(), positive(real.notionalUsd(), 0d), Double::sum);
+        }
         Map<String, Double> perpetual = new LinkedHashMap<>();
         for (ShadowPositionRow pos : positions) {
             if (pos.instId() == null) {
@@ -543,14 +668,14 @@ public class HealthRunService {
             double notional = positive(pos.notionalUsd() == null ? 0d : pos.notionalUsd(), 0d);
             perpetual.merge(pos.instId(), notional, Double::sum);
         }
-        Map<String, Double> botsFilled = new LinkedHashMap<>();
-        for (BotFacts facts : botFacts) {
-            String instId = facts.context().instId();
-            if (instId == null) {
-                continue;
+        Map<String, Double> botsFilled = new LinkedHashMap<>(botFilled);
+        for (Map.Entry<String, Double> entry : realNotional.entrySet()) {
+            double manual = entry.getValue() - botFilled.getOrDefault(entry.getKey(), 0d);
+            if (manual > 0d) {
+                perpetual.merge(entry.getKey(), manual, Double::sum);
             }
-            botsFilled.merge(instId, facts.context().filledNotionalUsd(), Double::sum);
         }
+
         Set<String> instIds = new LinkedHashSet<>();
         instIds.addAll(perpetual.keySet());
         instIds.addAll(botsFilled.keySet());
@@ -839,7 +964,7 @@ public class HealthRunService {
     }
 
     /** 标记价：优先影子引擎本轮抓到的价，其次用持仓行自带的 markPx。 */
-    private double markOf(ShadowPositionRow pos, Map<String, Double> prices) {
+    private static double markOf(ShadowPositionRow pos, Map<String, Double> prices) {
         Double live = pos.instId() == null ? null : prices.get(pos.instId());
         if (live != null && live > 0d) {
             return safe(live);

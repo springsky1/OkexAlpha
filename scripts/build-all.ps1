@@ -18,7 +18,20 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-frontend.ps1') -SkipInstall:$SkipFrontendInstall
+# Switches must be appended as bare flags, never as -SkipInstall:$true/$false:
+# powershell.exe -File turns every argument into a string, and a [switch]
+# parameter rejects "True"/"False" text with a parameter-transformation error.
+$frontendArgs = @(
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    (Join-Path $PSScriptRoot 'build-frontend.ps1')
+)
+if ($SkipFrontendInstall) {
+    $frontendArgs += '-SkipInstall'
+}
+& powershell @frontendArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Host '[FAIL] frontend build failed'
     exit $LASTEXITCODE
@@ -46,7 +59,9 @@ try {
     # keep shipping inside the jar forever.
     if ($SkipTests) {
         Write-Host '[mvn] clean package (tests skipped)'
-        & $mvn -B -ntp -q clean package -Dmaven.test.skip=true
+        # Quoted on purpose: mvn.cmd re-parses its arguments, and an unquoted
+        # -Dmaven.test.skip=true arrives as "-Dmaven" + ".test.skip=true".
+        & $mvn -B -ntp -q clean package '-Dmaven.test.skip=true'
     } else {
         Write-Host '[mvn] clean package (with tests)'
         & $mvn -B -ntp clean package

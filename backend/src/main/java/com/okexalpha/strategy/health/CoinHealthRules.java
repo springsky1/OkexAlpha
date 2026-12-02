@@ -54,6 +54,7 @@ public final class CoinHealthRules {
         out.add(holdTimeout(ctx));
         out.add(fundingBleed(ctx));
         out.add(liquidityDegrade(ctx));
+        out.add(noProtection(ctx));
         return out;
     }
 
@@ -188,6 +189,33 @@ public final class CoinHealthRules {
     }
 
     // ---------------------------------------------------------------- 超时持仓
+
+    /**
+     * 无止损裸仓。
+     *
+     * <p>为什么单独成一条而不是塞进「距止损」：距止损规则的前提是止损价存在，止损不存在时它只能沉默，
+     * 沉默在页面上等于安全。这条规则把「看不见边界」本身报出来——它是可操作的信息（去挂一个止损，
+     * 或者承认自己在赌方向），而不是一个可以被概率稀释的风险。</p>
+     *
+     * <p>级别封顶 WATCH：看不到止损不等于一定危险，很多网格/马丁仓位本来就是以强平为出口。
+     * 需要真报警时它会被 {@link HealthArbiter} 按持续性确认升级，而不是一上线就刷屏。</p>
+     */
+    public static RuleResult noProtection(CoinContext ctx) {
+        String id = HealthRules.POS_NO_PROTECTION;
+        String kind = HealthObjectKind.COIN;
+        Map<String, Object> metric = RuleResult.map("hasStop", ctx.hasStop(), "stopPx", ctx.stopPx(),
+                "leverage", ctx.leverage(), "distToLiqPct", ctx.distToLiqFrac() * 100d);
+        if (ctx.hasStop()) {
+            return RuleResult.ok(id, kind, ctx.instId(), "有止损价 " + round(ctx.stopPx()) + "，风险边界明确",
+                    metric);
+        }
+        if (!(ctx.markPx() > 0d)) {
+            return RuleResult.unknown(id, kind, ctx.instId(), "拿不到标记价，无法描述该仓的退出路径", metric);
+        }
+        return RuleResult.of(id, kind, ctx.instId(), HealthLevel.WATCH, ctx.dataQuality(), Double.NaN, Double.NaN,
+                "该仓没有止损价，距强平 " + round(ctx.distToLiqFrac() * 100d) + "%（" + round(ctx.leverage())
+                        + " 倍杠杆）是唯一的风险边界", metric);
+    }
 
     /**
      * 持仓超时且无趋势。

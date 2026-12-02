@@ -58,9 +58,11 @@ import tools.jackson.databind.node.ObjectNode;
  *   <li><b>REFINE</b>：对 Top-N 组合逐币跑全区间，落单币明细；冠军组合额外落逐笔成交与资金曲线。</li>
  * </ol>
  *
- * <p>score = 0.6×样本内超额收益 − 0.3×样本内平均回撤 + 0.4×样本外超额收益（百分比口径）。
- * 超额收益 = 策略按初始保证金口径的收益率 − 同窗口同杠杆的买入持有收益率，因此既奖励稳定盈利、
- * 惩罚高回撤曲线，也不会把"单纯吃到单边行情 beta"的组合排到第一。</p>
+ * <p>score = 1.0×min(样本外收益, 50) + 0.3×样本外超额收益 − 0.5×样本外回撤 − 2.0×min(强平次数, 5)。
+ * 旧公式（0.6×IS超额 + 0.4×OOS超额 − 0.3×IS回撤）不看绝对收益、也完全不看强平次数，于是两件事同时发生：
+ * ① 整批 4000 组全是负收益时，排序只是在挑"哪个亏得少"，冠军的 net_pnl_pct 是 −274%；
+ * ② 强平合计 92.8 万次仍是判定硬条件却不参与排序，610 个带强平的组合排在前面。
+ * 新公式把样本外绝对收益当主项（封顶 50 防小币极值噪声），强平按次重罚，超额只做同分时的 tiebreak。</p>
  */
 @Service
 public class BacktestService {
@@ -89,6 +91,11 @@ public class BacktestService {
     static final int CAPITAL_SAMPLE_COINS = 60;
     /** 未显式给账户权益时，按「首层保证金 × 该层数」估：默认 8 层马丁对应的账户规模。 */
     private static final int DEFAULT_ACCOUNT_LAYERS = 8;
+    /**
+     * 提升为候选策略时额外要求的 OOS 回撤上限（%）：判定放宽到 {@code profitable || beatsHold} 之后，
+     * 提升这一步必须比判定更严，否则「带一点超额的小亏组合」会被直接推成影子策略。
+     */
+    static final double PROMOTE_MAX_OOS_DRAWDOWN_PCT = 15d;
 
     private final BacktestRepository repository;
     private final BacktestSeriesLoader loader;
@@ -324,7 +331,7 @@ public class BacktestService {
                 log.warn("backtest {} skipped {} coin×combo evaluation(s): 首层名义低于最小下单名义，"
                         + "这类组合在影子/实盘同样开不出首仓", runId, untradable.get());
             }
-            List<Ranked> ranked = rank(combos, totals, plan.accountCapitalUsd());
+            List<Ranked> ranked = rank(combos, totals, plan.accountCapitalUsd(), plan.perCoinBudgetUsd());
             int written = writeAggregates(runId, ranked, plan);
             log.info("backtest {} coarse done: {} combo(s) ranked, {} written", runId, ranked.size(), written);
 
@@ -521,10 +528,11 @@ public class BacktestService {
         return Math.max(1, Math.min(want, upper));
     }
 
-    private List<Ranked> rank(List<StrategyParams> combos, Aggregate[] totals, double accountCapitalUsd) {
+    private List<Ranked> rank(List<StrategyParams> combos, Aggregate[] totals, double accountCapitalUsd,
+            double perCoinBudgetUsd) {
         List<Ranked> ranked = new ArrayList<>(combos.size());
         for (int i = 0; i < combos.size(); i++) {
-            ranked.add(new Ranked(combos.get(i), totals[i].summary(accountCapitalUsd)));
+            ranked.add(new Ranked(combos.get(i), totals[i].summary(accountCapitalUsd, perCoinBudgetUsd)));
         }
         ranked.sort(Comparator.comparingDouble((Ranked r) -> -r.summary().score())
                 .thenComparingDouble(r -> -r.summary().meanOutOfSampleReturnPct()));
@@ -591,12 +599,19 @@ public class BacktestService {
         portfolio.put("note", "各币峰值已用保证金之和（同时满仓上界），需 <= 账户权益 × 95% 才够格上影子；"
                 + "每币预算 = 账户权益 / 币数，是单币加仓闸门的分母");
         metrics.put("portfolio", portfolio);
-        metrics.put("scoreFormula", "score = 0.6*ISexcess + 0.4*OOSexcess - 0.3*ISdd");
+        metrics.put("scoreFormula", "score = 1.0*min(OOSreturn,50) + 0.3*OOSexcess - 0.5*OOSdd - 2.0*min(liq,5)");
         metrics.put("verdictRule",
-                "CANDIDATE 需同时满足：IS 成交 ≥ " + MIN_TRADES + "、IS 收益 > 0、OOS 收益 > 0、OOS 成交 ≥ "
-                        + MIN_OOS_TRADES + "、OOS 回撤 < " + (int) MAX_OOS_DRAWDOWN_PCT + "%、IS 回撤 < "
-                        + (int) MAX_IS_DRAWDOWN_PCT + "%、OOS 超额收益 > 0、强平次数 = 0、组合峰值保证金 ≤ "
-                        + "账户权益 × 95%");
+                "CANDIDATE = 硬闸（IS 成交 ≥ " + MIN_TRADES + "、OOS 成交 ≥ " + MIN_OOS_TRADES
+                        + "、OOS 回撤 < " + (int) MAX_OOS_DRAWDOWN_PCT + "%、IS 回撤 < "
+                        + (int) MAX_IS_DRAWDOWN_PCT + "%、强平 = 0、组合峰值保证金 ≤ 账户权益 × 95%）"
+                        + " 且 (两段收益均为正 | （两段都跑赢买入持有且 OOS 收益 > -10%）)");
+        // 资金口径：同一个 netPnl 除以不同分母，答案差一个量级。两个都留在证据里，前端各占一格。
+        Map<String, Object> returns = new LinkedHashMap<>();
+        returns.put("onPeakMarginPct", round2(s.returnOnPeakMarginPct()));
+        returns.put("onPerCoinBudgetPct", round2(s.returnOnBudgetPct()));
+        returns.put("note", "onPeakMarginPct = 净盈亏 / 各币峰值保证金之和（同时满仓口径）；"
+                + "onPerCoinBudgetPct = 净盈亏 / 每币预算（现行资金分配口径）");
+        metrics.put("returnOn", returns);
         return metrics;
     }
 
@@ -751,6 +766,13 @@ public class BacktestService {
         if (!"ALL".equals(target.segment())) {
             throw new BadRequestException("only aggregate results (segment=ALL) can be promoted");
         }
+        // 判定放宽到 profitable || beatsHold 之后，候选池里会混进「带超额但回撤偏大」的组合。
+        // 提升是往实盘走的最后一步，这里必须比判定更严：OOS 回撤超过 15% 的一律不提升。
+        double oosDrawdown = oosDrawdownOf(target);
+        if (Double.isFinite(oosDrawdown) && oosDrawdown >= PROMOTE_MAX_OOS_DRAWDOWN_PCT) {
+            throw new BadRequestException("OOS 回撤 " + round2(oosDrawdown) + "% 超过提升上限 "
+                    + (int) PROMOTE_MAX_OOS_DRAWDOWN_PCT + "%，该结果只能作为观察样本");
+        }
         String strategyName = name == null || name.isBlank()
                 ? "bt-" + runId + "-" + Integer.toHexString(target.paramKey().hashCode())
                 : name.trim();
@@ -800,6 +822,22 @@ public class BacktestService {
         long strategyId = repository.promoteStrategy(strategyName, paramsJson, universe, accountCapital, runId,
                 note == null || note.isBlank() ? "promoted from backtest run " + runId : note);
         return repository.findStrategy(strategyId);
+    }
+
+    /**
+     * 聚合行的样本外回撤（%）：从 metrics jsonb 的 {@code outOfSample.maxDrawdownPct} 读；读不到返回 NaN
+     * （旧批次没有该字段时不做提升闸，保持向后兼容）。
+     */
+    private double oosDrawdownOf(BacktestResultRow target) {
+        try {
+            JsonNode metrics = objectMapper.readTree(target.metrics());
+            JsonNode node = metrics == null ? null : metrics.get("outOfSample");
+            JsonNode dd = node == null ? null : node.get("maxDrawdownPct");
+            return dd != null && dd.isNumber() ? dd.asDouble() : Double.NaN;
+        } catch (RuntimeException ex) {
+            log.warn("metrics json of result {} unreadable: {}", target.id(), ex.toString());
+            return Double.NaN;
+        }
     }
 
     /**
@@ -987,7 +1025,7 @@ public class BacktestService {
             return peak > 0d && Double.isFinite(peak) ? peak : 0d;
         }
 
-        Summary summary(double accountCapitalUsd) {
+        Summary summary(double accountCapitalUsd, double perCoinBudgetUsd) {
             double isReturn = coins == 0 ? 0d : isReturnSum / coins;
             double isDrawdown = coins == 0 ? 0d : isDrawdownSum / coins;
             // F9：OOS 用自己样本数做分母；用 IS 的 coins 会把"没有 OOS 成交的币"当成 0 收益混进来以外的
@@ -1003,12 +1041,17 @@ public class BacktestService {
             double oosBench = oosCoins == 0 ? 0d : oosBenchSum / oosCoins;
             double isExcess = isCapital - isBench;
             double oosExcess = oosCapital - oosBench;
-            double score = 0.6d * isExcess + 0.4d * oosExcess - 0.3d * isDrawdown;
+            double score = scoreOf(oosReturn, oosExcess, oosDrawdown, liquidations);
             String verdict = verdictFor(isTrades, isReturn, oosReturn, oosTrades, oosDrawdown, liquidations,
                     isDrawdown, oosExcess, isPeakMarginSum, accountCapitalUsd);
+            // 两个资金口径必须分开：峰值已用保证金回答「同时满仓要多大账户」，每币预算回答
+            // 「按现行分配能不能开出来」；混成一个数会让小账户看到虚高的「收益率」。
+            double returnOnPeakMargin = isPeakMarginSum > 0d ? isPnlSum / isPeakMarginSum * 100d : 0d;
+            double returnOnBudget = perCoinBudgetUsd > 0d ? isPnlSum / perCoinBudgetUsd * 100d : 0d;
             return new Summary(score, isReturn, isDrawdown, coins == 0 ? 0d : isSharpeSum / coins, winRate,
                     isPnlSum, isTrades, oosTrades, oosReturn, oosDrawdown, liquidations, coins, oosCoins, verdict,
-                    isCapital, oosCapital, isBench, oosBench, isExcess, oosExcess, isPeakMarginSum);
+                    isCapital, oosCapital, isBench, oosBench, isExcess, oosExcess, isPeakMarginSum,
+                    returnOnPeakMargin, returnOnBudget);
         }
     }
 
@@ -1037,12 +1080,32 @@ public class BacktestService {
         }
         boolean fitsAccount = !(accountCapitalUsd > 0d)
                 || ShadowMath.allowsLayer(accountCapitalUsd, 0d, 0d, portfolioPeakMarginUsd);
-        if (isReturn > 0d && oosReturn > 0d && oosTrades >= MIN_OOS_TRADES
-                && oosDrawdown < MAX_OOS_DRAWDOWN_PCT && liquidations == 0
-                && isDrawdown < MAX_IS_DRAWDOWN_PCT && oosExcess > 0d && fitsAccount) {
+        // 过硬闸：数据量、强平、两段回撤、共享账户容量。任一不满足，收益再高也不进候选。
+        boolean capitalSafe = oosDrawdown < MAX_OOS_DRAWDOWN_PCT && isDrawdown < MAX_IS_DRAWDOWN_PCT
+                && liquidations == 0 && fitsAccount;
+        boolean enoughData = oosTrades >= MIN_OOS_TRADES;
+        // 软闸：要么两段都是真赚，要么跑赢同期买入持有且 OOS 亏损不超过 10%。
+        // 旧规则只认 profitable，整批 4000 组里没有一个两段都为正的组合，于是连续 6 天零候选——
+        // 判定变成了「宁缺毋滥」的开关而不是筛子。加 beatsHold 分支把「跑赢 beta 的小幅回撤」
+        // 也纳入候选池（-10% 地板防止把亏损包装成超额）。
+        boolean profitable = isReturn > 0d && oosReturn > 0d;
+        // 样本内超额（isExcess）不在本方法签名里，用 isReturn > -10 替代「样本内也没崩」。
+        boolean beatsHold = oosExcess > 0d && oosReturn > -10d && isReturn > -10d;
+        if (capitalSafe && enoughData && (profitable || beatsHold)) {
             return "CANDIDATE";
         }
         return "REJECT";
+    }
+
+    /**
+     * 排序分（可单测的纯函数）：样本外绝对收益是主项，超额只做同分 tiebreak，强平按次重罚。
+     *
+     * <p>OOS 收益封顶 50%：小币极值（实测 UP +772%、2Z +745%）会把排名整体带偏；强平封顶 5 次是因为
+     * 一次以上强平已经是结构性缺陷，第 6 次的边际惩罚没有信息量。</p>
+     */
+    static double scoreOf(double oosReturn, double oosExcess, double oosDrawdown, int liquidations) {
+        double cappedReturn = Math.max(-100d, Math.min(oosReturn, 50d));
+        return cappedReturn + 0.3d * oosExcess - 0.5d * oosDrawdown - 2.0d * Math.min(liquidations, 5);
     }
 
     private record Summary(double score, double meanInSampleReturnPct, double meanInSampleDrawdownPct,
@@ -1050,7 +1113,8 @@ public class BacktestService {
             double meanOutOfSampleReturnPct, double meanOutOfSampleDrawdownPct, int liquidations, int coins,
             int oosCoins, String verdict, double meanInSampleCapitalReturnPct, double meanOutOfSampleCapitalReturnPct,
             double meanInSampleBenchmarkPct, double meanOutOfSampleBenchmarkPct, double meanInSampleExcessPct,
-            double meanOutOfSampleExcessPct, double portfolioPeakMarginUsd) {
+            double meanOutOfSampleExcessPct, double portfolioPeakMarginUsd, double returnOnPeakMarginPct,
+            double returnOnBudgetPct) {
 
         double coinWinRatePct() {
             return winRate;

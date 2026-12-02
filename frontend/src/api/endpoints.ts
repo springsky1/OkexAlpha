@@ -73,6 +73,14 @@ export const EP = {
   strategyShadowClose: (id: string) =>
     '/api/v1/strategy/shadow/positions/' + encodeURIComponent(id) + '/close',
 
+  /* 选币筛选 → 开单信号：手动跑一轮、看明细、采纳开影子单 */
+  strategyScreenerLatest: '/api/v1/strategy/screener/latest',
+  strategyScreenerRows: '/api/v1/strategy/screener/rows',
+  strategyScreenerRun: '/api/v1/strategy/screener/run',
+  strategyScreenerSignals: '/api/v1/strategy/screener/signals',
+  strategyScreenerTake: (id: number) =>
+    '/api/v1/strategy/screener/signals/' + encodeURIComponent(id) + '/take',
+
   strategyStrategies: '/api/v1/strategy/strategies',
   strategyStrategy: (id: string) => '/api/v1/strategy/strategies/' + encodeURIComponent(id),
 
@@ -96,6 +104,12 @@ export const EP = {
   accountExchangeOrders: '/api/v1/account/exchange/orders',
   accountExchangePositions: '/api/v1/account/exchange/positions',
   accountExchangeFills: '/api/v1/account/exchange/fills',
+
+  /* 运行中的订单：两类运行项（永续合约 / 永续合约马丁）+ 单项收益曲线；影子策略只记账，不进这张表 */
+  accountRunning: '/api/v1/account/running',
+  accountRunningEquity: '/api/v1/account/running/equity',
+  /* 手动同步：补一个曲线采样点后重取运行中列表（纯本地，不打交易所） */
+  accountRunningSync: '/api/v1/account/running/sync',
 
   /* 回测参数范围预设 */
   strategyBacktestPresets: '/api/v1/strategy/backtests/presets',

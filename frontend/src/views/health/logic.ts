@@ -108,6 +108,29 @@ export function healthChecksInfo(offset: number, count: number): string {
   return count ? pagerInfo(offset, count) : '暂无数据'
 }
 
+/* 解析 hash 里的查询串（#/health?tab=bots&object=123）。
+ * 体检页被「我的订单 → 运行中」的健康度徽标深链跳转，链接形态就是 hash，
+ * 所以这里不依赖 Router 实例，纯字符串解析：单测与 iframe 场景都能用。 */
+export function queryOfHash(hash: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  const text = String(hash || '')
+  const q = text.indexOf('?')
+  if (q < 0) return out
+  const parts = text.slice(q + 1).split('&')
+  for (let i = 0; i < parts.length; i++) {
+    if (!parts[i]) continue
+    const eq = parts[i].indexOf('=')
+    const k = eq < 0 ? parts[i] : parts[i].slice(0, eq)
+    const v = eq < 0 ? '' : parts[i].slice(eq + 1)
+    try {
+      out[decodeURIComponent(k)] = decodeURIComponent(v)
+    } catch (err) {
+      out[k] = v
+    }
+  }
+  return out
+}
+
 /* 体检明细表：时间 / 规则 / level / scope / instId / message / metric */
 export function healthChecksCols(): Col[] {
   return [

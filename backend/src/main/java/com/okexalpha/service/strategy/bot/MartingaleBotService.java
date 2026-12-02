@@ -8,9 +8,11 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.client.OkxTradeClient;
+import com.okexalpha.domain.CoinProfile;
 import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.repository.ShadowRepository;
@@ -18,6 +20,8 @@ import com.okexalpha.repository.StrategyRepository;
 import com.okexalpha.service.strategy.shadow.ShadowEngine;
 import com.okexalpha.strategy.engine.ShadowSizing;
 import com.okexalpha.strategy.engine.StrategyParams;
+import com.okexalpha.strategy.health.CoinProfileService;
+import com.okexalpha.strategy.health.LayerStepPolicy;
 
 import tools.jackson.databind.JsonNode;
 
@@ -67,12 +71,27 @@ public class MartingaleBotService {
     private final StrategyRepository strategyRepository;
     private final ShadowEngine shadowEngine;
 
+    /**
+     * 币种画像来源（可缺省）：取到 sigma 时按波动决定加仓层距，取不到就沿用配置值。
+     *
+     * <p>可为 null：单测里的 4 参构造不注入它，行为与旧版完全一致。</p>
+     */
+    private final CoinProfileService coinProfileService;
+
     public MartingaleBotService(OkxTradeClient tradeClient, ShadowRepository shadowRepository,
             StrategyRepository strategyRepository, ShadowEngine shadowEngine) {
+        this(tradeClient, shadowRepository, strategyRepository, shadowEngine, null);
+    }
+
+    @Autowired
+    public MartingaleBotService(OkxTradeClient tradeClient, ShadowRepository shadowRepository,
+            StrategyRepository strategyRepository, ShadowEngine shadowEngine,
+            CoinProfileService coinProfileService) {
         this.tradeClient = tradeClient;
         this.shadowRepository = shadowRepository;
         this.strategyRepository = strategyRepository;
         this.shadowEngine = shadowEngine;
+        this.coinProfileService = coinProfileService;
     }
 
     // ------------------------------------------------------------------ 只读
@@ -240,6 +259,9 @@ public class MartingaleBotService {
                 : Math.max(MIN_INIT_ORD_AMT_USD, round2(minMarginUsd * factor));
         double safetyOrdAmt = Math.max(MIN_INIT_ORD_AMT_USD, round2(initOrdAmt * Math.max(1d, params.layerScale())));
         int maxSafetyOrds = Math.max(0, Math.min(50, params.maxLayers() - 1));
+        // 层距按本币波动决定（见 LayerStepPolicy）：固定的 3% 对 BTC 等于 6.7 倍小时波动（几天等不到第二层），
+        // 对 1h 波动 3% 的小币只值 1 倍小时波动（几小时打满全部层位，满仓扛到强平）。
+        LayerStepPolicy.Decision step = layerStep(id, params, lever);
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("algoOrdType", ALGO_TYPE_CONTRACT_DCA);
@@ -250,7 +272,7 @@ public class MartingaleBotService {
         body.put("maxSafetyOrds", String.valueOf(maxSafetyOrds));
         if (maxSafetyOrds > 0) {
             body.put("safetyOrdAmt", fmt(safetyOrdAmt));
-            body.put("pxSteps", fmt(params.layerStepPct() / 100d));
+            body.put("pxSteps", fmtStep(step.stepPct() / 100d));
             body.put("pxStepsMult", fmt(PX_STEPS_MULT_DEFAULT));
             body.put("volMult", fmt(Math.max(1d, params.layerScale())));
         }
@@ -270,8 +292,19 @@ public class MartingaleBotService {
         paramsMap.put("side", params.side());
         paramsMap.put("leverage", lever);
         paramsMap.put("maxSafetyOrds", maxSafetyOrds);
-        paramsMap.put("pxSteps", fmt(params.layerStepPct() / 100d));
+        paramsMap.put("pxSteps", fmtStep(step.stepPct() / 100d));
         paramsMap.put("pxStepsMult", fmt(PX_STEPS_MULT_DEFAULT));
+        paramsMap.put("layerStepSource", step.source());
+        paramsMap.put("layerStepConfiguredPct", step.configuredStepPct());
+        if (step.sigma1hPct() != null) {
+            paramsMap.put("sigma1hPct", step.sigma1hPct());
+        }
+        if (step.stepsInSigma() != null) {
+            paramsMap.put("stepsInSigma", step.stepsInSigma());
+        }
+        if (!step.warnings().isEmpty()) {
+            paramsMap.put("layerStepWarnings", step.warnings());
+        }
         paramsMap.put("volMult", fmt(Math.max(1d, params.layerScale())));
         paramsMap.put("tpPct", fmt(params.takeProfitPct() / 100d));
         paramsMap.put("slPct", fmt(slPct(params)));
@@ -289,9 +322,13 @@ public class MartingaleBotService {
 
         String notice = "首单保证金 " + fmt(initOrdAmt) + "U（平台最小下单名义 " + fmt(minNotionalUsd)
                 + "U / 杠杆 " + lever + "），加仓 " + maxSafetyOrds + " 层、每层 " + fmt(safetyOrdAmt)
-                + "U，加仓间距 " + fmt(params.layerStepPct() / 100d) + "×" + PX_STEPS_MULT_DEFAULT
+                + "U，加仓间距 " + fmtStep(step.stepPct() / 100d) + "×" + PX_STEPS_MULT_DEFAULT
+                + (LayerStepPolicy.SOURCE_SIGMA.equals(step.source())
+                        ? "（按该币 1h 波动 " + fmt(step.sigma1hPct()) + "% 的 2 倍确定）"
+                        : "（配置值，该币波动样本不足）")
                 + "，止盈 " + fmt(params.takeProfitPct() / 100d) + "，止损 " + fmt(slPct(params))
-                + "，机器人总投入保证金 " + fmt(investmentUsd) + "U";
+                + "，机器人总投入保证金 " + fmt(investmentUsd) + "U"
+                + (step.warnings().isEmpty() ? "" : "；注意：" + String.join("；", step.warnings()));
         return new Plan(id, body, paramsMap, notice, round2(investmentUsd), round2(investmentUsd * lever));
     }
 
@@ -304,6 +341,24 @@ public class MartingaleBotService {
      * 折算成价格就是 {@code sl% / 杠杆}。lever=1 时两者相同，所以历史策略（全是 lev=1）不受影响；
      * lever>1 若不折算，真实机器人的止损会比回测宽整整一个杠杆倍数。</p>
      */
+    /**
+     * 取本币画像并决定层距；画像服务缺省或取不到时按配置值走（source=CONFIG）。
+     *
+     * <p>这里刻意吞掉画像异常：层距是「优化项」，读不到画像不应该让建仓直接失败。</p>
+     */
+    private LayerStepPolicy.Decision layerStep(String instId, StrategyParams params, int lever) {
+        Double sigma1hPct = null;
+        if (coinProfileService != null) {
+            try {
+                sigma1hPct = coinProfileService.latest(instId).map(CoinProfile::sigma1hPct).orElse(null);
+            } catch (RuntimeException ex) {
+                log.warn("读取 {} 的币种画像失败，层距沿用配置值：{}", instId, ex.toString());
+            }
+        }
+        return LayerStepPolicy.decide(sigma1hPct, params.layerStepPct(), params.stopLossPct(), lever,
+                params.maxLayers());
+    }
+
     static double slPct(StrategyParams params) {
         double lever = Math.max(1d, params.leverage());
         return params.stopLossPct() / 100d / lever;
@@ -331,6 +386,15 @@ public class MartingaleBotService {
         JsonNode node = data.get(0);
         String algoId = node.path("algoId").asText("");
         return algoId.isBlank() ? null : algoId;
+    }
+
+    /**
+     * 层距用百分数谁写：{@code pxSteps} 是「0.024 = 2.4%」，两位小数会把 2.4% 舍成 2%
+     * （17% 的相对误差，足以让按波动算出的层距完全失效），所以这里保 4 位。
+     */
+    private static String fmtStep(double value) {
+        double rounded = Math.round(value * 10000d) / 10000d;
+        return java.math.BigDecimal.valueOf(rounded).stripTrailingZeros().toPlainString();
     }
 
     private static String fmt(double value) {

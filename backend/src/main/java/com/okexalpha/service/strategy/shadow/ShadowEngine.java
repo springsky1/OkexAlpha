@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,7 @@ import com.okexalpha.error.BadRequestException;
 import com.okexalpha.domain.ShadowPositionRow;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.repository.ShadowRepository.ShadowStrategyRow;
+import com.okexalpha.strategy.engine.ParamFingerprint;
 import com.okexalpha.strategy.engine.ShadowMath;
 import com.okexalpha.strategy.engine.ShadowSizing;
 import com.okexalpha.strategy.engine.StrategyParams;
@@ -196,6 +198,9 @@ public class ShadowEngine {
             Map<String, Double> prices = active.isEmpty() && manual.isEmpty() ? Map.of() : prices();
             lastPrices = prices;
             int maxPositions = Math.max(1, properties.strategy().trading().maxShadowPositions());
+            // 参数指纹去重表：币|方向|指纹。只对「本币本方向已有同参持仓」跳过，避免同一段行情被记多份样本。
+            Set<String> openFingerprints = fingerprints();
+            int duplicates = 0;
             for (ShadowStrategyRow strategy : active) {
                 StrategyParams params;
                 try {
@@ -227,7 +232,12 @@ public class ShadowEngine {
                             skipped++;
                             continue;
                         }
-                        if (openPosition(strategy, params, instId, px, longSide)) {
+                        if (!fingerprintFree(openFingerprints, params, instId, longSide)) {
+                            duplicates++;
+                            skipped++;
+                            continue;
+                        }
+                        if (openPosition(strategy, params, instId, px, longSide, openFingerprints)) {
                             opened++;
                             strategyOpen++;
                         } else {
@@ -269,7 +279,8 @@ public class ShadowEngine {
             snapshot(strategies);
             long duration = System.currentTimeMillis() - start;
             lastNote = "strategies=" + strategies + " opened=" + opened + " closed=" + closed + " layered=" + layered
-                    + " marked=" + marked + " skipped=" + skipped;
+                    + " marked=" + marked + " skipped=" + skipped
+                    + (duplicates > 0 ? " duplicateParams=" + duplicates : "");
             log.debug("shadow tick {}", lastNote);
             return new TickResult(strategies, opened, closed, layered, marked, skipped, duration, lastNote);
         } catch (RuntimeException ex) {
@@ -366,8 +377,46 @@ public class ShadowEngine {
                 && minOrder.notionalPerContractUsd() != null && minOrder.notionalPerContractUsd() > 0d;
     }
 
+    /**
+     * 当前 OPEN 持仓的「币|方向|指纹」集合。
+     *
+     * <p>取不到（表还没有该列、或库抖动）时返回空集合：宁可少去重，也不能让整个影子 tick 挂掉。</p>
+     */
+    private Set<String> fingerprints() {
+        try {
+            List<String> keys = repository.openFingerprintKeys();
+            return keys == null || keys.isEmpty() ? new HashSet<>() : new HashSet<>(keys);
+        } catch (RuntimeException ex) {
+            log.warn("读取影子参数指纹失败，本轮不做同参去重：{}", ex.toString());
+            return new HashSet<>();
+        }
+    }
+
+    /**
+     * 本币本方向是否还没有同参持仓。
+     *
+     * <p>指纹为 null（历史行/参数不可用）时一律放行——去重是优化，不是正确性要求。</p>
+     */
+    private static boolean fingerprintFree(Set<String> openFingerprints, StrategyParams params, String instId,
+            boolean longSide) {
+        String fingerprint = ParamFingerprint.of(params);
+        if (fingerprint == null) {
+            return true;
+        }
+        return !openFingerprints.contains(fingerprintKey(instId, longSide, fingerprint));
+    }
+
+    private static String fingerprintKey(String instId, boolean longSide, String fingerprint) {
+        return instId + "|" + (longSide ? StrategyParams.LONG : StrategyParams.SHORT) + "|" + fingerprint;
+    }
+
     private boolean openPosition(ShadowStrategyRow strategy, StrategyParams params, String instId, double px,
             boolean longSide) {
+        return openPosition(strategy, params, instId, px, longSide, null);
+    }
+
+    private boolean openPosition(ShadowStrategyRow strategy, StrategyParams params, String instId, double px,
+            boolean longSide, Set<String> openFingerprints) {
         MinOrderRow minOrder = repository.findMinOrder(instId);
         if (!usable(minOrder)) {
             return false;
@@ -411,8 +460,12 @@ public class ShadowEngine {
         long now = System.currentTimeMillis();
         repository.insertOrder(strategy.id(), instId, longSide ? "buy" : "sell", "market", sz, entry, notional,
                 "FILLED", REASON_OPEN, now);
+        String fingerprint = ParamFingerprint.of(params);
         repository.insertPosition(strategy.id(), instId, longSide ? StrategyParams.LONG : StrategyParams.SHORT, sz,
-                entry, px, notional, 0d, params.leverage(), liq, margin);
+                entry, px, notional, 0d, params.leverage(), liq, margin, fingerprint);
+        if (openFingerprints != null && fingerprint != null) {
+            openFingerprints.add(fingerprintKey(instId, longSide, fingerprint));
+        }
         warnIfInconsistent(instId, notional, sz, contract.ctVal(), entry, contract.inverse());
         return true;
     }

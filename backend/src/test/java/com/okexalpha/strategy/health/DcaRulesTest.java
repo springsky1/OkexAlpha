@@ -123,12 +123,15 @@ class DcaRulesTest {
     }
 
     @Test
-    @DisplayName("未设止损不报不一致：那是策略选择，不是故障")
-    void noStopIsNotUnprotected() {
+    @DisplayName("未设止损不报不一致，但要 WATCH：裸仓只剩强平这一道边界")
+    void noStopIsNotUnprotectedButIsWatched() {
         C ctx = new C();
         ctx.plan = plan(0d);
 
-        assertThat(botRule(ctx, HealthRules.DCA_UNPROTECTED).level()).isEqualTo(HealthLevel.OK);
+        RuleResult bare = botRule(ctx, HealthRules.DCA_UNPROTECTED);
+        assertThat(bare.level()).isEqualTo(HealthLevel.WATCH);
+        assertThat(bare.blocking()).isFalse();
+        assertThat(bare.message()).contains("未设止损");
         assertThat(botRule(ctx, HealthRules.DCA_STOP_TOO_TIGHT).level()).isEqualTo(HealthLevel.OK);
     }
 

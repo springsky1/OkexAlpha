@@ -10,6 +10,7 @@ import {
   healthListMeta,
   healthSummaryHtml,
   healthSummaryMeta,
+  queryOfHash,
   summarizeHealth
 } from '../src/views/health/logic'
 import { apiGet, apiPost } from '../src/api/client'
@@ -100,7 +101,7 @@ describe('health/logic 纯函数', () => {
 /* apiGet 的统一桩：各 tab 只拉自己的数据，这里按 path 分派。
  * accuracy 默认给空数组——v-show 隐藏的 tab 仍然渲染在 DOM 里，
  * 给它喂数据会让「原始明细」那条 .health-pill 计数断言莫名多出来。 */
-function mockGet(accuracyRows: any[] = [], coinRows: any[] = []): void {
+function mockGet(accuracyRows: any[] = [], coinRows: any[] = [], botRows: any[] = []): void {
   vi.mocked(apiGet).mockImplementation((path: string) => {
     if (path === EP.strategyHealthRules) {
       return Promise.resolve([
@@ -111,7 +112,7 @@ function mockGet(accuracyRows: any[] = [], coinRows: any[] = []): void {
       ] as never)
     }
     if (path === EP.strategyHealthCoins) return Promise.resolve(coinRows as never)
-    if (path === EP.strategyHealthBots) return Promise.resolve([] as never)
+    if (path === EP.strategyHealthBots) return Promise.resolve(botRows as never)
     if (path === EP.strategyHealthSystem)
       return Promise.resolve({ lastRunAtMs: 0, portfolio: { rules: [] }, system: { rules: [] } } as never)
     if (path === EP.strategyHealthVerdicts) return Promise.resolve([] as never)
@@ -238,5 +239,37 @@ describe('HealthView 组件', () => {
     })
     expect(toast).toHaveBeenCalledWith('已静音 24 小时（命中 7 条规则）', 'ok')
     w.unmount()
+  })
+
+  it('深链参数从 hash 里解析：运行中的健康度徽标跳过来要能落到对应对象', () => {
+    expect(queryOfHash('#/health?tab=bots&object=412')).toEqual({ tab: 'bots', object: '412' })
+    expect(queryOfHash('#/health')).toEqual({})
+    expect(queryOfHash('')).toEqual({})
+    expect(queryOfHash('#/health?tab=coins&object=BTC-USDT-SWAP&x=1')).toEqual({
+      tab: 'coins',
+      object: 'BTC-USDT-SWAP',
+      x: '1'
+    })
+  })
+
+  it('深链落到按机器人 tab 并选中该对象', async () => {
+    const origin = window.location.hash
+    window.location.hash = '#/health?tab=bots&object=B2'
+    mockGet([], [], [
+      { objectKind: 'BOT', objectId: 'B1', worstLevel: 'OK', tags: [], rules: [] },
+      { objectKind: 'BOT', objectId: 'B2', worstLevel: 'WATCH', tags: [], rules: [] }
+    ])
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    /* tab 已经切到「按机器人」：只拉机器人视图，不拉币视图 */
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthBots)
+    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthCoins)
+    /* 详情头里的下拉已经选中 B2（v-model=v1 默认选第一项，没生效就会是 B1） */
+    const botCard = w.findAll('.card').find((c) => c.text().includes('按机器人'))
+    expect(botCard).toBeTruthy()
+    const select = botCard!.find('select').element as HTMLSelectElement
+    expect(select.value).toBe('B2')
+    w.unmount()
+    window.location.hash = origin
   })
 })

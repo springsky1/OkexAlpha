@@ -106,6 +106,22 @@ public class MinOrderRepository {
         return jdbcTemplate.query(sql.toString(), ROW_MAPPER, args.toArray());
     }
 
+    /**
+     * 全部可交易合约的最小下单规格，按 instId 建索引。
+     *
+     * <p>筛选一轮要读几百个合约的规格，逐个 {@link #findById} 就是几百次查询；
+     * 这里一次取回，service 层只需要按 instId 查 map。</p>
+     */
+    public java.util.Map<String, MinOrderRow> findAllTradable() {
+        java.util.List<MinOrderRow> rows = jdbcTemplate.query(COLUMNS + " WHERE tradable ORDER BY inst_id",
+                ROW_MAPPER);
+        java.util.Map<String, MinOrderRow> out = new java.util.LinkedHashMap<>();
+        for (MinOrderRow row : rows) {
+            out.put(row.instId(), row);
+        }
+        return out;
+    }
+
     public MinOrderRow findById(String instId) {
         List<MinOrderRow> rows = jdbcTemplate.query(COLUMNS + " WHERE inst_id = ?", ROW_MAPPER, instId);
         return rows.isEmpty() ? null : rows.get(0);

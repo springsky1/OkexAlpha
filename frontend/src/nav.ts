@@ -1,5 +1,5 @@
-/* 导航注册表：16 个 hash 页面 / 3 个分组（含 Vue 新增的 order-center），与路由表保持同步。
-   「策略」放策略域（回测 / 影子订单 / 马丁策略 / 健康度 / 实盘），「账户」只放真实账户与订单。 */
+/* 导航注册表：16 个 hash 页面 / 3 个分组（订单中心已并入「我的订单」，旧 #/order-center 由路由重定向），与路由表保持同步。
+   「策略」放策略域（回测 / 选币筛选 / 影子订单 / 马丁策略 / 健康度 / 实盘），「账户」只放真实账户与订单。 */
 
 export interface NavEntry {
   route: string
@@ -28,6 +28,7 @@ export const NAV_GROUPS: { key: string; label: string; items: NavEntry[] }[] = [
     label: '策略',
     items: [
       { route: 'strategy-backtest', label: '策略回测', title: '策略回测', desc: '马丁策略参数寻优与回测结果。' },
+      { route: 'screener', label: '选币筛选', title: '选币筛选', desc: '硬过滤 + 五因子分位打分选币，按 top-n 产出开单信号；采纳信号只开影子单，v1 不自动真实下单。' },
       { route: 'shadow', label: '影子订单', title: '影子订单', desc: '影子盘订单、持仓与权益曲线。' },
       { route: 'strategies', label: '马丁策略', title: '马丁策略', desc: '影子引擎里的马丁策略实例：参数、自选合约、持仓与最近订单，可停止运行中的策略。' },
       { route: 'health', label: '健康度', title: '健康度', desc: '策略健康检查规则与检查结果。' },
@@ -39,8 +40,7 @@ export const NAV_GROUPS: { key: string; label: string; items: NavEntry[] }[] = [
     label: '账户',
     items: [
       { route: 'account', label: '账户概览', title: '账户概览', desc: 'OKX 只读账户信息：凭证脱敏展示、账户模式、余额明细与交易所持仓。本页只调用只读接口，不会下单 / 撤单 / 划转。' },
-      { route: 'orders', label: '我的订单', title: '我的订单', desc: '交易所真实订单：当前挂单与历史订单，不含影子账本。' },
-      { route: 'order-center', label: '订单中心', title: '订单中心', desc: '类似 OKX 的订单中心：当前委托 / 历史委托 / 历史仓位 / 交易账单 / 借币数据 / 资金账单。' }
+      { route: 'orders', label: '我的订单', title: '我的订单', desc: '运行中的订单（永续合约 / 永续合约马丁，含收益曲线；影子策略只在「影子交易」页）与订单中心六个 tab：当前委托 / 历史委托 / 历史仓位 / 交易账单 / 借币数据 / 资金账单。' }
     ]
   }
 ]
@@ -58,7 +58,8 @@ export const ALL_ROUTES: string[] = NAV_GROUPS.reduce(
   []
 )
 
-/* 已迁移到 Vue 的页面（P2 起 15 个页面全部完成迁移，仍保留该表以便随时回退某个页面） */
+/* 已迁移到 Vue 的页面（P2 起全部页面完成迁移，仍保留该表以便随时回退某个页面）。
+   order-center 已并入 orders，保留在表里只为让旧链接仍由 Vue 承接而不是落 legacy iframe。 */
 export const MIGRATED_ROUTES: string[] = [
   'status',
   'klines',
@@ -69,6 +70,7 @@ export const MIGRATED_ROUTES: string[] = [
   'sync',
   'data',
   'strategy-backtest',
+  'screener',
   'shadow',
   'health',
   'live',

@@ -6,6 +6,7 @@ import java.util.List;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
@@ -167,6 +168,29 @@ public class KlineRepository {
                         rs.getLong("row_count")),
                 klineType, instId, bar, fromMs, toMs);
         return rows.isEmpty() ? new Coverage(null, null, 0L) : rows.get(0);
+    }
+
+    /**
+     * 批量覆盖率：一次查出窗口内每个 instId 的最早/最晚 ts 与行数（无数据的合约不出现在结果里）。
+     *
+     * <p>筛选要对几百个合约算覆盖率，逐个 {@link #coverage} 就是几百次聚合查询；
+     * 这里按 inst_id 分组一次扫完，走的主键前缀仍是 (kline_type, bar, ts_ms)。</p>
+     */
+    public java.util.Map<String, Coverage> coverageAll(String klineType, String bar, long fromMs, long toMs) {
+        java.util.Map<String, Coverage> out = new java.util.LinkedHashMap<>();
+        // 显式声明 RowCallbackHandler：表达式体 lambda 同时满足 ResultSetExtractor 与 RowCallbackHandler，
+        // 靠推断选重载会导致「对 query 的引用不明确」而编译不过（StrategyRepository 有同样先例）。
+        RowCallbackHandler handler = (ResultSet rs) -> {
+            out.put(rs.getString("inst_id"), new Coverage(rs.getObject("min_ts", Long.class),
+                    rs.getObject("max_ts", Long.class), rs.getLong("row_count")));
+        };
+        jdbcTemplate.query("""
+                SELECT inst_id, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts, COUNT(*) AS row_count
+                  FROM okx_kline
+                 WHERE kline_type = ? AND bar = ? AND ts_ms >= ? AND ts_ms <= ?
+                 GROUP BY inst_id
+                """, handler, klineType, bar, fromMs, toMs);
+        return out;
     }
 
     /**

@@ -27,10 +27,37 @@ class BacktestVerdictTest {
     }
 
     @Test
-    @DisplayName("OOS 超额收益 <= 0（只是吃 beta）→ REJECT")
-    void noExcessOverBenchmarkRejects() {
-        assertThat(BacktestService.verdictFor(214, 120d, 30d, 60, 12d, 0, 20d, 0d)).isEqualTo("REJECT");
-        assertThat(BacktestService.verdictFor(214, 120d, 30d, 60, 12d, 0, 20d, -15d)).isEqualTo("REJECT");
+    @DisplayName("两段收益均为正 → CANDIDATE，哪怕没跑赢买入持有（绝对盈利本身成立）")
+    void profitableWithoutExcessIsCandidate() {
+        // 新规则把「真赚」和「跑赢 beta」拆成两条并列通路：120%/30% 的双正收益靠 profitable 独立过关。
+        assertThat(BacktestService.verdictFor(214, 120d, 30d, 60, 12d, 0, 20d, 0d)).isEqualTo("CANDIDATE");
+    }
+
+    @Test
+    @DisplayName("两段都亏且没跑赢买入持有 → REJECT")
+    void lossWithoutExcessRejects() {
+        assertThat(BacktestService.verdictFor(214, 120d, -5d, 60, 12d, 0, 20d, -15d)).isEqualTo("REJECT");
+    }
+
+    @Test
+    @DisplayName("小幅亏损但两段都跑赢买入持有（OOS > -10% 地板）→ CANDIDATE")
+    void beatsHoldWithinFloorIsCandidate() {
+        assertThat(BacktestService.verdictFor(214, -3d, -5d, 60, 12d, 0, 20d, 8d)).isEqualTo("CANDIDATE");
+        // OOS 亏损越过 -10% 地板：超额再多也不进候选，避免把亏损包装成 alpha。
+        assertThat(BacktestService.verdictFor(214, -3d, -15d, 60, 12d, 0, 20d, 8d)).isEqualTo("REJECT");
+    }
+
+    @Test
+    @DisplayName("排序分：强平重罚、OOS 收益封顶 50%、OOS 回撤计负")
+    void scorePutsOutOfSampleFirst() {
+        // 50 + 0 − 0 − 0（收益封顶）
+        assertThat(BacktestService.scoreOf(80d, 0d, 0d, 0)).isEqualTo(50d);
+        // 10 + 0.3×5 − 0.5×8 − 0
+        assertThat(BacktestService.scoreOf(10d, 5d, 8d, 0)).isEqualTo(10d + 1.5d - 4d);
+        // 两次强平扣 4 分，与 4% OOS 收益同价——一天几十次强平的组合不可能靠收益补回来
+        assertThat(BacktestService.scoreOf(10d, 0d, 0d, 2)).isEqualTo(6d);
+        // 强平惩罚封顶 5 次（第 6 次不再加罚）
+        assertThat(BacktestService.scoreOf(10d, 0d, 0d, 9)).isEqualTo(10d - 10d);
     }
 
     @Test

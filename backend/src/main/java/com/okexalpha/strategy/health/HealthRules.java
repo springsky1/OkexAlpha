@@ -23,6 +23,7 @@ public final class HealthRules {
     public static final String POS_FUNDING_BLEED = "POS_FUNDING_BLEED";
     public static final String POS_LIQUIDITY_DEGRADE = "POS_LIQUIDITY_DEGRADE";
     public static final String POS_PRICE_STALE = "POS_PRICE_STALE";
+    public static final String POS_NO_PROTECTION = "POS_NO_PROTECTION";
 
     // ---------------------------------------------------------------- 马丁机器人
 
@@ -86,6 +87,12 @@ public final class HealthRules {
                 new HealthRule(POS_PRICE_STALE, HealthObjectKind.COIN, "DATA",
                         "行情陈旧",
                         "该币自身 K 线的更新间隔超过历史 p99 的三倍。此时任何距离类判断都可能是拿旧价算的，只能报 UNKNOWN，绝不能据此平仓。",
+                        HealthAction.NOTIFY, false, false),
+                new HealthRule(POS_NO_PROTECTION, HealthObjectKind.COIN, "MARGIN",
+                        "没有止损的裸仓",
+                        "该仓没有止损价，唯一的退出通道是强平价——意味着风险边界不是由你选的，而是由交易所的维持保证金率决定的。"
+                                + "真实账户里的手动永续仓都属于这一类：账户持仓接口不带止损，本地也无从得知，所以此处不可能「真的没有止损」，"
+                                + "但既然看不到就必须报出来，而不是当作安全。",
                         HealthAction.NOTIFY, false, false),
                 new HealthRule(DCA_UNPROTECTED, HealthObjectKind.BOT, "LAYER_LIMIT",
                         "止损永远轮不到执行",

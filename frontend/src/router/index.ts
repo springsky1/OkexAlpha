@@ -14,12 +14,12 @@ const VIEW_LOADERS: Record<string, () => Promise<unknown>> = {
   sync: () => import('../views/SyncView.vue'),
   data: () => import('../views/DataView.vue'),
   'strategy-backtest': () => import('../views/StrategyBacktestView.vue'),
+  screener: () => import('../views/ScreenerView.vue'),
   shadow: () => import('../views/ShadowView.vue'),
   health: () => import('../views/HealthView.vue'),
   live: () => import('../views/LiveView.vue'),
   account: () => import('../views/AccountView.vue'),
   orders: () => import('../views/OrdersView.vue'),
-  'order-center': () => import('../views/OrderCenterView.vue'),
   strategies: () => import('../views/StrategiesView.vue')
 }
 
@@ -36,6 +36,8 @@ export const router = createRouter({
   routes: [
     /* 空 hash（#/ 与无 hash）落到状态页，与 legacy 默认路由一致 */
     { path: '/', redirect: '/status' },
+    /* 订单中心已并入「我的订单」：旧书签与外部链接继续可用 */
+    { path: '/order-center', redirect: '/orders' },
     { path: '/:pathMatch(.*)*', redirect: '/status' },
     ...ALL_ROUTES.map((route) => ({
       path: '/' + route,

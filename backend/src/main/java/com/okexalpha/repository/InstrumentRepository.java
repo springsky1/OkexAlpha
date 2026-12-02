@@ -152,6 +152,20 @@ public class InstrumentRepository {
         return jdbcTemplate.queryForList("SELECT inst_type, count(*) AS cnt FROM okx_instrument GROUP BY 1 ORDER BY 2 DESC");
     }
 
+    /**
+     * 筛选池入口：全部 live 的 USDT 本位永续合约。
+     *
+     * <p>筛选每一轮只打这些标的：币本位与 USDC 本位不在 `okx_min_order` 的口径里，
+     * 期货/期权也不参与影子开单；把范围收在「能开的合约」上，后面的硬过滤才有意义。</p>
+     */
+    public List<InstrumentRow> findLiveUsdtSwaps() {
+        return jdbcTemplate.query("""
+                SELECT * FROM okx_instrument
+                 WHERE inst_type = 'SWAP' AND state = 'live' AND settle_ccy = 'USDT'
+                 ORDER BY inst_id
+                """, ROW_MAPPER);
+    }
+
     static InstrumentRow mapRow(ResultSet rs, int rowNum) throws SQLException {
         Long listTime = rs.getObject("list_time_ms") == null ? null : rs.getLong("list_time_ms");
         Long expTime = rs.getObject("exp_time_ms") == null ? null : rs.getLong("exp_time_ms");

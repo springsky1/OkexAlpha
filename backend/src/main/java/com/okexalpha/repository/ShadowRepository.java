@@ -232,18 +232,44 @@ public class ShadowRepository {
 
     public long insertPosition(Long strategyId, String instId, String side, double sz, double entryPx, double markPx,
             double notionalUsd, double unrealizedPnl, double leverage, double liqPx, double marginUsd) {
+        return insertPosition(strategyId, instId, side, sz, entryPx, markPx, notionalUsd, unrealizedPnl, leverage,
+                liqPx, marginUsd, null);
+    }
+
+    /**
+     * 同上，并记录策略参数指纹（{@code param_fingerprint}，见迁移 026）。
+     *
+     * <p>指纹为 null 的行不参与去重（历史行与手工复制开仓）。</p>
+     */
+    public long insertPosition(Long strategyId, String instId, String side, double sz, double entryPx, double markPx,
+            double notionalUsd, double unrealizedPnl, double leverage, double liqPx, double marginUsd,
+            String paramFingerprint) {
         Long id = jdbcTemplate.queryForObject("""
                 INSERT INTO okx_shadow_position (
                     strategy_id, inst_id, side, sz, entry_px, mark_px, notional_usd, unrealized_pnl, leverage,
-                    liq_px, margin_usd, status, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', now(), now())
+                    liq_px, margin_usd, param_fingerprint, status, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', now(), now())
                 RETURNING id
                 """, Long.class, strategyId, instId, side, sz, entryPx, markPx, notionalUsd, unrealizedPnl,
-                leverage, liqPx, marginUsd);
+                leverage, liqPx, marginUsd, paramFingerprint);
         if (id == null) {
             throw new IllegalStateException("insert okx_shadow_position returned no id");
         }
         return id;
+    }
+
+    /**
+     * 当前全部 OPEN 影子持仓的「币|方向|参数指纹」键集合（指纹为空的旧行不计）。
+     *
+     * <p>影子引擎每轮开头取一次，用于同一轮内跨策略去重：参数逐字相同的两个策略
+     * 不应该在同一个币上各记一份样本。</p>
+     */
+    public List<String> openFingerprintKeys() {
+        return jdbcTemplate.query("""
+                SELECT inst_id || '|' || side || '|' || param_fingerprint AS k
+                FROM okx_shadow_position
+                WHERE status = 'OPEN' AND param_fingerprint IS NOT NULL
+                """, (rs, rowNum) -> rs.getString("k"));
     }
 
     /** 更新持仓（加仓后重算均价/张数/名义/保证金/强平价，或仅刷新标记价与浮盈）。 */
@@ -644,6 +670,48 @@ public class ShadowRepository {
         int days = Math.max(1, keepDays);
         return jdbcTemplate.update("DELETE FROM okx_health_check WHERE checked_at < now() - (? || ' days')::interval",
                 days);
+    }
+
+    /**
+     * 分批清理 API 调用日志，只保留最近 {@code keepDays} 天。
+     *
+     * <p>这张表是「每次上游调用一行」的纯追加流水，只服务限流与成功率统计（窗口是分钟级），
+     * 却一直没有人清理——2026-12-02 实测 338 万行 / 606 MB，日增约 12 万行。</p>
+     *
+     * <p>为什么用子查询 LIMIT 而不是一条 DELETE：无索引列上的大 DELETE 会锁大量行、
+     * 一次产生几十万死元组，反而让 autovacuum 追不上。分批后每批都是短事务。</p>
+     *
+     * @return 本批实际删除的行数（&lt; limit 表示已经删到头）
+     */
+    public int purgeApiCallLog(int keepDays, int limit) {
+        int days = Math.max(1, keepDays);
+        int batch = Math.max(1, limit);
+        return jdbcTemplate.update("""
+                DELETE FROM okx_api_call_log
+                 WHERE id IN (SELECT id FROM okx_api_call_log
+                               WHERE requested_at < now() - (? || ' days')::interval
+                               ORDER BY requested_at LIMIT ?)
+                """, days, batch);
+    }
+
+    /**
+     * 分批清理组合快照，只保留最近 {@code keepDays} 天。
+     *
+     * <p>快照按分钟级采样（detail 是 4 KB 的 JSON），是页面上「权益曲线」的数据源；
+     * 曲线只被 LIMIT 取最近若干点，超出季度范围的行没有读者。</p>
+     *
+     * @return 本批实际删除的行数
+     */
+    public int purgePortfolioSnapshots(int keepDays, int limit) {
+        int days = Math.max(1, keepDays);
+        int batch = Math.max(1, limit);
+        return jdbcTemplate.update("""
+                DELETE FROM okx_portfolio_snapshot
+                 WHERE id IN (SELECT id FROM okx_portfolio_snapshot
+                               WHERE ts_ms < (extract(epoch FROM now())::bigint * 1000
+                                              - ?::bigint * 86400000)
+                               ORDER BY ts_ms LIMIT ?)
+                """, days, batch);
     }
 
     /** 最近一轮体检里 WARN 级结论的条数。 */

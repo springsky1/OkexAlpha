@@ -404,9 +404,14 @@ CREATE TABLE IF NOT EXISTS okx_shadow_position (
     opened_at      timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now(),
     closed_at      timestamptz,
+    param_fingerprint text,
     CONSTRAINT ck_okx_shadow_pos_status CHECK (status IN ('OPEN', 'CLOSED'))
 );
 CREATE INDEX IF NOT EXISTS idx_okx_shadow_pos_status ON okx_shadow_position (status, inst_id);
+-- 参数指纹去重（026）：同币同方向的同参策略只留一份影子样本
+CREATE INDEX IF NOT EXISTS idx_okx_shadow_pos_fingerprint
+    ON okx_shadow_position (inst_id, side, param_fingerprint)
+    WHERE status = 'OPEN';
 
 -- 22. 策略健康度检查（@Scheduled 每 60s 一轮，每次每规则一行）
 CREATE TABLE IF NOT EXISTS okx_health_check (
@@ -761,3 +766,120 @@ COMMENT ON COLUMN okx_health_action_log.action IS
     'NOTIFY / BLOCK_NEW / REDUCE_HALF / CLOSE_ALL，取值来自 HealthAction';
 COMMENT ON COLUMN okx_health_action_log.operator IS
     'SYSTEM = 体检自动执行；其它值为人工操作的标识';
+
+-- 33. 运行中订单的权益曲线：每个运行项（持仓 / 马丁机器人 / 影子策略）一分钟一个采样点。
+-- 与 db/migrations/022_running_equity.sql 等价。
+CREATE TABLE IF NOT EXISTS okx_running_equity (
+    id                 bigserial PRIMARY KEY,
+    item_kind          text NOT NULL,
+    item_key           text NOT NULL,
+    ts_ms              bigint NOT NULL,
+    equity_usd         double precision,
+    invested_usd       double precision,
+    realized_pnl_usd   double precision,
+    unrealized_pnl_usd double precision,
+    total_pnl_usd      double precision,
+    return_pct         double precision,
+    detail             jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (item_kind, item_key, ts_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_okx_running_equity_item
+    ON okx_running_equity (item_kind, item_key, ts_ms DESC);
+
+COMMENT ON TABLE okx_running_equity IS
+    '运行中订单权益曲线：每个运行项（持仓/马丁/影子策略）每分钟一行，由 RunningEquitySampler 追加，只写不改';
+COMMENT ON COLUMN okx_running_equity.item_kind IS
+    'PERP = 交易所实时持仓；MARTINGALE = 官方合约马丁机器人；SHADOW = 本地影子策略';
+COMMENT ON COLUMN okx_running_equity.item_key IS
+    'PERP = instId|posSide；MARTINGALE = algoId；SHADOW = strategy-<id>（与接口 key 字段完全一致）';
+COMMENT ON COLUMN okx_running_equity.equity_usd IS
+    '权益 = invested_usd + total_pnl_usd；任一为 null 时本列也是 null（不猜）';
+COMMENT ON COLUMN okx_running_equity.detail IS
+    '预留明细位：当前采样不写内容，恒为默认空对象 {}';
+
+-- 34~36. 筛选开单（StrategyScreener）三张表。
+-- 与 db/migrations/023_strategy_screener.sql / 024_screener_schema_sync.sql 等价：
+-- 跑迁移的库和只跑 auto-init 的库必须得到同一套表，改一处就要同时改另一处。
+CREATE TABLE IF NOT EXISTS okx_screen_snapshot (
+    id             bigserial PRIMARY KEY,
+    run_id         text NOT NULL,
+    created_at_ms  bigint NOT NULL,
+    universe_size  integer NOT NULL,
+    passed_count   integer NOT NULL,
+    rejected_count integer NOT NULL,
+    weights        jsonb NOT NULL DEFAULT '{}'::jsonb,
+    params         jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_okx_screen_snapshot_time
+    ON okx_screen_snapshot (created_at_ms DESC);
+
+COMMENT ON TABLE okx_screen_snapshot IS
+    '筛选快照：每轮筛选一行，记录当轮的权重、参数与池子规模，只追加不覆盖（同 run_id 幂等）';
+COMMENT ON COLUMN okx_screen_snapshot.weights IS
+    '本轮打分权重快照：权重是配置项，改配置后旧快照必须还能解释自己的分数';
+COMMENT ON COLUMN okx_screen_snapshot.params IS
+    '本轮硬过滤阈值快照（最小上市天数、点差上限、深度下限、覆盖率下限等）';
+
+CREATE TABLE IF NOT EXISTS okx_screen_row (
+    id           bigserial PRIMARY KEY,
+    snapshot_id  bigint NOT NULL REFERENCES okx_screen_snapshot (id) ON DELETE CASCADE,
+    inst_id      text NOT NULL,
+    score        double precision,
+    rank         integer,
+    passed       boolean NOT NULL,
+    reject_code  text,
+    components   jsonb NOT NULL DEFAULT '{}'::jsonb,
+    UNIQUE (snapshot_id, inst_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_okx_screen_row_snapshot
+    ON okx_screen_row (snapshot_id, passed, rank);
+CREATE INDEX IF NOT EXISTS idx_okx_screen_row_inst
+    ON okx_screen_row (inst_id, snapshot_id DESC);
+
+COMMENT ON TABLE okx_screen_row IS
+    '筛选明细：本轮池子里每个币的分数与去留原因；被过滤掉的币也落行，否则无法回答「为什么没选它」';
+COMMENT ON COLUMN okx_screen_row.reject_code IS
+    '硬过滤命中码：NOT_USDT_SWAP / TOO_YOUNG / LEVER_TOO_LOW / NO_PROFILE / PROFILE_INSUFFICIENT / PROFILE_STALE / TOO_ILLIQUID / SPREAD_TOO_WIDE / BOOK_TOO_THIN / NOT_TRADABLE / DATA_INSUFFICIENT；通过为 null';
+COMMENT ON COLUMN okx_screen_row.components IS
+    '各因子原始值（turnover_usd_24h / spread_bps_med / exit_impact_bps / sigma_1h_pct / max_adverse_bounce_30d）与对应分位，便于复盘权重';
+
+CREATE TABLE IF NOT EXISTS okx_entry_signal (
+    id                 bigserial PRIMARY KEY,
+    snapshot_id        bigint REFERENCES okx_screen_snapshot (id) ON DELETE SET NULL,
+    inst_id            text NOT NULL,
+    side               text NOT NULL,
+    rule               text NOT NULL,
+    score              double precision,
+    rank               integer,
+    price_at_signal    double precision,
+    signal_ts_ms       bigint NOT NULL,
+    ttl_ms             bigint NOT NULL,
+    status             text NOT NULL DEFAULT 'PENDING',
+    reject_reason      text,
+    shadow_position_id bigint,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT ck_okx_entry_signal_status
+        CHECK (status IN ('PENDING', 'TAKEN', 'EXPIRED', 'REJECTED')),
+    CONSTRAINT ck_okx_entry_signal_side
+        CHECK (side IN ('LONG', 'SHORT'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_okx_entry_signal_status
+    ON okx_entry_signal (status, signal_ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_okx_entry_signal_inst
+    ON okx_entry_signal (inst_id, signal_ts_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_okx_entry_signal_snapshot_inst
+    ON okx_entry_signal (snapshot_id, inst_id);
+
+COMMENT ON TABLE okx_entry_signal IS
+    '入场信号：由某轮筛选的 Top-N 派生，带 TTL 与状态机；信号是「建议」，开单是另一件事，二者必须分开记';
+COMMENT ON COLUMN okx_entry_signal.snapshot_id IS
+    '派生它的筛选快照；快照被清理时置空而不是级联删除——信号本身仍是已发生的事实';
+COMMENT ON COLUMN okx_entry_signal.status IS
+    'PENDING 待采纳 / TAKEN 已开单 / EXPIRED 已过期 / REJECTED 被门禁或风控拒绝';

@@ -16,6 +16,7 @@ import {
   healthListMeta,
   healthSummaryHtml,
   healthSummaryMeta,
+  queryOfHash,
   summarizeHealth
 } from './health/logic'
 import {
@@ -372,7 +373,36 @@ async function runLegacyCheck(): Promise<void> {
 const polling = usePolling(() => loadActive(false), V3_POLL_MS, { enabled: auto, immediate: false })
 watch(auto, () => polling.restart())
 
+/* 深链：我的订单 → 运行中，点健康度徽标会带 ?tab=coins|bots&object=<id> 过来。
+ * 落到对应 tab 并选中该对象。只在首屏应用一次：之后用户切 tab 不该被 URL 拽回去。 */
+function applyRoutePick(): boolean {
+  const hash = typeof window !== 'undefined' && window.location ? String(window.location.hash || '') : ''
+  const q = queryOfHash(hash)
+  const tab = String(q.tab || '')
+  const objectId = String(q.object || '')
+  let changed = false
+  if (tab === 'bots' || tab === 'coins') {
+    if (active.value !== tab) {
+      active.value = tab
+      changed = true
+    }
+  }
+  if (objectId) {
+    if (active.value === 'bots') {
+      if (botPick.value !== objectId) {
+        botPick.value = objectId
+        changed = true
+      }
+    } else if (coinPick.value !== objectId) {
+      coinPick.value = objectId
+      changed = true
+    }
+  }
+  return changed
+}
+
 onMounted(() => {
+  applyRoutePick()
   void loadRules().catch(() => undefined)
   void loadActive(false)
 })

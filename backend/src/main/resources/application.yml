@@ -120,6 +120,27 @@ okx:
     enabled: true
   api-log:
     enabled: true
+  # 保留期治理：把只涨不删的四张流水表按天裁剪（RetentionService，每小时一轮）。
+  # 为什么放在这里而不是塞进 strategy：它管的是运维数据，与策略开关无关。
+  retention:
+    enabled: true
+    # 两轮之间的间隔（fixedDelay：上一轮跑完再等这么久）。
+    # 一小时一轮是因为四张表的日增都在十万行量级，没有更密的意义；反而更密只多几次空删。
+    interval-ms: 3600000
+    # 首轮延迟 3 分钟：避开启动时的迁移与 schema 校验。
+    initial-delay-ms: 180000
+    # 单批删除行数。调大 = 单事务更长、WAL 更多；调小 = 轮次更多。2 万行是实测的死元组可控点。
+    batch-size: 20000
+    # 单表单轮最多删几批（2 万 × 40 = 80 万行/轮/表），防止首次上线删积压时把 IO 打满。
+    max-batches: 40
+    # API 调用日志：只服务分钟级成功率统计，14 天足够回溯一次事故。
+    api-log-days: 14
+    # 判定流水：要等 24h 观察窗回填，30 天覆盖「回填 + 复盘」。
+    health-verdict-days: 30
+    # 组合快照：权益曲线数据，90 天足够看季度走势。
+    portfolio-snapshot-days: 90
+    # 补拉任务终态：纯审计痕迹，30 天足够回答「上周那批导了多久」。
+    backfill-task-days: 30
   db:
     # 启动时执行 db/schema.sql（幂等建表）
     auto-init: true
@@ -220,3 +241,27 @@ okx:
       max-runtime-minutes: 180
       # 轮询回测状态的间隔
       poll-interval-ms: 5000
+
+    # 独立「筛选 → 开单」模块：默认关闭。开启后每 5 分钟把全市场 USDT 永续过一遍硬过滤 + 打分排名，
+    # 再对排名前列的标的开影子单（真实单仍需人工在策略中心 /bot/create 触发）。
+    # 间隔取 5 分钟而不是更短：1H K 线一天只收 24 根，跑得更密只是重复读同一批数据。
+    screener:
+      enabled: false
+      interval-ms: 300000
+      # 只对前 10 名开单：影子账本有 50 个名额，但排名靠后的标的点差/冲击已经不支持小单进出。
+      top-n: 10
+      # 本模块自己也设一道名额上限，避免和 autopilot / 手工单抢满账本。
+      max-positions: 10
+      capital-usd: 100
+      # v1 只实现 ALWAYS_IN；BREAKOUT / EMA_CROSS 需要 1H 序列的独立求值器，暂不接。
+      entry-rule: ALWAYS_IN
+      # 信号 15 分钟有效：超过三个筛选周期行情就换了一批，旧价格没有参考意义。
+      ttl-ms: 900000
+      # 权重作用在分位上（0.5 = 中位、1 = 最大），总分 = sum(weight * pctl)，越大越好；
+      # 负向因子直接写成负数，代码里不再区分方向。与 ScreenScorer 的默认值保持一致。
+      weights:
+        turnover: 0.35
+        spread: -0.20
+        exit-impact: -0.20
+        sigma: 0.15
+        bounce: -0.10

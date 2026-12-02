@@ -203,7 +203,7 @@ class CoinHealthRulesTest {
     }
 
     @Test
-    @DisplayName("六项规则全部产出结果，缺数据也是结果而不是省略")
+    @DisplayName("八项规则全部产出结果，缺数据也是结果而不是省略")
     void alwaysEmitsEveryRule() {
         C ctx = new C();
         ctx.profile = null;
@@ -211,11 +211,31 @@ class CoinHealthRulesTest {
         ctx.spreadNowBps = null;
         List<RuleResult> results = CoinHealthRules.evaluate(ctx.build());
 
-        assertThat(results).hasSize(7);
+        assertThat(results).hasSize(8);
         assertThat(results).extracting(RuleResult::ruleId)
                 .containsExactly(HealthRules.POS_PRICE_STALE, HealthRules.POS_LIQ_PROXIMITY,
                         HealthRules.POS_STOP_PROXIMITY, HealthRules.POS_MARGIN_EROSION,
                         HealthRules.POS_HOLD_TIMEOUT, HealthRules.POS_FUNDING_BLEED,
-                        HealthRules.POS_LIQUIDITY_DEGRADE);
+                        HealthRules.POS_LIQUIDITY_DEGRADE, HealthRules.POS_NO_PROTECTION);
+    }
+
+    @Test
+    @DisplayName("没有止损的裸仓单独报出来，而不是被「距止损」规则沉默掉")
+    void bareExposureIsReported() {
+        C ctx = new C();
+        ctx.hasStop = false;
+        ctx.stopPx = 0d;
+        ctx.liqPx = 20d;
+        RuleResult result = coinRule(ctx, HealthRules.POS_NO_PROTECTION);
+
+        assertThat(result.level()).isEqualTo(HealthLevel.WATCH);
+        assertThat(result.message()).contains("没有止损价");
+        // 止损看不到时必须同时让「距止损」说得清楚，而不是静默 OK
+        RuleResult stop = coinRule(ctx, HealthRules.POS_STOP_PROXIMITY);
+        assertThat(stop.level()).isEqualTo(HealthLevel.OK);
+
+        ctx.hasStop = true;
+        ctx.stopPx = 95d;
+        assertThat(coinRule(ctx, HealthRules.POS_NO_PROTECTION).level()).isEqualTo(HealthLevel.OK);
     }
 }

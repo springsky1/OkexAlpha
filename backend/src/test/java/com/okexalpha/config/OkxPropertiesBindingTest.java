@@ -70,6 +70,18 @@ class OkxPropertiesBindingTest {
             "okx.strategy.trading.min-lot-sizing=false",
             "okx.strategy.trading.daily-batch.enabled=false",
             "okx.strategy.trading.daily-batch.cron=0 30 8 * * *",
+            "okx.strategy.screener.enabled=false",
+            "okx.strategy.screener.interval-ms=300000",
+            "okx.strategy.screener.top-n=10",
+            "okx.strategy.screener.max-positions=10",
+            "okx.strategy.screener.capital-usd=100",
+            "okx.strategy.screener.entry-rule=ALWAYS_IN",
+            "okx.strategy.screener.ttl-ms=900000",
+            "okx.strategy.screener.weights.turnover=0.35",
+            "okx.strategy.screener.weights.spread=-0.20",
+            "okx.strategy.screener.weights.exit-impact=-0.20",
+            "okx.strategy.screener.weights.sigma=0.15",
+            "okx.strategy.screener.weights.bounce=-0.10",
     };
 
     @Configuration
@@ -100,6 +112,11 @@ class OkxPropertiesBindingTest {
             assertThat(p.strategy().backtest()).as("strategy.backtest").isNotNull();
             assertThat(p.strategy().trading()).as("strategy.trading").isNotNull();
             assertThat(p.strategy().trading().dailyBatch()).as("strategy.trading.dailyBatch").isNotNull();
+            assertThat(p.strategy().screener()).as("strategy.screener").isNotNull();
+            assertThat(p.strategy().screener().weights()).as("strategy.screener.weights").isNotNull();
+            assertThat(p.strategy().screener().weights().turnover()).as("screener.weights.turnover").isEqualTo(0.35d);
+            assertThat(p.strategy().screener().weights().bounce()).as("screener.weights.bounce").isEqualTo(-0.10d);
+            assertThat(p.strategy().screener().topN()).as("screener.topN").isEqualTo(10);
             assertThat(p.strategy().health().effectiveAutoExitMode()).isEqualTo("OFF");
             assertThat(p.strategy().health().effectiveHorizonHours()).isEqualTo(4d);
         });
