@@ -120,12 +120,17 @@ okx:
     enabled: true
   api-log:
     enabled: true
-  # 保留期治理：把只涨不删的四张流水表按天裁剪（RetentionService，每小时一轮）。
+  # 保留期治理：把「只涨不删」的派生流水与回测批次按天裁剪（RetentionService，每小时一轮）。
   # 为什么放在这里而不是塞进 strategy：它管的是运维数据，与策略开关无关。
+  #
+  # 口径（2026-12-03 用户定）：
+  #   行情基础数据（okx_kline / okx_funding_rate）永久保留，不设 drop_chunks、不删一行；
+  #   K 线的体积靠 Timescale 列存压缩解决（实测 102 GB → 10 GB），不靠删。
+  #   运行产生的派生数据（下面五项）统一保留一年。
   retention:
     enabled: true
     # 两轮之间的间隔（fixedDelay：上一轮跑完再等这么久）。
-    # 一小时一轮是因为四张表的日增都在十万行量级，没有更密的意义；反而更密只多几次空删。
+    # 一小时一轮是因为各表的日增都在十万行量级，没有更密的意义；反而更密只多几次空删。
     interval-ms: 3600000
     # 首轮延迟 3 分钟：避开启动时的迁移与 schema 校验。
     initial-delay-ms: 180000
@@ -133,14 +138,21 @@ okx:
     batch-size: 20000
     # 单表单轮最多删几批（2 万 × 40 = 80 万行/轮/表），防止首次上线删积压时把 IO 打满。
     max-batches: 40
-    # API 调用日志：只服务分钟级成功率统计，14 天足够回溯一次事故。
-    api-log-days: 14
-    # 判定流水：要等 24h 观察窗回填，30 天覆盖「回填 + 复盘」。
-    health-verdict-days: 30
-    # 组合快照：权益曲线数据，90 天足够看季度走势。
-    portfolio-snapshot-days: 90
-    # 补拉任务终态：纯审计痕迹，30 天足够回答「上周那批导了多久」。
-    backfill-task-days: 30
+    # 以下五项统一 365 天（用户 2026-12-03 定的口径：派生数据保一年）。
+    # 改小不需要改代码，但改小以后历史对比会丢样本，谨慎。
+    #
+    # API 调用日志（okx_api_call_log）：调用审计，一年足够回溯任何一次限流/失败排查。
+    api-log-days: 365
+    # 健康判定流水（okx_health_verdict）：规则命中与命中率校准的原始样本。
+    # 注意 purgeOlderThan 只删已回填 24h 结果的（outcome_24h IS NOT NULL），待回填的永不删。
+    health-verdict-days: 365
+    # 组合快照（okx_portfolio_snapshot）：资产曲线，一年可看同比。
+    portfolio-snapshot-days: 365
+    # 补拉任务终态（okx_backfill_task）：审计痕迹，一年。
+    backfill-task-days: 365
+    # 回测批次（okx_backtest_run，级联清 result/trade/equity）：一年。
+    # 只删已结束的批次；PENDING/RUNNING 永远不删。
+    backtest-run-days: 365
   db:
     # 启动时执行 db/schema.sql（幂等建表）
     auto-init: true
@@ -185,6 +197,11 @@ okx:
       max-utilization-pct: 60
       # 概率折算的时间尺度（小时）：距离类判定统一折成「H 小时内被击穿的概率」。
       horizon-hours: 4
+      # 体检明细（okx_health_check）保留天数：7 → 365，与其余派生数据一致（2026-12-03 口径）。
+      # 容量提醒（重要）：这张表是 25 条规则 × 全部对象的逐轮快照，实测日增约 89 万行 / 316 MB，
+      # 满一年约 3.25 亿行 / 115 GB，比本轮瘦身释放的空间还多。如果磁盘吃紧，把这里改成 90
+      # （≈29 GB）即可，下一轮清理立即按新值生效，无需改代码。
+      retention-days: 365
       # 币种画像（sigma / 盘口 / 成交额 / 资金费分位）刷新间隔。
       profile-interval-ms: 300000
       # 盘口点差采样间隔（滚动 24h 窗口的 spreadBpsMed / P99 来源）。

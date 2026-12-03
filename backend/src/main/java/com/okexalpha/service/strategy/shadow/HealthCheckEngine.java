@@ -54,10 +54,27 @@ public class HealthCheckEngine {
     public static final String LEVEL_WARN = "WARN";
     public static final String LEVEL_FAIL = "FAIL";
 
-    /** 体检明细保留天数：只为回答「最近这轮怎么了」，更早的流水按天清理。 */
-    private static final int HEALTH_RETENTION_DAYS = 7;
+    /**
+     * 体检明细保留天数的兜底默认值（配置缺失时用）；2026-12-03 口径与其余派生数据一致取一年。
+     *
+     * <p>容量提醒：这张表是 25 条规则 × 全部对象的逐轮快照，实测日增约 89 万行 / 316 MB
+     * （2026-12-02 取证：7 天 6.03M 行 / 2215 MB）。一年 ≈ 3.25 亿行 / 115 GB，比本轮瘦身释放的空间
+     * 还多；90 天 ≈ 29 GB。磁盘吃紧时改配置 {@code okx.strategy.health.retention-days} 即可，
+     * 下一轮清理立刻按新值生效，不要改这个常量。</p>
+     */
+    private static final int DEFAULT_HEALTH_RETENTION_DAYS = 365;
     /** 清理节流：每 6 小时最多一次，不必每轮体检都去扫一遍时间条件。 */
     private static final long PURGE_INTERVAL_MS = 6L * 3600_000L;
+
+    /**
+     * 体检明细保留天数（可由 okx.strategy.health.retention-days 覆盖）。
+     *
+     * <p>用字段注入而不是加进 OkxProperties.Strategy.Health record：那个 record 的参数列表被
+     * OkxPropertiesBindingTest 与三处构造器钉死，加参数会连带改 defaults() 与绑定断言；
+     * 字段注入不动任何签名，单测里不启动 Spring 时字段保持下面的默认值。</p>
+     */
+    @org.springframework.beans.factory.annotation.Value("${okx.strategy.health.retention-days:365}")
+    private int retentionDays = DEFAULT_HEALTH_RETENTION_DAYS;
 
     private final ShadowRepository repository;
     private final ShadowEngine shadowEngine;
@@ -360,8 +377,13 @@ public class HealthCheckEngine {
     private void count(Object ignored) {
     }
 
+    /** 生效的体检保留天数：非正值退回默认值，避免误配成 0 把明细全删光。 */
+    private int healthRetentionDays() {
+        return retentionDays > 0 ? retentionDays : DEFAULT_HEALTH_RETENTION_DAYS;
+    }
+
     /**
-     * 按天清理体检明细（保留 {@value #HEALTH_RETENTION_DAYS} 天）。
+     * 按天清理体检明细（保留 {@link #healthRetentionDays()} 天，默认一年）。
      *
      * <p>不做的话这张表按 60 秒一轮、每轮数百行无限增长，最终连门禁每轮都要跑的
      * {@code max(checked_at)} 都变慢——一个监控表拖慢它自己监控的链路。</p>
@@ -376,9 +398,9 @@ public class HealthCheckEngine {
             return;
         }
         try {
-            long removed = repository.purgeHealthChecks(HEALTH_RETENTION_DAYS);
+            long removed = repository.purgeHealthChecks(healthRetentionDays());
             if (removed > 0L) {
-                log.info("health checks purged: {} rows older than {} days", removed, HEALTH_RETENTION_DAYS);
+                log.info("health checks purged: {} rows older than {} days", removed, healthRetentionDays());
             }
         } catch (RuntimeException ex) {
             log.warn("清理体检明细失败（不影响本轮判定）：{}", ex.toString());

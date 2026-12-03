@@ -177,6 +177,43 @@ public class BacktestRepository {
         return jdbcTemplate.update("DELETE FROM okx_backtest_run WHERE status NOT IN ('PENDING', 'RUNNING')");
     }
 
+    /**
+     * 按保留期删除「已结束且足够老」的回测批次，返回删掉的批次数（保留期治理用）。
+     *
+     * <p>为什么删 run 而不是逐表删子表：okx_backtest_result.run_id、okx_backtest_trade.run_id、
+     * okx_backtest_trade.result_id、okx_backtest_equity.result_id 四条外键都是 ON DELETE CASCADE，
+     * 删一个父批次就把结果（十万行级）、成交（百万行级）、资金曲线（几十万行级）一次带走，
+     * 也不会留下孤儿行。反过来先删子表会留下指向已删 result 的 trade，只能靠级联兜底。</p>
+     *
+     * <p>为什么排除 PENDING/RUNNING：正在跑的批次删了会让 countActive() 与内存里的任务对不上，
+     * deleteFinishedRuns 的注释里已经记过这个教训。</p>
+     *
+     * <p>为什么用「子查询 LIMIT + 一次 DELETE」而不是先查 id 再删：子查询与删除在同一条语句里
+     * 由同一个快照决定，不会出现「查到的 id 在这期间被别的会话删掉」的空转；这也是
+     * ShadowRepository.purgeApiCallLog 已经验证过的写法。</p>
+     *
+     * <p>时间列用 COALESCE(finished_at, created_at)：正常结束的批次有 finished_at，
+     * 老数据里可能只有 created_at，缺一不可。</p>
+     *
+     * @param keepDays 保留天数（&lt;= 0 表示不清理，返回 0）
+     * @param limit    单批最多删几个批次
+     */
+    public int purgeExpiredRuns(int keepDays, int limit) {
+        if (keepDays <= 0 || limit <= 0) {
+            return 0;
+        }
+        return jdbcTemplate.update("""
+                DELETE FROM okx_backtest_run
+                WHERE id IN (
+                    SELECT id FROM okx_backtest_run
+                    WHERE status NOT IN ('PENDING', 'RUNNING')
+                      AND COALESCE(finished_at, created_at) < now() - (? || ' days')::interval
+                    ORDER BY COALESCE(finished_at, created_at)
+                    LIMIT ?
+                )
+                """, keepDays, limit);
+    }
+
     public BacktestRunRow findRun(long id) {
         List<BacktestRunRow> rows = jdbcTemplate.query(COLUMNS + " WHERE id = ?", RUN_MAPPER, id);
         return rows.isEmpty() ? null : rows.get(0);
