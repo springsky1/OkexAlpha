@@ -78,10 +78,59 @@ public class BacktestService {
     private static final int MIN_TRADES = 10;
     /** OOS 段最少成交笔数（方案 §2.7：648 组参数 × 90 天，噪声也能凑出"OOS 为正"）。 */
     private static final int MIN_OOS_TRADES = 30;
+    /**
+     * OOS 成交笔数占 IS 成交笔数的下限：样本外没真的跑起来就不算验证过。
+     *
+     * <p>绝对下限 30 笔管不住「样本内几千笔、样本外几十笔」：实测 run 961 唯一的候选覆盖 40 币，
+     * 样本内 2961 笔、样本外只有 267 笔（比值 0.09），样本外几乎没开过仓，"OOS 为正"是极少数币的运气。
+     * OOS 段本身占回放窗口的 30%（{@link #IN_SAMPLE_RATIO}=0.7），成交笔数按比例应落在 0.4 左右，
+     * 取 0.2 留一倍余量。实测合格批次该比值是 0.50~0.76，不会被误伤。</p>
+     */
+    private static final double MIN_OOS_TRADE_RATIO = 0.2d;
+    /**
+     * 样本外段的**最低 K 线根数**：样本外只有几十根 bar 时跑出来的收益是噪声，不是验证。
+     *
+     * <p>实测 run 962（40 币池的 40–80 段）：120 币里只有 30 个币在 cut 之后还有 1H bar，
+     * 该池 40 个币里只有 2 个；其余币的「样本外」是「数据在 cut 之后就断了」，
+     * 却照样进 OOS 分母（{@code addOutOfSample} 原来只看 {@code outOfSample.size() >= 2}），
+     * 于是整批判 REJECT —— 被否掉的是币池的数据完整性，不是策略。</p>
+     */
+    static final int MIN_OOS_BARS = 100;
+    /**
+     * 样本外根数占样本内根数的下限：检验「cut 之后是不是整段都有数据」，而不是只有末尾几根。
+     *
+     * <p>OOS 段占回放窗口 30%、IS 占 70%，数据完整时该比值应在 0.4 左右；取 0.2 留一倍余量，
+     * 只淘汰「断档一半以上」的币（增量同步只补尾部时，中间整段空洞就落在这个区间）。</p>
+     */
+    static final double MIN_OOS_BAR_RATIO = 0.2d;
+    /**
+     * 整批**样本外有效币数占比**的下限：低于这个比例时，样本外统计量不代表这批参数，
+     * 整批判 {@code INSUFFICIENT}（数据缺口）而不是 {@code REJECT}（策略不合格）。
+     */
+    static final double MIN_OOS_COVERAGE_RATIO = 0.5d;
     /** OOS 段最大回撤上限（%）：马丁的回撤是收敛型亏损的先行指标。 */
     private static final double MAX_OOS_DRAWDOWN_PCT = 25d;
     /** IS 段最大回撤上限（%）：原来只卡 OOS 回撤，样本内 40%+ 回撤的杠杆组合照样能拿第一。 */
     private static final double MAX_IS_DRAWDOWN_PCT = 40d;
+    /**
+     * 风险调整闸：样本内收益 / 样本内最大回撤 的下限。
+     *
+     * <p>回撤上限是绝对闸，管不住「贴着上限」的组合：实测 run 953/954 唯一的 3 个候选是
+     * 样本内 +0.46%、最大回撤 39.02%（Calmar ≈ 0.01）——拿 39% 的回撤换 0.46% 的收益，
+     * 是纯方差而不是策略。加这条相对闸后，同一个 648 组网格在 120 币上的候选从 3 降到 0，
+     * 而 538 币批次仍有 77 个候选（该闸只淘汰收益与回撤严重不匹配的）。</p>
+     */
+    private static final double MIN_IN_SAMPLE_CALMAR = 0.1d;
+
+    /**
+     * 强平闸门的「每币允许次数」：{@code coins × 该系数}，下限 1 次、上限 5 次。
+     *
+     * <p>旧口径要求 {@code liquidations == 0}，在 1m bar × 500+ 币的全域回放里等于「永不出候选」：
+     * 实测 run 947 的 4000 组参数 100% 至少强平一次、run 949 的 648 组里 627 组有强平。
+     * 强平一次是策略在这种波动下的正常损耗，强平次数相对币数失控才是结构性缺陷，
+     * 所以改成按覆盖币数比例放宽，仍然拒绝「大面积爆仓」的参数。</p>
+     */
+    private static final double MAX_LIQUIDATIONS_PER_COIN = 0.05d;
     /**
      * 单次回测的币数上限（护栏，不是业务上限）：当前库内 live SWAP 全量 543 个，600 覆盖全市场。
      * 全量跑一次是小时级任务，耗时与币数线性相关，页面会按实测吞吐给出预估。
@@ -172,10 +221,13 @@ public class BacktestService {
             coins = new ArrayList<>(coins.subList(0, MAX_COINS));
         }
 
-        double marginUsd = request.marginUsd() != null && request.marginUsd() > 0 ? request.marginUsd()
+        // 显式给了首层保证金就是硬约束（超预算直接拒），没给才允许按每币预算自动夹紧。
+        boolean marginExplicit = request.marginUsd() != null && request.marginUsd() > 0;
+        double requestedMarginUsd = marginExplicit ? request.marginUsd()
                 : properties.strategy().trading().capitalPerCoinUsd() > 0
                         ? properties.strategy().trading().capitalPerCoinUsd()
                         : 100d;
+        double marginUsd = requestedMarginUsd;
         int maxHoldHours = clamp(request.maxHoldHours() == null ? 48 : request.maxHoldHours(), 1, 24 * 30);
         double fundingPct = request.fundingPer8hPct() == null ? 0.01d : Math.max(0d, request.fundingPer8hPct());
 
@@ -187,6 +239,35 @@ public class BacktestService {
         double accountCapitalUsd = request.accountCapitalUsd() != null && request.accountCapitalUsd() > 0
                 ? request.accountCapitalUsd()
                 : marginUsd * DEFAULT_ACCOUNT_LAYERS * Math.max(1, coins.size());
+
+        // 共享账户按币数分摊：每个币的加仓闸门只看自己分到的那一份，否则 N 个币各按全额权益判断，
+        // 加起来的敞口就是账户的 N 倍（这是旧口径下 500 币批次"必爆"的根因之一）。
+        double perCoinBudgetUsd = accountCapitalUsd / Math.max(1, coins.size());
+        // 首层保证金不能超过这一币分到的预算：否则「每币 7U 预算却下 20U 首层」，
+        // 回放一开始就超配，回撤必然 45%+，任何判据都救不回来（run 955 实测 120 币 0 候选、
+        // run 956 同参数 40 币 4 候选，差别全在每币预算 7.14U vs 21.41U）。
+        if (marginUsd > perCoinBudgetUsd) {
+            if (marginExplicit) {
+                throw new BadRequestException("首层保证金 " + round2(marginUsd) + "U 超过每币预算 "
+                        + round2(perCoinBudgetUsd) + "U（账户权益 " + round2(accountCapitalUsd) + "U ÷ "
+                        + coins.size() + " 币）：请下调 marginUsd 或减少币数，否则回测开局就超配");
+            }
+            // 自动口径要留出加仓空间：把每币预算按 8 层摊开，而不是把首层顶满预算——
+            // 顶满的话「已用保证金 + 新层 <= 预算 × 95%」恒不成立，马丁退化成只开一层的裸仓，
+            // 回测出来的收益/回撤与真实机器人（层数可配到 8 层）完全不是一个东西。
+            double autoMargin = perCoinBudgetUsd / DEFAULT_ACCOUNT_LAYERS;
+            marginUsd = Math.min(requestedMarginUsd, Math.max(autoMargin, ShadowSizing.MIN_DCA_INIT_MARGIN_USD));
+            if (marginUsd > perCoinBudgetUsd) {
+                // 连平台最小一手都放不进每币预算：这不是能靠自动推导救回来的场景，
+                // 悄悄按最小手跑只会得到一整批超配结果，必须让调用方减少币数。
+                throw new BadRequestException("账户权益 " + round2(accountCapitalUsd) + "U 分摊到 " + coins.size()
+                        + " 币后每币只有 " + round2(perCoinBudgetUsd) + "U，低于平台最小首层保证金 "
+                        + round2(ShadowSizing.MIN_DCA_INIT_MARGIN_USD) + "U：请减少币数（或提高 accountCapitalUsd）");
+            }
+            log.warn("backtest margin auto-derived {} -> {} (per-coin budget {} = accountCapital {} / {} coins, "
+                            + "{} layers)", round2(requestedMarginUsd), round2(marginUsd), round2(perCoinBudgetUsd),
+                    round2(accountCapitalUsd), coins.size(), DEFAULT_ACCOUNT_LAYERS);
+        }
 
         StrategyParams base;
         try {
@@ -241,9 +322,6 @@ public class BacktestService {
         requestMap.put("topN", topN);
         requestMap.put("marginUsd", marginUsd);
         requestMap.put("accountCapitalUsd", accountCapitalUsd);
-        // 共享账户按币数分摊：每个币的加仓闸门只看自己分到的那一份，否则 N 个币各按全额权益判断，
-        // 加起来的敞口就是账户的 N 倍（这是旧口径下 500 币批次"必爆"的根因之一）。
-        double perCoinBudgetUsd = accountCapitalUsd / Math.max(1, coins.size());
         requestMap.put("perCoinBudgetUsd", round2(perCoinBudgetUsd));
         requestMap.put("maxHoldHours", maxHoldHours);
         requestMap.put("fundingPer8hPct", fundingPct);
@@ -307,6 +385,9 @@ public class BacktestService {
             AtomicInteger coinDone = new AtomicInteger();
             // 首层名义够不到最小一手而被跳过的「币×组合」评估数：> 0 说明这批参数的资金假设与真实下单量脱节
             AtomicInteger untradable = new AtomicInteger();
+            // 样本外数据不够（cut 之后断档）而被排除在 OOS 统计之外的币数：整批覆盖不足时判 INSUFFICIENT，
+            // 而不是把这批参数判成 REJECT——被否掉的是币池的数据完整性，不是策略。
+            AtomicInteger oosSkipped = new AtomicInteger();
             // 按波次提交：每个币的 1m 序列要常驻内存，600 个币一次性并发会把堆打爆，
             // 也会顶穿 executor 队列。波大小 = 回测线程数，行为与线程池直接跑等价。
             int wave = Math.max(1, properties.strategy().backtest().threads());
@@ -315,7 +396,8 @@ public class BacktestService {
                 List<CompletableFuture<Void>> futures = new ArrayList<>(wave);
                 for (String instId : coins.subList(from, Math.min(coins.size(), from + wave))) {
                     futures.add(CompletableFuture.runAsync(
-                            () -> coarsePass(runId, plan, instId, combos, totals, coinDone, untradable), executor));
+                            () -> coarsePass(runId, plan, instId, combos, totals, coinDone, untradable, oosSkipped),
+                            executor));
                 }
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
                 if (canceled(runId)) {
@@ -331,6 +413,10 @@ public class BacktestService {
                 log.warn("backtest {} skipped {} coin×combo evaluation(s): 首层名义低于最小下单名义，"
                         + "这类组合在影子/实盘同样开不出首仓", runId, untradable.get());
             }
+            if (oosSkipped.get() > 0) {
+                log.warn("backtest {} skipped OOS for {} of {} coin(s): cut 之后的数据不足 {} 根 1m bar",
+                        runId, oosSkipped.get(), coins.size(), MIN_OOS_BARS);
+            }
             List<Ranked> ranked = rank(combos, totals, plan.accountCapitalUsd(), plan.perCoinBudgetUsd());
             int written = writeAggregates(runId, ranked, plan);
             log.info("backtest {} coarse done: {} combo(s) ranked, {} written", runId, ranked.size(), written);
@@ -340,7 +426,14 @@ public class BacktestService {
             }
             // combos_done 写真实评估数（= 落库行数），前端进度条才和 combos_total 对齐
             repository.updateProgress(runId, "REFINE", plan.coins().size(), written);
-            long bestResultId = refine(runId, plan, ranked);
+            // 参数网格存在大量「结果等价」组合：只改 layerScale、或 maxLayers 加大但层位打不满时，
+            // 引擎走的是同一条交易路径（实测 648 组只有 185–192 种不同的 (IS, OOS, 成交数) 签名）。
+            // 精调只取互不等价的前 topN 名，否则 Top-5 实际只回了 1 个独立结果。
+            List<Ranked> distinct = distinctByResult(ranked);
+            if (distinct.size() < ranked.size()) {
+                log.info("backtest {} distinct results: {} of {} combos", runId, distinct.size(), ranked.size());
+            }
+            long bestResultId = refine(runId, plan, distinct);
             if (bestResultId > 0) {
                 repository.setBestResult(runId, bestResultId);
             }
@@ -356,7 +449,7 @@ public class BacktestService {
 
     /** 单个币的粗筛：序列只读一次，样本内/样本外各跑一遍。 */
     private void coarsePass(long runId, Plan plan, String instId, List<StrategyParams> combos, Aggregate[] totals,
-            AtomicInteger coinDone, AtomicInteger untradable) {
+            AtomicInteger coinDone, AtomicInteger untradable, AtomicInteger oosSkipped) {
         if (canceled(runId)) {
             return;
         }
@@ -373,6 +466,13 @@ public class BacktestService {
             // 同一段的买入持有基准只算一次：策略与基准都按同一杠杆曝险比较，基准不计手续费/资金费
             double isBenchPct = priceReturnPct(inSample);
             double oosBenchPct = priceReturnPct(outOfSample);
+            // 样本外样本量闸：cut 之后数据断掉的币，跑出来的只是几笔噪声成交。
+            // 不合格的币不进 OOS 分母（否则「样本外收益」被 0 稀释、成交笔数比值被拉垮），
+            // 同时计入 skipped，整批覆盖不足时判 INSUFFICIENT 而不是 REJECT。
+            boolean oosUsable = oosSampleUsable(outOfSample.size(), inSample.size());
+            if (!oosUsable) {
+                oosSkipped.incrementAndGet();
+            }
             // 每币只构造一次执行假设：真实资金费序列 + 合约规格（整手取整）；档位表未同步时引擎回退兜底 MMR
             CoinCtx ctx = coinCtx(instId, plan);
             EngineConfig cfg = ctx.config();
@@ -389,9 +489,11 @@ public class BacktestService {
                     local[i].addInSample(MartingaleBacktester.run(inSample, params, cfg).metrics(), plan.marginUsd(),
                             isBenchPct, params.leverage());
                 }
-                if (outOfSample.size() >= 2) {
+                if (oosUsable) {
                     local[i].addOutOfSample(MartingaleBacktester.run(outOfSample, params, cfg).metrics(),
                             plan.marginUsd(), oosBenchPct, params.leverage());
+                } else {
+                    local[i].skipOutOfSample();
                 }
             }
             if (runnable == 0) {
@@ -500,6 +602,37 @@ public class BacktestService {
         return (last / first - 1d) * 100d;
     }
 
+    /**
+     * 样本外样本量是否够用：绝对根数 + 占样本内根数的比例，两条都满足才算「这一段真的跑了」。
+     *
+     * <p>旧实现只看 {@code outOfSample.size() >= 2}，于是「数据在 cut 之后断掉、只剩末尾几根」
+     * 的币也被当成一个完整的 OOS 样本计入分母，整批判定被个别币的噪声主导。
+     * helper 拆出来是为了能单测（{@code BacktestOosCoverageTest}）。</p>
+     */
+    static boolean oosSampleUsable(int oosBars, int isBars) {
+        if (oosBars < MIN_OOS_BARS) {
+            return false;
+        }
+        return isBars <= 0 || oosBars >= MIN_OOS_BAR_RATIO * isBars;
+    }
+
+    /**
+     * 整批的样本外覆盖率：有效 OOS 币数 / 本批币数。低于 {@link #MIN_OOS_COVERAGE_RATIO} 时，
+     * 这批的样本外统计量没有代表性，判定应落到 {@code INSUFFICIENT}（数据缺口）而非 {@code REJECT}。
+     */
+    static boolean oosCoverageInsufficient(int oosCoins, int oosSkippedCoins, int totalCoins) {
+        if (totalCoins <= 0) {
+            return true;
+        }
+        int usable = Math.max(0, oosCoins);
+        int seen = usable + Math.max(0, oosSkippedCoins);
+        // 连一个币都没进 OOS 统计：没有任何样本外证据
+        if (seen <= 0) {
+            return true;
+        }
+        return (double) usable / totalCoins < MIN_OOS_COVERAGE_RATIO;
+    }
+
     private int cutIndex(List<PriceBar> bars, long cutMs) {
         int lo = 0;
         int hi = bars.size();
@@ -534,7 +667,11 @@ public class BacktestService {
         for (int i = 0; i < combos.size(); i++) {
             ranked.add(new Ranked(combos.get(i), totals[i].summary(accountCapitalUsd, perCoinBudgetUsd)));
         }
-        ranked.sort(Comparator.comparingDouble((Ranked r) -> -r.summary().score())
+        // 排序先按「是否够格上影子」再按分数：CANDIDATE 永远排在 REJECT 前面。
+        // 只按分数排会让「样本内巨亏、样本外侥幸翻正」的组合霸占 rank 1..N，
+        // 页面上第一名与自动链路实际提升的那一行从此对得上。
+        ranked.sort(Comparator.comparingInt((Ranked r) -> -verdictRank(r.summary().verdict()))
+                .thenComparingDouble(r -> -r.summary().score())
                 .thenComparingDouble(r -> -r.summary().meanOutOfSampleReturnPct()));
         return ranked;
     }
@@ -579,6 +716,8 @@ public class BacktestService {
         metrics.put("outOfSample", out);
         metrics.put("coins", s.coins());
         metrics.put("oosCoins", s.oosCoins());
+        metrics.put("oosCoinsSkipped", s.oosSkippedCoins());
+        metrics.put("oosBarsMin", MIN_OOS_BARS);
         // 基准：同窗口买入持有（按该组合杠杆放大，不计手续费/资金费）。
         // 只有 excess（策略 − 基准）为正，才说明这套马丁不是在单纯吃行情 beta。
         Map<String, Object> bench = new LinkedHashMap<>();
@@ -597,14 +736,21 @@ public class BacktestService {
         portfolio.put("accountCapitalUsd", round2(plan.accountCapitalUsd()));
         portfolio.put("perCoinBudgetUsd", round2(plan.perCoinBudgetUsd()));
         portfolio.put("note", "各币峰值已用保证金之和（同时满仓上界），需 <= 账户权益 × 95% 才够格上影子；"
-                + "每币预算 = 账户权益 / 币数，是单币加仓闸门的分母");
+                + "每币预算 = 账户权益 / 币数，是单币加仓闸门的分母；"
+                + "oosCoinsSkipped = cut 之后数据不足 " + MIN_OOS_BARS + " 根、被排除在样本外统计外的币数");
         metrics.put("portfolio", portfolio);
-        metrics.put("scoreFormula", "score = 1.0*min(OOSreturn,50) + 0.3*OOSexcess - 0.5*OOSdd - 2.0*min(liq,5)");
+        metrics.put("scoreFormula", "score = 1.0*min(OOSreturn,50) + 0.3*OOSexcess - 0.5*OOSdd"
+                + " - 2.0*min(liq,5) + 0.3*min(ISreturn,50)");
         metrics.put("verdictRule",
                 "CANDIDATE = 硬闸（IS 成交 ≥ " + MIN_TRADES + "、OOS 成交 ≥ " + MIN_OOS_TRADES
+                        + " 且 ≥ IS 成交 × " + MIN_OOS_TRADE_RATIO
+                        + "、OOS 段数据 ≥ " + MIN_OOS_BARS + " 根且 ≥ IS 根数 × " + MIN_OOS_BAR_RATIO
                         + "、OOS 回撤 < " + (int) MAX_OOS_DRAWDOWN_PCT + "%、IS 回撤 < "
-                        + (int) MAX_IS_DRAWDOWN_PCT + "%、强平 = 0、组合峰值保证金 ≤ 账户权益 × 95%）"
-                        + " 且 (两段收益均为正 | （两段都跑赢买入持有且 OOS 收益 > -10%）)");
+                        + (int) MAX_IS_DRAWDOWN_PCT + "%、强平 ≤ max(1, min(5, 覆盖币数 × "
+                        + MAX_LIQUIDATIONS_PER_COIN + "))、组合峰值保证金 ≤ 账户权益 × 95%）"
+                        + " 且 (两段收益均为正 | （样本内为正、跑赢买入持有且 OOS 收益 > -10%）)"
+                        + " 且 每币预算收益 / 样本内最大回撤 >= " + MIN_IN_SAMPLE_CALMAR
+                        + "；OOS 有效币数 / 币数 < " + MIN_OOS_COVERAGE_RATIO + " 时整批判 INSUFFICIENT（数据缺口，不是策略不合格）");
         // 资金口径：同一个 netPnl 除以不同分母，答案差一个量级。两个都留在证据里，前端各占一格。
         Map<String, Object> returns = new LinkedHashMap<>();
         returns.put("onPeakMarginPct", round2(s.returnOnPeakMarginPct()));
@@ -654,6 +800,22 @@ public class BacktestService {
             }
         }
         return bestResultId;
+    }
+
+    /**
+     * 按「回测结果签名」去重并保持排名顺序：签名 = 样本内收益 / 样本外收益 / 成交数 / 强平次数（两位小数）。
+     *
+     * <p>只保留每组等价参数中排名最靠前的那个，避免精调把 Top-N 全部花在同一条交易路径上。</p>
+     */
+    private static List<Ranked> distinctByResult(List<Ranked> ranked) {
+        Map<String, Ranked> seen = new LinkedHashMap<>();
+        for (Ranked item : ranked) {
+            Summary s = item.summary();
+            String signature = round2(s.meanInSampleReturnPct()) + "|" + round2(s.meanOutOfSampleReturnPct())
+                    + "|" + s.inSampleTrades() + "|" + s.outOfSampleTrades() + "|" + s.liquidations();
+            seen.putIfAbsent(signature, item);
+        }
+        return List.copyOf(seen.values());
     }
 
     private long aggregateId(long runId, String paramKey) {
@@ -951,6 +1113,8 @@ public class BacktestService {
         int isWins;
         int coins;
         int oosCoins;
+        /** 样本外数据不足、被排除在 OOS 统计外的币数（不进分母，但要暴露出来）。 */
+        int oosSkippedCoins;
         int liquidations;
         /** 按「初始保证金」口径的收益率（与买入持有基准同分母）。 */
         double isCapitalSum;
@@ -993,6 +1157,11 @@ public class BacktestService {
             oosBenchSum += priceReturnPct * leverage;
         }
 
+        /** 该币样本外数据不足：不进 OOS 分母，只记一笔「被跳过」，供整批覆盖率判据使用。 */
+        void skipOutOfSample() {
+            oosSkippedCoins++;
+        }
+
         void merge(Aggregate other) {
             isReturnSum += other.isReturnSum;
             isDrawdownSum += other.isDrawdownSum;
@@ -1004,6 +1173,7 @@ public class BacktestService {
             isTrades += other.isTrades;
             oosTrades += other.oosTrades;
             oosCoins += other.oosCoins;
+            oosSkippedCoins += other.oosSkippedCoins;
             isWins += other.isWins;
             coins += other.coins;
             liquidations += other.liquidations;
@@ -1041,15 +1211,27 @@ public class BacktestService {
             double oosBench = oosCoins == 0 ? 0d : oosBenchSum / oosCoins;
             double isExcess = isCapital - isBench;
             double oosExcess = oosCapital - oosBench;
-            double score = scoreOf(oosReturn, oosExcess, oosDrawdown, liquidations);
+            double score = scoreOf(oosReturn, oosExcess, oosDrawdown, liquidations, isReturn);
+            // Calmar 的分子分母必须同源：回撤分母是该币分到的预算，收益也得用同一份预算折算，
+            // 否则「层数越少越容易过闸」。perCoinBudget 未给时退回逐币 returnPct（= 单币口径，等价）。
+            double isBudgetReturn = perCoinBudgetUsd > 0d && coins > 0
+                    ? isPnlSum / coins / perCoinBudgetUsd * 100d
+                    : isReturn;
             String verdict = verdictFor(isTrades, isReturn, oosReturn, oosTrades, oosDrawdown, liquidations,
-                    isDrawdown, oosExcess, isPeakMarginSum, accountCapitalUsd);
+                    isDrawdown, oosExcess, isPeakMarginSum, accountCapitalUsd, coins, isBudgetReturn);
+            // 样本外覆盖不足 → INSUFFICIENT（数据缺口），不是 REJECT（策略不合格）：
+            // 数据补回来重跑可能是 CANDIDATE，判成 REJECT 会让人误以为这套参数被否掉了。
+            // 只在判定不是 CANDIDATE 时改写，避免覆盖不足反而挡住真正的候选。
+            if (!"CANDIDATE".equals(verdict) && oosCoverageInsufficient(oosCoins, oosSkippedCoins, coins)) {
+                verdict = "INSUFFICIENT";
+            }
             // 两个资金口径必须分开：峰值已用保证金回答「同时满仓要多大账户」，每币预算回答
             // 「按现行分配能不能开出来」；混成一个数会让小账户看到虚高的「收益率」。
             double returnOnPeakMargin = isPeakMarginSum > 0d ? isPnlSum / isPeakMarginSum * 100d : 0d;
             double returnOnBudget = perCoinBudgetUsd > 0d ? isPnlSum / perCoinBudgetUsd * 100d : 0d;
             return new Summary(score, isReturn, isDrawdown, coins == 0 ? 0d : isSharpeSum / coins, winRate,
-                    isPnlSum, isTrades, oosTrades, oosReturn, oosDrawdown, liquidations, coins, oosCoins, verdict,
+                    isPnlSum, isTrades, oosTrades, oosReturn, oosDrawdown, liquidations, coins, oosCoins,
+                    oosSkippedCoins, verdict,
                     isCapital, oosCapital, isBench, oosBench, isExcess, oosExcess, isPeakMarginSum,
                     returnOnPeakMargin, returnOnBudget);
         }
@@ -1075,6 +1257,33 @@ public class BacktestService {
     static String verdictFor(int isTrades, double isReturn, double oosReturn, int oosTrades, double oosDrawdown,
             int liquidations, double isDrawdown, double oosExcess, double portfolioPeakMarginUsd,
             double accountCapitalUsd) {
+        return verdictFor(isTrades, isReturn, oosReturn, oosTrades, oosDrawdown, liquidations, isDrawdown, oosExcess,
+                portfolioPeakMarginUsd, accountCapitalUsd, 0);
+    }
+
+    /**
+     * 带「覆盖币数」的判定：强平闸门按币数放宽到 {@link #allowedLiquidations(int)} 次。
+     *
+     * <p>{@code coins <= 0} 视为未给覆盖信息，保持「强平必须为 0」的旧口径（单测与旧调用点不变）。</p>
+     */
+    static String verdictFor(int isTrades, double isReturn, double oosReturn, int oosTrades, double oosDrawdown,
+            int liquidations, double isDrawdown, double oosExcess, double portfolioPeakMarginUsd,
+            double accountCapitalUsd, int coins) {
+        return verdictFor(isTrades, isReturn, oosReturn, oosTrades, oosDrawdown, liquidations, isDrawdown,
+                oosExcess, portfolioPeakMarginUsd, accountCapitalUsd, coins, isReturn);
+    }
+
+    /**
+     * 完整判定：{@code isBudgetReturn} 是样本内「每币预算口径」收益率（净盈亏 / 币数 / 每币预算）。
+     *
+     * <p>Calmar 要求分子分母同源：{@code isDrawdown} 的分母是该币分到的预算（引擎 addPoint 从 capital
+     * 起算），而逐币 {@code returnPct} 的分母是峰值已用保证金。混用会让「层数少、名义小」的组合
+     * 凭空过得更容易——实测 120 币批次 IS 收益 / IS 回撤 的中位数在混口径下是 −2.13，换成预算口径是 −0.71。
+     * 单币回放且预算 = 首层保证金时两个口径等价，所以旧调用点直接传 {@code isReturn} 即可。</p>
+     */
+    static String verdictFor(int isTrades, double isReturn, double oosReturn, int oosTrades, double oosDrawdown,
+            int liquidations, double isDrawdown, double oosExcess, double portfolioPeakMarginUsd,
+            double accountCapitalUsd, int coins, double isBudgetReturn) {
         if (isTrades < MIN_TRADES) {
             return "INSUFFICIENT";
         }
@@ -1082,16 +1291,25 @@ public class BacktestService {
                 || ShadowMath.allowsLayer(accountCapitalUsd, 0d, 0d, portfolioPeakMarginUsd);
         // 过硬闸：数据量、强平、两段回撤、共享账户容量。任一不满足，收益再高也不进候选。
         boolean capitalSafe = oosDrawdown < MAX_OOS_DRAWDOWN_PCT && isDrawdown < MAX_IS_DRAWDOWN_PCT
-                && liquidations == 0 && fitsAccount;
-        boolean enoughData = oosTrades >= MIN_OOS_TRADES;
+                && liquidations <= allowedLiquidations(coins) && fitsAccount;
+        // 样本量下限：绝对笔数之外还要看「样本外是否真的跑起来了」（见 MIN_OOS_TRADE_RATIO）。
+        // 样本内没成交（isTrades<=0）时比值无意义，交给 MIN_TRADES 那条闸处理。
+        boolean enoughData = oosTrades >= MIN_OOS_TRADES
+                && (isTrades <= 0 || oosTrades >= MIN_OOS_TRADE_RATIO * isTrades);
         // 软闸：要么两段都是真赚，要么跑赢同期买入持有且 OOS 亏损不超过 10%。
         // 旧规则只认 profitable，整批 4000 组里没有一个两段都为正的组合，于是连续 6 天零候选——
         // 判定变成了「宁缺毋滥」的开关而不是筛子。加 beatsHold 分支把「跑赢 beta 的小幅回撤」
         // 也纳入候选池（-10% 地板防止把亏损包装成超额）。
         boolean profitable = isReturn > 0d && oosReturn > 0d;
-        // 样本内超额（isExcess）不在本方法签名里，用 isReturn > -10 替代「样本内也没崩」。
-        boolean beatsHold = oosExcess > 0d && oosReturn > -10d && isReturn > -10d;
-        if (capitalSafe && enoughData && (profitable || beatsHold)) {
+        // beatsHold 同时要求样本内为正，不能只要求「没崩」。实测走这条分支的候选平均样本内
+        // −3.94%（run 952，26 条）/ −1.17%（run 953，3 条）/ −4.31%（run 946 全域重放，81 条），
+        // 它们只是跑赢了同样在跌的买入持有基准，却被排进 rank 7..10。收紧后 946 候选 122 → 51、
+        // 952 101 → 76、953 6 → 3，且全部候选样本内为正（平均从 −1.73% 抬到 +3.41%）。
+        boolean beatsHold = oosExcess > 0d && oosReturn > -10d && isReturn > 0d;
+        // 风险调整闸：收益必须至少是样本内最大回撤的 {@link #MIN_IN_SAMPLE_CALMAR} 倍。
+        // 没有回撤（<=0）时视为通过——分母为 0 不代表风险无限。
+        boolean riskAdjusted = isDrawdown <= 0d || isBudgetReturn / isDrawdown >= MIN_IN_SAMPLE_CALMAR;
+        if (capitalSafe && enoughData && (profitable || beatsHold) && riskAdjusted) {
             return "CANDIDATE";
         }
         return "REJECT";
@@ -1104,14 +1322,40 @@ public class BacktestService {
      * 一次以上强平已经是结构性缺陷，第 6 次的边际惩罚没有信息量。</p>
      */
     static double scoreOf(double oosReturn, double oosExcess, double oosDrawdown, int liquidations) {
+        return scoreOf(oosReturn, oosExcess, oosDrawdown, liquidations, Double.NaN);
+    }
+
+    /**
+     * 排序分（含样本内收益项）：{@code isReturn} 为 NaN 时不参与（保持四参调用的旧行为）。
+     *
+     * <p>加 IS 项的原因是「排序与判定脱钩」：旧分只看 OOS，实测 run 948 里样本内 −154%、
+     * 强平 5 次、样本外 +39.87% 的组合拿到 82.43 分，把 rank 1..12 全占满，
+     * 而真正够格上影子的 CANDIDATE 排到了第 68 名以后——排行榜第一名是个必亏参数。</p>
+     */
+    static double scoreOf(double oosReturn, double oosExcess, double oosDrawdown, int liquidations, double isReturn) {
         double cappedReturn = Math.max(-100d, Math.min(oosReturn, 50d));
-        return cappedReturn + 0.3d * oosExcess - 0.5d * oosDrawdown - 2.0d * Math.min(liquidations, 5);
+        double score = cappedReturn + 0.3d * oosExcess - 0.5d * oosDrawdown - 2.0d * Math.min(liquidations, 5);
+        if (Double.isFinite(isReturn)) {
+            score += 0.3d * Math.max(-100d, Math.min(isReturn, 50d));
+        }
+        return score;
+    }
+
+    /**
+     * 允许的强平次数：{@code coins <= 0} → 0（沿用「零容忍」口径），否则 {@code clamp(coins × 0.05, 1, 5)}。
+     */
+    static int allowedLiquidations(int coins) {
+        if (coins <= 0) {
+            return 0;
+        }
+        return Math.max(1, Math.min(5, (int) Math.floor(coins * MAX_LIQUIDATIONS_PER_COIN)));
     }
 
     private record Summary(double score, double meanInSampleReturnPct, double meanInSampleDrawdownPct,
             double meanInSampleSharpe, double winRate, double netPnl, int inSampleTrades, int outOfSampleTrades,
             double meanOutOfSampleReturnPct, double meanOutOfSampleDrawdownPct, int liquidations, int coins,
-            int oosCoins, String verdict, double meanInSampleCapitalReturnPct, double meanOutOfSampleCapitalReturnPct,
+            int oosCoins, int oosSkippedCoins, String verdict, double meanInSampleCapitalReturnPct,
+            double meanOutOfSampleCapitalReturnPct,
             double meanInSampleBenchmarkPct, double meanOutOfSampleBenchmarkPct, double meanInSampleExcessPct,
             double meanOutOfSampleExcessPct, double portfolioPeakMarginUsd, double returnOnPeakMarginPct,
             double returnOnBudgetPct) {
@@ -1122,6 +1366,19 @@ public class BacktestService {
     }
 
     private record Ranked(StrategyParams params, Summary summary) {
+    }
+
+    /** 排序分组：CANDIDATE 最高、REJECT 其次、INSUFFICIENT 垫底（数据不足的不该压过被判过的）。 */
+    static int verdictRank(String verdict) {
+        if (verdict == null) {
+            return 0;
+        }
+        return switch (verdict) {
+            case "CANDIDATE" -> 3;
+            case "REJECT" -> 2;
+            case "INSUFFICIENT" -> 1;
+            default -> 0;
+        };
     }
 
     // ---------------------------------------------------------------- 工具

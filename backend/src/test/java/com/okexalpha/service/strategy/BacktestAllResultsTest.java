@@ -1,6 +1,7 @@
 package com.okexalpha.service.strategy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -22,6 +23,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.core.task.AsyncTaskExecutor;
 
 import com.okexalpha.config.OkxProperties;
+import com.okexalpha.error.BadRequestException;
 import com.okexalpha.repository.BacktestRepository;
 import com.okexalpha.repository.FundingRateRepository;
 import com.okexalpha.repository.MinOrderRepository;
@@ -149,6 +151,21 @@ class BacktestAllResultsTest {
         JsonNode portfolio = MAPPER.readTree(rows.getValue().get(0).metricsJson()).get("portfolio");
         assertThat(portfolio.get("perCoinBudgetUsd").asDouble()).isEqualTo(800d);
         assertThat(portfolio.get("accountCapitalUsd").asDouble()).isEqualTo(1600d);
+    }
+
+    @Test
+    @DisplayName("每币预算低于平台最小首层保证金 → 400（不让整批悄悄超配跑完）")
+    void budgetBelowPlatformMinimumIsRejected() {
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < 60; i++) {
+            many.add("COIN" + i + "-USDT-SWAP");
+        }
+        // 权益 100U ÷ 60 币 = 每币 1.67U，连 2U 的最小首层都放不进去
+        BacktestRequest req = new BacktestRequest(many, "1m", START_MS, END_MS, null, 4, 1, null, 100d,
+                48, 0.01d, 1L, "all", null, null, null, null);
+        assertThatThrownBy(() -> service.submit(req))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessageContaining("每币");
     }
 
     private static BacktestRequest request(int combos) {

@@ -90,6 +90,14 @@ public class AutopilotService {
     public static final int MIN_INTERVAL_DAYS = 1;
     public static final int MAX_INTERVAL_DAYS = 30;
     /**
+     * 每个币至少要分到这么多预算，否则这套马丁在共享账户里根本摆不开。
+     * 平台最小首层保证金是 2U（ShadowSizing.MIN_DCA_INIT_MARGIN_USD，实测 1U 会被 OKX 拒），
+     * 按 BacktestService.DEFAULT_ACCOUNT_LAYERS=8 层的最低配置算 = 16U，向上取 20U。
+     * 用途：把配置里的 coinLimit 夹到真实权益能负担的币数，避免「600 币 × 867.9U = 每币 1.45U」这种
+     * 结构性摆不开的批次整批判 INSUFFICIENT/REJECT。
+     */
+    public static final double MIN_PER_COIN_BUDGET_USD = 20d;
+    /**
      * 单批真实下单笔数的护栏：真正限制金额的是日名义额上限与「已有持仓不叠加」，
      * 笔数上限只防手滑填出天文数字。
      */
@@ -554,6 +562,21 @@ public class AutopilotService {
         }
         detail.put("accountCapitalUsd", Math.round(accountCapitalUsd * 100d) / 100d);
 
+        // 币数必须与真实权益匹配：共享账户按币数均分，600 币 × 867.9U 等于每币 1.45U，
+        // 连平台最小一手都开不出来（minLot 口径下首层保证金恒 >= 2U），整批只会出 INSUFFICIENT。
+        // 这里按「每币至少够 8 层最小保证金」倒推可负担币数，把 coinLimit 夹到真实容量上。
+        int desiredCoins = Math.max(1, config.coinLimit());
+        int affordableCoins = (int) Math.floor(accountCapitalUsd * 0.95d / MIN_PER_COIN_BUDGET_USD);
+        int coinLimit = Math.max(1, Math.min(desiredCoins, Math.max(1, affordableCoins)));
+        if (coinLimit < desiredCoins) {
+            log.warn("自动寻优 #{} 币数从配置的 {} 夹到 {}：账户权益 {}U 只够每币 {}U（每币最少 {}U）",
+                    runId, desiredCoins, coinLimit, Math.round(accountCapitalUsd * 100d) / 100d,
+                    Math.round(accountCapitalUsd / coinLimit * 100d) / 100d, MIN_PER_COIN_BUDGET_USD);
+        }
+        detail.put("coinLimitRequested", desiredCoins);
+        detail.put("coinLimit", coinLimit);
+        detail.put("perCoinBudgetUsd", Math.round(accountCapitalUsd / coinLimit * 100d) / 100d);
+
         List<String> presets = presetsToRun(config.preset());
         detail.put("presets", presets);
         List<Map<String, Object>> batches = new ArrayList<>();
@@ -574,7 +597,7 @@ public class AutopilotService {
             }
             BotMode bot = botOfPreset(preset);
             long btRunId = backtestService.submit(new BacktestRequest(null, config.bar(), null, null,
-                    config.coinLimit(), config.combos(), null, null, accountCapitalUsd, null, null, null,
+                    coinLimit, config.combos(), null, null, accountCapitalUsd, null, null, null,
                     label + "-" + preset, null, ranges, Boolean.TRUE, bot.name()));
             Map<String, Object> batch = new LinkedHashMap<>();
             batch.put("preset", preset);

@@ -211,6 +211,29 @@ class MartingaleBacktesterTest {
         assertThat(x.equity()).isEqualTo(y.equity());
     }
 
+    // F12：首层也要受该币预算约束
+    @Test
+    @DisplayName("F12. 首层保证金超过该币预算：不开仓（共享账户分摊后摆不开）= 0 笔成交")
+    void firstLayerMustFitTheCoinBudget() {
+        // margin 100 × 杠杆 10 → 名义 1000、qty 10、已用保证金 100；该币只分到 50U → 摆不开
+        StrategyParams poor = new StrategyParams(StrategyParams.LONG, 100, 10, 3, 2, 1d, 1, 90, 24,
+                0d, 0d, 0d, 0d, 50d);
+        BacktestOutcome out = run(poor,
+                bar(0, 100, 100.1, 99.9, 100),
+                bar(1, 100, 101.5, 99.9, 101));
+        assertThat(out.trades()).isEmpty();
+        assertThat(out.metrics().netPnlUsd()).isZero();
+
+        // 预算刚好等于首层保证金 = 满配合法状态（不加 95% 余量，余量只用于「再加一层」）
+        StrategyParams exact = new StrategyParams(StrategyParams.LONG, 100, 10, 3, 2, 1d, 1, 90, 24,
+                0d, 0d, 0d, 0d, 100d);
+        BacktestOutcome ok = run(exact,
+                bar(0, 100, 100.1, 99.9, 100),
+                bar(1, 100, 101.5, 99.9, 101));
+        assertThat(ok.trades()).hasSize(1);
+        assertThat(ok.trades().get(0).exitReason()).isEqualTo("TAKE_PROFIT");
+    }
+
     // 12. returnPct 分母是 peakMarginUsed
     @Test
     @DisplayName("12. returnPct 分母是峰值已用保证金，不是初始保证金")

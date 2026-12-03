@@ -421,6 +421,15 @@ public final class MartingaleBacktester {
             qty = entryQty;
             costNotional = qty * px;
             marginUsed = costNotional / p.leverage();
+            // F12：首层也要受该币预算约束。旧实现只给加仓判 allowsLayer，首仓可以无条件超预算——
+            // 共享账户按币数分摊后（每币 7U 预算却下 20U 首层），回放一开始就超配，
+            // 回撤必然 45%+，判定闸门再严也只是在筛一堆结构性不可执行的组合。
+            // 这里只判「不得超过预算」，不加 95% 余量：余量是给「在已用保证金之上再加一层」用的，
+            // 首层恰好等于预算就是满配，是合法状态。
+            if (p.accountCapitalUsd() > 0d && marginUsed > p.accountCapitalUsd() + 1e-9) {
+                unfillableEntries++;
+                return;
+            }
             peakMarginUsed = Math.max(peakMarginUsed, marginUsed);
             avgEntry = px;
             firstEntryPx = px;
