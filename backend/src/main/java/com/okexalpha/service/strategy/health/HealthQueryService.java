@@ -10,7 +10,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.domain.CoinProfile;
@@ -21,6 +23,7 @@ import com.okexalpha.error.NotFoundException;
 import com.okexalpha.repository.DcaBotRepository;
 import com.okexalpha.repository.HealthStateRepository;
 import com.okexalpha.repository.HealthVerdictRepository;
+import com.okexalpha.repository.HealthVerdictRepository.AccuracyCounts;
 import com.okexalpha.strategy.health.DataQuality;
 import com.okexalpha.strategy.health.HealthAction;
 import com.okexalpha.strategy.health.HealthLevel;
@@ -55,16 +58,19 @@ public class HealthQueryService {
     private final CoinProfileService coinProfileService;
     private final HealthRunService healthRunService;
     private final ObjectMapper objectMapper;
+    private final long intervalMs;
 
     public HealthQueryService(HealthStateRepository stateRepository, HealthVerdictRepository verdictRepository,
             DcaBotRepository dcaBotRepository, CoinProfileService coinProfileService,
-            HealthRunService healthRunService, ObjectMapper objectMapper) {
+            HealthRunService healthRunService, ObjectMapper objectMapper,
+            @Value("${okx.strategy.health.interval-ms:60000}") long intervalMs) {
         this.stateRepository = stateRepository;
         this.verdictRepository = verdictRepository;
         this.dcaBotRepository = dcaBotRepository;
         this.coinProfileService = coinProfileService;
         this.healthRunService = healthRunService;
         this.objectMapper = objectMapper;
+        this.intervalMs = intervalMs;
     }
 
     /** 一条规则的当前状态，前端直接渲染成一行。 */
@@ -99,12 +105,25 @@ public class HealthQueryService {
 
     /** 所有有状态记录的币（含已回升到 OK 的，仍需展示以证明「检查过」）。 */
     public List<ObjectView> coins() {
+        return coins("all");
+    }
+
+    /** scope=active 只返回当前真实持仓的币；默认 all 保留旧行为。 */
+    public List<ObjectView> coins(String scope) {
+        Set<String> active = scope != null && "active".equalsIgnoreCase(scope.trim())
+                ? healthRunService.activeCoinIds() : null;
         Map<String, ObjectView> byInst = new LinkedHashMap<>();
         for (HealthStateRow state : stateRepository.findByKind(HealthObjectKind.COIN)) {
+            if (active != null && !active.contains(state.objectId())) {
+                continue;
+            }
             byInst.putIfAbsent(state.objectId(), null);
         }
         // 有画像但还没有任何结论的币也要出现：否则「漏检」在页面上表现为「无事发生」。
         for (String instId : coinProfileService.latestAll(new ArrayList<>(byInst.keySet())).keySet()) {
+            if (active != null && !active.contains(instId)) {
+                continue;
+            }
             byInst.putIfAbsent(instId, null);
         }
         List<ObjectView> out = new ArrayList<>();
@@ -165,9 +184,13 @@ public class HealthQueryService {
     /** 组合层 + 系统层。 */
     public Map<String, Object> system() {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("portfolio", object(HealthObjectKind.PORTFOLIO, "ACCOUNT"));
-        body.put("system", object(HealthObjectKind.SYSTEM, "SYSTEM"));
+        List<ObjectView> objects = new ArrayList<>();
+        body.put("portfolio", systemLayer(HealthObjectKind.PORTFOLIO, "ACCOUNT", objects));
+        body.put("system", systemLayer(HealthObjectKind.SYSTEM, "SYSTEM", objects));
+        body.put("objects", objects);
         body.put("lastRunAtMs", healthRunService.lastRunAtMs());
+        body.put("serverTimeMs", System.currentTimeMillis());
+        body.put("intervalMs", intervalMs);
         return body;
     }
 
@@ -191,14 +214,16 @@ public class HealthQueryService {
         return out;
     }
 
-    /** 规则准确率：命中次数 / 已回填次数（分母只算有结论的，UNKNOWN 不进分母）。 */
+    /** 保留旧命中率；有效命中率只计 HIT 和 MISS。两种比率均为 0–1，分母为零时返回 null。 */
     public List<Map<String, Object>> accuracy(int days) {
         int window = Math.max(1, Math.min(days, 365));
+        Map<String, AccuracyCounts> byRule = verdictRepository.accuracyByRule(window);
         List<Map<String, Object>> out = new ArrayList<>();
         for (HealthRule rule : HealthRules.all()) {
-            long[] counts = verdictRepository.accuracy(rule.id(), window);
-            long hits = counts.length > 0 ? counts[0] : 0L;
-            long total = counts.length > 1 ? counts[1] : 0L;
+            AccuracyCounts counts = byRule.getOrDefault(rule.id(), AccuracyCounts.EMPTY);
+            long hits = counts.hits();
+            long total = counts.total();
+            long validTotal = hits + counts.misses();
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("rule", rule.id());
             row.put("title", rule.title());
@@ -206,6 +231,12 @@ public class HealthQueryService {
             row.put("hits", hits);
             row.put("total", total);
             row.put("accuracy", total > 0 ? round((double) hits / total, 3) : null);
+            row.put("misses", counts.misses());
+            row.put("validTotal", validTotal);
+            row.put("validHitRate", validTotal > 0 ? round((double) hits / validTotal, 3) : null);
+            row.put("unknownCount", counts.unknownCount());
+            row.put("notApplicableCount", counts.notApplicableCount());
+            row.put("pendingCount", counts.pendingCount());
             out.add(row);
         }
         return out;
@@ -290,10 +321,45 @@ public class HealthQueryService {
         }
     }
 
-    private ObjectView object(String kind, String id) {
-        List<HealthStateRow> states = stateRepository.forObject(kind, id);
-        return new ObjectView(kind, id, worstOf(states), tagsOf(states), ruleViews(states), null, null,
-                recentVerdicts(kind, id), lastChecked(states), null);
+    /** 兼容旧的固定 ID 视图；总览只列真实对象，整层无记录才展示未检占位。 */
+    private ObjectView systemLayer(String kind, String legacyId, List<ObjectView> objects) {
+        Map<String, List<HealthStateRow>> byId = new TreeMap<>();
+        List<HealthStateRow> rows = stateRepository.findByKind(kind);
+        // 只展示最近一轮体检写下的状态：旧轮次里的影子组合敞口等对象不会再被清理，
+        // 若一并返回，实盘口径的 /system 仍会混入过期影子对象（例如旧的 CAP 敞口）。
+        OffsetDateTime latestBatch = null;
+        for (HealthStateRow row : rows) {
+            OffsetDateTime seen = row.lastSeenAt();
+            if (seen != null && (latestBatch == null || seen.isAfter(latestBatch))) {
+                latestBatch = seen;
+            }
+        }
+        for (HealthStateRow row : rows) {
+            if (latestBatch != null && (row.lastSeenAt() == null || !latestBatch.isEqual(row.lastSeenAt()))) {
+                continue;
+            }
+            byId.computeIfAbsent(row.objectId(), key -> new ArrayList<>()).add(row);
+        }
+        byId.putIfAbsent(legacyId, List.of());
+        Map<String, List<Map<String, Object>>> history = new LinkedHashMap<>();
+        for (HealthVerdictRow row : verdictRepository.recentForObjects(kind, byId.keySet(), RECENT_VERDICTS)) {
+            history.computeIfAbsent(row.objectId(), key -> new ArrayList<>()).add(verdictView(row));
+        }
+
+        ObjectView legacy = null;
+        for (var entry : byId.entrySet()) {
+            String id = entry.getKey();
+            List<HealthStateRow> states = entry.getValue();
+            ObjectView view = new ObjectView(kind, id, worstOf(states), tagsOf(states), ruleViews(states),
+                    null, null, history.getOrDefault(id, List.of()), lastChecked(states), null);
+            if (id.equals(legacyId)) {
+                legacy = view;
+            }
+            if (!states.isEmpty() || byId.size() == 1) {
+                objects.add(view);
+            }
+        }
+        return legacy;
     }
 
     private List<RuleView> ruleViews(List<HealthStateRow> states) {

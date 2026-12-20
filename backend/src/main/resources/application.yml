@@ -112,6 +112,22 @@ okx:
       # K 线回看天数：4H/1D 的尾巴重拉窗口，3 天足够覆盖一次失败重跑
       kline-lookback-days: 3
       kline-bars: "4H,1D"
+    # 全市场 K 线滚动补齐（2026-12-12 补的缺口根因）：增量同步每轮只覆盖 max-inst-ids 个品种
+    # （默认 20，按成交额排名）+ 持仓/机器人相关币，其余 400 多个币会长期停在旧日期。
+    # 这里每 6 小时对「全池 SWAP」补一次中短周期尾巴：作业复用 coverage-skip，已覆盖区间不重拉上游，
+    # 所以回看 8h 只会在每周期的缺口上花一次配额（实测一轮约 2.7k 请求、40 万行以内）。
+    market-sweep:
+      enabled: true
+      # 两轮之间的间隔（fixedDelay）；6 小时一次足以让任何币的 5m/15m/1H 停在 6 小时内
+      interval-ms: 21600000
+      # 首轮延迟 5 分钟：避开启动时的迁移与一次性的历史补拉
+      initial-delay-ms: 300000
+      # 回看窗口必须大于间隔，保证上一轮失败/停机也不会留下永久缺口
+      lookback-ms: 28800000
+      inst-type: "SWAP"
+      # 4H/1D 一起带上：它们只需要 1-2 页，几乎不额外花钱
+      bars: "5m,15m,1H,4H,1D"
+      kline-types: "CANDLE"
   schedule:
     # 打开 Spring 调度：影子引擎（每 5s 一轮）、健康度检查（每 60s 一轮）与
     # 定时增量补数据（okx.sync.incremental，默认每 5min 一轮）都依赖它。
@@ -175,6 +191,9 @@ okx:
     enabled: true
     shadow:
       tick-interval-ms: 5000
+      initial-capital-usd: 1000
+      manual-close-cooldown-minutes: 60
+      snapshot-interval-ms: 60000
     health:
       # V3 体检主循环间隔（每轮 25 条规则 × 全部对象）。
       # 注意：POS_PRICE_STALE / MARKET_DATA_FRESH 的「行情新鲜」判据由
@@ -274,6 +293,17 @@ okx:
       entry-rule: ALWAYS_IN
       # 信号 15 分钟有效：超过三个筛选周期行情就换了一批，旧价格没有参考意义。
       ttl-ms: 900000
+      # 真实马丁开单（默认关闭）：即使打开也必须通过实盘门禁（trading.enabled + mode=REAL + liveAllowed）
+      real-enabled: false
+      # 留空 = 内置默认马丁参数；配置了必须指向已存在的策略 ID，否则报错不回落
+      real-strategy-id:
+      # 首单保证金 USD；0 = 按平台最小张数下限自动计算
+      real-init-ord-amt-usd: 0
+      # 单批最多创建笔数（代码硬上限 10）
+      real-max-open-orders: 10
+      real-max-orders-per-run: 3
+      # 每自然日（Asia/Shanghai）最多创建笔数
+      real-max-orders-per-day: 5
       # 权重作用在分位上（0.5 = 中位、1 = 最大），总分 = sum(weight * pctl)，越大越好；
       # 负向因子直接写成负数，代码里不再区分方向。与 ScreenScorer 的默认值保持一致。
       weights:

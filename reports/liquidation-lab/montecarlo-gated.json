@@ -1,0 +1,59 @@
+{
+ "generatedAt": "2026-12-05T02:24:53.969Z",
+ "rvP90": 0.145,
+ "forcedP99": 791948,
+ "out": {
+  "G0": {
+   "meanPnl": -1.44,
+   "medianPnl": 0,
+   "p05": -9.93,
+   "lossProb": 0.232,
+   "ruinProb": 0,
+   "avgRounds": 2.05,
+   "tpRate": 1.8,
+   "stopRate": 0.25,
+   "avgLayer": 3.26,
+   "peakDDP95": 13,
+   "blockedPct": 0
+  },
+  "G1": {
+   "meanPnl": 0.12,
+   "medianPnl": 0.34,
+   "p05": -4.62,
+   "lossProb": 0.082,
+   "ruinProb": 0,
+   "avgRounds": 1.64,
+   "tpRate": 1.54,
+   "stopRate": 0.1,
+   "avgLayer": 2.57,
+   "peakDDP95": 12.3,
+   "blockedPct": 46.1
+  },
+  "G2": {
+   "meanPnl": -0.42,
+   "medianPnl": 0,
+   "p05": -9.75,
+   "lossProb": 0.121,
+   "ruinProb": 0,
+   "avgRounds": 1.39,
+   "tpRate": 1.27,
+   "stopRate": 0.13,
+   "avgLayer": 2.58,
+   "peakDDP95": 12,
+   "blockedPct": 44.5
+  },
+  "G3": {
+   "meanPnl": -0.41,
+   "medianPnl": 0,
+   "p05": -7.25,
+   "lossProb": 0.062,
+   "ruinProb": 0,
+   "avgRounds": 0.79,
+   "tpRate": 0.72,
+   "stopRate": 0.07,
+   "avgLayer": 1.4,
+   "peakDDP95": 12.6,
+   "blockedPct": 79.9
+  }
+ }
+}

@@ -22,7 +22,9 @@ import com.okexalpha.domain.EntrySignalRow;
 import com.okexalpha.domain.ScreenRow;
 import com.okexalpha.domain.ScreenSnapshotRow;
 import com.okexalpha.service.strategy.screener.EntrySignalService;
+import com.okexalpha.service.strategy.screener.ScreenerRealOrderService;
 import com.okexalpha.service.strategy.screener.ScreenerService;
+import com.okexalpha.web.dto.ApiResponse;
 
 import tools.jackson.databind.ObjectMapper;
 
@@ -34,13 +36,16 @@ class StrategyScreenerControllerTest {
 
     private ScreenerService screenerService;
     private EntrySignalService entrySignalService;
+    private ScreenerRealOrderService realOrderService;
     private StrategyScreenerController controller;
 
     @BeforeEach
     void setUp() {
         screenerService = mock(ScreenerService.class);
         entrySignalService = mock(EntrySignalService.class);
-        controller = new StrategyScreenerController(screenerService, entrySignalService, new ObjectMapper());
+        realOrderService = mock(ScreenerRealOrderService.class);
+        controller = new StrategyScreenerController(screenerService, entrySignalService, realOrderService,
+                new ObjectMapper());
     }
 
     private static ScreenSnapshotRow snapshot() {
@@ -209,5 +214,22 @@ class StrategyScreenerControllerTest {
         Map<String, Object> meta = (Map<String, Object>) body.get("snapshot");
         assertThat(meta.get("weights")).isNull();
         assertThat(meta.get("params")).isNull();
+    }
+
+    @Test
+    @DisplayName("POST /real/enabled 透传 enabled/actor/confirm 并返回最新状态")
+    void realEnabledDelegatesToService() {
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("realEnabled", true);
+        given(realOrderService.setRealEnabled(true, "alice", "CONFIRM-ENABLE-REAL-ORDER")).willReturn(status);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("enabled", true);
+        body.put("actor", "alice");
+        body.put("confirm", "CONFIRM-ENABLE-REAL-ORDER");
+
+        ApiResponse<Map<String, Object>> resp = controller.realEnabled(body);
+
+        assertThat(resp.data()).isSameAs(status);
+        verify(realOrderService).setRealEnabled(true, "alice", "CONFIRM-ENABLE-REAL-ORDER");
     }
 }

@@ -23,6 +23,7 @@ import com.okexalpha.domain.HealthVerdictRow;
 import com.okexalpha.repository.DcaBotRepository;
 import com.okexalpha.repository.HealthStateRepository;
 import com.okexalpha.repository.HealthVerdictRepository;
+import com.okexalpha.repository.HealthVerdictRepository.AccuracyCounts;
 import com.okexalpha.strategy.health.CoinProfileService;
 import com.okexalpha.strategy.health.DataQuality;
 import com.okexalpha.strategy.health.HealthAction;
@@ -56,7 +57,7 @@ class HealthQueryServiceTest {
         coinProfileService = mock(CoinProfileService.class);
         healthRunService = mock(HealthRunService.class);
         service = new HealthQueryService(stateRepository, verdictRepository, dcaBotRepository,
-                coinProfileService, healthRunService, new ObjectMapper());
+                coinProfileService, healthRunService, new ObjectMapper(), 90_000L);
     }
 
     private static HealthStateRow state(String rule, String level, String metricJson) {
@@ -191,26 +192,33 @@ class HealthQueryServiceTest {
     @Test
     @DisplayName("accuracy 在分母为 0 时给 null，不写 0% 误导成「全错」")
     void accuracyWithoutSamplesIsNull() {
-        given(verdictRepository.accuracy(anyString(), anyInt())).willReturn(new long[] { 0L, 0L });
-
         List<Map<String, Object>> rows = service.accuracy(30);
 
         assertThat(rows).hasSize(HealthRules.all().size());
         assertThat(rows.get(0)).containsEntry("accuracy", null);
+        assertThat(rows.get(0)).containsEntry("validHitRate", null).containsEntry("validTotal", 0L);
     }
 
     @Test
-    @DisplayName("accuracy 有样本时按命中/总数折算，并把 UNKNOWN 排除在分母外由 SQL 保证")
+    @DisplayName("旧 accuracy 保留所有已回填结果，新 validHitRate 只计 HIT 和 MISS")
     void accuracyComputesRatio() {
-        // 先给通配兜底，再给特例覆盖：Mockito 后设的优先
-        given(verdictRepository.accuracy(anyString(), anyInt())).willReturn(new long[] { 0L, 0L });
-        given(verdictRepository.accuracy(HealthRules.POS_LIQ_PROXIMITY, 7)).willReturn(new long[] { 3L, 4L });
+        given(verdictRepository.accuracyByRule(7)).willReturn(Map.of(
+                HealthRules.POS_LIQ_PROXIMITY, new AccuracyCounts(3, 4, 0, 1, 0, 0)));
 
         List<Map<String, Object>> rows = service.accuracy(7);
 
         Map<String, Object> first = rows.get(0);
         assertThat(first).containsEntry("hits", 3L).containsEntry("total", 4L)
-                .containsEntry("accuracy", 0.75d);
+                .containsEntry("accuracy", 0.75d).containsEntry("validHitRate", 1d);
+    }
+
+    @Test
+    void accuracyClampsWindowToOneThrough365Days() {
+        service.accuracy(0);
+        service.accuracy(366);
+
+        verify(verdictRepository).accuracyByRule(1);
+        verify(verdictRepository).accuracyByRule(365);
     }
 
     @Test
@@ -228,13 +236,37 @@ class HealthQueryServiceTest {
     @Test
     @DisplayName("system 同时给出组合层与系统层，并带最近一轮时间")
     void systemHasBothLayers() {
-        given(stateRepository.forObject(HealthObjectKind.PORTFOLIO, "ACCOUNT")).willReturn(List.of());
-        given(stateRepository.forObject(HealthObjectKind.SYSTEM, "SYSTEM")).willReturn(List.of());
         given(healthRunService.lastRunAtMs()).willReturn(NOW);
 
+        long before = System.currentTimeMillis();
         Map<String, Object> body = service.system();
 
         assertThat(body).containsKeys("portfolio", "system", "lastRunAtMs");
         assertThat(body).containsEntry("lastRunAtMs", NOW);
+        assertThat(body.get("objects")).isEqualTo(List.of(body.get("portfolio"), body.get("system")));
+        assertThat(body).containsEntry("intervalMs", 90_000L);
+        assertThat((Long) body.get("serverTimeMs")).isBetween(before, System.currentTimeMillis());
+    }
+
+    @Test
+    @DisplayName("system 只展示最近一轮体检的组合对象，不返回旧轮次残留的影子敞口")
+    void systemOnlyShowsLatestBatchPortfolioObjects() {
+        OffsetDateTime latest = OffsetDateTime.parse("2026-12-17T18:04:47Z");
+        OffsetDateTime stale = OffsetDateTime.parse("2026-12-17T12:31:51Z");
+        given(stateRepository.findByKind("PORTFOLIO")).willReturn(List.of(
+                new HealthStateRow("PORTFOLIO", "ACCOUNT", HealthRules.ACCOUNT_DRAWDOWN, HealthLevel.OK,
+                        HealthLevel.OK, 0, 0, latest, null, null, null, "{}", null),
+                new HealthStateRow("PORTFOLIO", "L1", HealthRules.CLUSTER_EXPOSURE, HealthLevel.OK,
+                        HealthLevel.OK, 0, 0, latest, null, null, null, "{}", null),
+                new HealthStateRow("PORTFOLIO", "CAP-USDT-SWAP", HealthRules.COIN_EXPOSURE, HealthLevel.WATCH,
+                        HealthLevel.WATCH, 870, 0, stale, null, null, null, "{}", null)));
+
+        Map<String, Object> body = service.system();
+
+        @SuppressWarnings("unchecked")
+        List<HealthQueryService.ObjectView> objects = (List<HealthQueryService.ObjectView>) body.get("objects");
+        assertThat(objects).extracting(v -> v.objectKind() + ":" + v.objectId())
+                .contains("PORTFOLIO:ACCOUNT", "PORTFOLIO:L1")
+                .doesNotContain("PORTFOLIO:CAP-USDT-SWAP");
     }
 }

@@ -21,9 +21,13 @@ class CoinHealthRulesTest {
     }
 
     private static CoinProfile profile(double sigmaPct, Double fundingPctl95) {
+        return profile(sigmaPct, fundingPctl95, 1.0d, 5.0d);
+    }
+
+    private static CoinProfile profile(double sigmaPct, Double fundingPctl95, Double depthRatio, Double exitImpactBps) {
         return new CoinProfile("BTC-USDT-SWAP", 1, OffsetDateTime.parse("2026-01-01T00:00:00Z"),
                 NOW - 86_400_000L, NOW, sigmaPct, 0.5d, 0.02d, 3, 1.0d, CoinProfile.VOL_NORMAL, 0.3d, 0.5d,
-                5.0d, 3_600_000L, null, null, 100_000_000d, CoinProfile.TIER_A, 1.0d, 1.0d, 1.0d, 5.0d,
+                5.0d, 3_600_000L, null, null, 100_000_000d, CoinProfile.TIER_A, depthRatio, 1.0d, 1.0d, exitImpactBps,
                 null, fundingPctl95, 1.0d, 0.5d, 60, CoinProfile.SOURCE_SELF, false, 0.01d, 0.1d, 1d, 1d, 100d,
                 CoinProfile.QUALITY_GOOD, "{}");
     }
@@ -52,11 +56,16 @@ class CoinHealthRulesTest {
         private long expectedIntervalMs = 60_000L;
         private Double spreadNowBps = 5d;
         private String dataQuality = DataQuality.GOOD;
+        private Long markTsMs = null;
+        private boolean protectionKnown = true;
+        private Double fundingCumulativeHeadwind = null;
+        private boolean fundingHistoryKnown = false;
 
         private CoinContext build() {
             return new CoinContext(instId, longSide, markPx, liqPx, hasStop, stopPx, leverage, notionalUsd,
                     marginUsd, unrealizedPnlPct, openedAtMs, maxHoldHours, mmr, profile, er4h, er30m, fundingRate,
-                    nextFundingTimeMs, lastKlineTsMs, expectedIntervalMs, spreadNowBps, dataQuality, NOW);
+                    nextFundingTimeMs, lastKlineTsMs, expectedIntervalMs, spreadNowBps, dataQuality, NOW,
+                    markTsMs == null ? 0L : markTsMs, protectionKnown, fundingCumulativeHeadwind, fundingHistoryKnown);
         }
     }
 
@@ -237,5 +246,86 @@ class CoinHealthRulesTest {
         ctx.hasStop = true;
         ctx.stopPx = 95d;
         assertThat(coinRule(ctx, HealthRules.POS_NO_PROTECTION).level()).isEqualTo(HealthLevel.OK);
+    }
+
+    @Test
+    @DisplayName("标记价新鲜时不再因为 K 线旧而报行情陈旧")
+    void freshMarkPriceOverridesStaleKline() {
+        C ctx = new C();
+        ctx.lastKlineTsMs = NOW - 10L * 60_000L;
+        ctx.markTsMs = NOW - 5_000L;
+        RuleResult result = coinRule(ctx, HealthRules.POS_PRICE_STALE);
+        assertThat(result.level()).isEqualTo(HealthLevel.OK);
+        assertThat(result.metric()).containsEntry("tsSource", "mark");
+    }
+
+    @Test
+    @DisplayName("缺少开仓时间或计划持有时长时报 UNKNOWN，绝不默认未超时")
+    void missingHoldMetadataYieldsUnknown() {
+        C ctx = new C();
+        ctx.openedAtMs = 0L;
+        assertThat(coinRule(ctx, HealthRules.POS_HOLD_TIMEOUT).level()).isEqualTo(HealthLevel.UNKNOWN);
+        ctx.openedAtMs = NOW - 3_600_000L;
+        ctx.maxHoldHours = 0d;
+        assertThat(coinRule(ctx, HealthRules.POS_HOLD_TIMEOUT).level()).isEqualTo(HealthLevel.UNKNOWN);
+    }
+
+    @Test
+    @DisplayName("止损保护未核实时报 UNKNOWN；确认无止损时距止损不适用且裸仓单独告警")
+    void unverifiedProtectionIsUnknownNotBareExposure() {
+        C ctx = new C();
+        ctx.hasStop = false;
+        ctx.stopPx = 0d;
+        ctx.protectionKnown = false;
+        assertThat(coinRule(ctx, HealthRules.POS_STOP_PROXIMITY).level()).isEqualTo(HealthLevel.UNKNOWN);
+        assertThat(coinRule(ctx, HealthRules.POS_NO_PROTECTION).level()).isEqualTo(HealthLevel.UNKNOWN);
+
+        ctx.protectionKnown = true;
+        RuleResult stop = coinRule(ctx, HealthRules.POS_STOP_PROXIMITY);
+        assertThat(stop.level()).isEqualTo(HealthLevel.OK);
+        assertThat(stop.metric()).containsEntry("applicable", false);
+        assertThat(coinRule(ctx, HealthRules.POS_NO_PROTECTION).level()).isEqualTo(HealthLevel.WATCH);
+    }
+
+    @Test
+    @DisplayName("止损价位于强平价之外时，强平先触发，直接 CRITICAL")
+    void stopBehindLiquidationIsCritical() {
+        C ctx = new C();
+        ctx.markPx = 100d;
+        ctx.liqPx = 80d;
+        ctx.stopPx = 75d;
+        RuleResult result = coinRule(ctx, HealthRules.POS_STOP_PROXIMITY);
+        assertThat(result.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(result.message()).contains("强平");
+    }
+
+    @Test
+    @DisplayName("盘口深度不足或退出冲击过高都会触发流动性告警")
+    void thinDepthOrHighExitImpactTriggersLiquidityWarn() {
+        C ctx = new C();
+        ctx.profile = profile(1.0d).withLiquidity(10d, 30d, 0.2d, 5.0d);
+        RuleResult thin = coinRule(ctx, HealthRules.POS_LIQUIDITY_DEGRADE);
+        assertThat(thin.level()).isEqualTo(HealthLevel.WARN);
+        assertThat(thin.message()).contains("深度比");
+
+        ctx.profile = profile(1.0d).withLiquidity(10d, 30d, 1.0d, 80.0d);
+        RuleResult impact = coinRule(ctx, HealthRules.POS_LIQUIDITY_DEGRADE);
+        assertThat(impact.level()).isEqualTo(HealthLevel.WARN);
+        assertThat(impact.message()).contains("退出冲击");
+    }
+
+    @Test
+    @DisplayName("持仓期内累计不利资金费达到保证金 1% 即告警，顺风资金费不告警")
+    void cumulativeFundingBleedTriggersWatch() {
+        C ctx = new C();
+        ctx.fundingRate = 0.0001d;
+        ctx.fundingHistoryKnown = true;
+        ctx.fundingCumulativeHeadwind = 0.0015d;
+        RuleResult result = coinRule(ctx, HealthRules.POS_FUNDING_BLEED);
+        assertThat(result.level()).isEqualTo(HealthLevel.WATCH);
+        assertThat(result.message()).contains("累计净支出");
+
+        ctx.fundingCumulativeHeadwind = -0.002d;
+        assertThat(coinRule(ctx, HealthRules.POS_FUNDING_BLEED).level()).isEqualTo(HealthLevel.OK);
     }
 }

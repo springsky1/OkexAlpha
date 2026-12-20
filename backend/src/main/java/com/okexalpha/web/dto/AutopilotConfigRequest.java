@@ -1,5 +1,7 @@
 package com.okexalpha.web.dto;
 
+import com.okexalpha.strategy.engine.ParamRanges;
+
 /**
  * 自动寻优配置更新请求（全部可选：null = 保持当前值）。
  *
@@ -17,8 +19,9 @@ package com.okexalpha.web.dto;
  *                      （all = 逐一遍历，取第一个出 CANDIDATE 的批次）
  * @param actor         操作人（审计列）
  * @param orderType     开单类型 NONE / SHADOW / REAL / BOTH（给了就以它为准，覆盖 autoShadow / autoReal）
+ * @param paramRanges   自定义四维参数范围（杠杆/最大层数/层间距/金额倍率）；null = 保持当前，四维全空 = 回落预设内置
  */
 public record AutopilotConfigRequest(Boolean enabled, Integer intervalDays, String runAt, String bar,
         Integer coinLimit, Integer combos, Boolean autoPromote, Boolean autoShadow, Boolean autoReal,
-        Integer maxRealOrders, String preset, String actor, String orderType) {
+        Integer maxRealOrders, String preset, String actor, String orderType, ParamRanges paramRanges) {
 }

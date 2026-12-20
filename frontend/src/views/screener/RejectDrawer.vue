@@ -1,17 +1,19 @@
 <script setup lang="ts">
 /* 因子拆解抽屉：五个因子的 raw / 分位 / 权重 / 贡献，缺数据的行标灰 */
+import { ref, watch } from 'vue'
 import StateBlock from '../../components/StateBlock.vue'
 import { factorRows, labelOfReject, rawScoreText, type ScreenRow } from './logic'
 
 const props = defineProps<{ row: ScreenRow | null }>()
 const emit = defineEmits<{ close: [] }>()
 
-/* props 在模板里直接用 row，脚本里不需要再解构 */
-void props
+const panel = ref<HTMLElement>()
+watch(() => props.row?.instId, () => panel.value?.focus(), { flush: 'post' })
 </script>
 
 <template>
-  <div v-if="row" class="card" data-drawer="screener-row">
+  <div v-if="row" ref="panel" class="card" data-drawer="screener-row" role="region"
+    aria-label="因子详情" tabindex="-1" @keydown.esc="emit('close')">
     <div class="card-head">
       <h2>{{ row.instId }}</h2>
       <div class="card-actions">
@@ -20,7 +22,7 @@ void props
       </div>
     </div>
     <p class="muted">{{ rawScoreText(row.components) }} · rank {{ row.rank === null ? '-' : row.rank }}</p>
-    <StateBlock v-if="!row.passed" kind="empty" text="落选行不打分，没有因子明细" />
+    <StateBlock v-if="!row.components || !Object.keys(row.components).length" kind="empty" text="快照没有该合约的因子明细" />
     <div v-else class="table-wrap">
       <table>
         <thead>

@@ -2,14 +2,15 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiGet, apiPost } from '../api/client'
 import { EP } from '../api/endpoints'
-import { esc, fmtInt, fmtTime, isNil } from '../lib/format'
+import { esc, fmtInt, fmtTime } from '../lib/format'
 import { useUiStore } from '../stores/ui'
 import { usePolling } from '../composables/usePolling'
+import { useSectionRead } from '../composables/useSectionRead'
 import DataTable from '../components/DataTable.vue'
 import StateBlock from '../components/StateBlock.vue'
 import InstPicker from '../components/InstPicker.vue'
 import type { Col } from './shadow/logic'
-import { liveBlockerHtml } from './live/logic'
+import MetricStrip from '../components/MetricStrip.vue'
 import {
   LIVE_POLL_MS,
   MODE_REAL_CONFIRM,
@@ -18,10 +19,11 @@ import {
   confirmBodyHtml,
   liveAccountModel,
   liveCapEntries,
-  liveChecksCols,
+  liveChecks,
   liveChecksMeta,
   liveDynamicCols,
-  liveGateModel,
+  isTradingMode,
+  liveBlockerHtml,
   modeConfirmHtml,
   modeSwitchBody,
   modeSwitchError,
@@ -34,37 +36,25 @@ import type { LiveOrderInput, TradingMode, ValidateField } from './live/logic'
 
 const ui = useUiStore()
 const auto = ref(true)
-const refreshing = ref(false)
 const submitting = ref(false)
-const error = ref('')
-const updatedAt = ref('')
-
-/* 门禁 */
-const gateData = ref<any>(null)
-const gateLoading = ref(true)
-const gateFailed = ref(false)
-const gateError = ref('')
-
-/* 账户 */
-const account = ref<any>(null)
-const accountLoading = ref(true)
-const accountFailed = ref(false)
-const accountError = ref('')
-
-/* 下单结果 */
 const resultHtml = ref('')
 
-/* 交易模式开关 */
-const modeStatus = ref<any>(null)
-const modeLoading = ref(true)
-const modeFailed = ref(false)
-const modeError = ref('')
+function useLiveRead(path: string) {
+  const section = useSectionRead<any>()
+  const reload = () => section.load(path, signal => apiGet(path, null, signal))
+  return { ...section, reload }
+}
+
+const { data: gateData, loading: gateLoading, error: gateError, updated: gateTime, reload: loadGate, clear: clearGate } = useLiveRead(EP.strategyLiveGate)
+const { data: modeStatus, loading: modeLoading, error: modeError, updated: modeTime, reload: loadMode, clear: clearMode } = useLiveRead(EP.strategyLiveMode)
+const { data: account, loading: accountLoading, error: accountError, updated: accountTime, reload: loadAccount } = useLiveRead(EP.strategyLiveAccount)
+const refreshing = computed(() => gateLoading.value || accountLoading.value || modeLoading.value)
 const modeBusy = ref(false)
 const modeActor = ref('web')
 const modeConfirm = ref('')
 const modeViewState = computed(() => modeView(modeStatus.value))
 
-const checkCols = liveChecksCols()
+const wide = window.matchMedia?.('(min-width: 901px)').matches ?? true
 const form = reactive<LiveOrderInput>({
   instId: '',
   side: 'buy',
@@ -80,49 +70,40 @@ const instBox = ref<HTMLElement | null>(null)
 const szInput = ref<HTMLInputElement | null>(null)
 const pxInput = ref<HTMLInputElement | null>(null)
 
-const gate = computed(() => liveGateModel(gateData.value))
-const gateHtml = computed(() => {
-  if (!gateData.value) return ''
-  const g = gateData.value || {}
-  const model = gate.value
-  const blockers = Array.isArray(g.blockers) ? g.blockers : []
-  let html = '<div class="live-gate">'
-  html +=
-    '<div class="live-gate-cell"><div class="stat-label">当前模式 mode</div>' +
-    '<div class="live-gate-mode">' + esc(model.mode) + '</div>' +
-    '<div class="stat-sub">' + model.modeSub + '</div></div>'
-  html +=
-    '<div class="live-gate-cell"><div class="stat-label">放行结果 liveAllowed</div>' +
-    '<div class="live-gate-flag ' + (model.allowed ? 'is-allow' : 'is-block') + '">' + model.flagText + '</div>' +
-    '<div class="stat-sub">' + model.flagSub + '</div></div>'
-  html +=
-    '<div class="live-gate-cell"><div class="stat-label">判定</div>' +
-    '<div class="live-gate-verdict"><span class="badge" data-status="' +
-    (model.allowed ? 'PASS' : 'BLOCK') + '">' + (model.allowed ? 'PASS' : 'BLOCK') + '</span>' +
-    '<span class="live-gate-verdict-text">' + model.verdictText + '</span></div>' +
-    '<div class="stat-sub">' + model.verdictSub + '</div></div>'
-  html += '</div>'
-  if (blockers.length) {
-    html +=
-      '<div class="live-blockers-box"><div class="live-blockers-title">拦截原因 blockers（' +
-      fmtInt(blockers.length) + ' 项）</div><ul class="live-blockers">'
-    for (let i = 0; i < blockers.length; i++) html += '<li>' + liveBlockerHtml(blockers[i]) + '</li>'
-    html += '</ul></div>'
-  } else if (model.allowed) {
-    html += '<div class="live-gate-ok">没有拦截项：模式、开关、密钥、风控上限都已通过。</div>'
-  }
-  if (!model.allowed && model.isShadow) {
-    html +=
-      '<p class="hint live-gate-hint">提示：把环境切到 DEMO/REAL 并打开实盘开关、配置 API 密钥后，' +
-      '这里才可能变成 ALLOW；在 SHADOW 下它永远是 BLOCK，下单接口的 422 是预期结果，不是故障。</p>'
-  }
-  return html
+const blockers = computed<string[]>(() => Array.isArray(gateData.value?.blockers) ? gateData.value.blockers : [])
+const gatePending = computed(() => {
+  const g = gateData.value
+  const m = modeStatus.value
+  if (gateLoading.value || gateError.value || modeLoading.value || modeError.value || modeBusy.value) return true
+  if (!isTradingMode(g?.mode) || typeof g.liveAllowed !== 'boolean' || m?.persistError) return true
+  if (m?.effective !== g.mode || typeof m.tradingEnabled !== 'boolean') return true
+  return g.liveAllowed && (g.mode === 'SHADOW' || !m.tradingEnabled || !Array.isArray(g.blockers) ||
+    blockers.value.length > 0 || checks.value.some(row => row.level === 'BLOCK'))
+})
+const metrics = computed(() => {
+  const mode = modeError.value ? null : modeStatus.value?.effective
+  const enabled = modeError.value ? null : modeStatus.value?.tradingEnabled
+  const allowed = gatePending.value ? null : gateData.value?.liveAllowed
+  return [
+    { label: '生效模式', value: isTradingMode(mode) ? mode : '待核实', tone: mode === 'REAL' ? 'warn' : 'info' },
+    { label: '交易总开关', value: enabled === true ? '开启' : enabled === false ? '关闭' : '待核实' },
+    { label: '门禁结论', value: allowed === true ? '放行 ALLOW' : allowed === false ? '阻断 BLOCK' : '待核实',
+      tone: allowed === true ? 'good' : allowed === false ? 'bad' : 'warn' },
+    { label: '阻断原因', value: Array.isArray(gateData.value?.blockers) ? blockers.value.length + ' 项' : '待核实', tone: blockers.value.length ? 'bad' : 'info', action: 'checks', hint: '查看检查明细' }
+  ]
 })
 
-const checks = computed<any[]>(() => {
-  const g = gateData.value
-  return g && Array.isArray(g.checks) ? g.checks : []
-})
+const checks = computed(() => liveChecks(gateData.value))
+const checkPanel = ref<HTMLElement | null>(null)
+
+function showChecks() {
+  const first = checkPanel.value?.querySelector('details')
+  if (first) {
+    first.open = true
+    first.querySelector('summary')?.focus()
+  }
+  checkPanel.value?.scrollIntoView?.({ block: 'nearest' })
+}
 const checksMeta = computed(() => liveChecksMeta(checks.value))
 const capEntries = computed(() => liveCapEntries(gateData.value ? gateData.value.caps : null))
 
@@ -142,130 +123,65 @@ function errText(err: any): string {
   return err && err.message ? String(err.message) : String(err)
 }
 
-async function loadGate(): Promise<void> {
-  if (!gateData.value) gateLoading.value = true
-  try {
-    const data = await apiGet<any>(EP.strategyLiveGate)
-    gateData.value = data && typeof data === 'object' ? data : {}
-    gateFailed.value = false
-  } catch (err: any) {
-    gateFailed.value = true
-    gateError.value = '门禁加载失败：' + errText(err)
-    throw err
-  } finally {
-    gateLoading.value = false
-  }
-}
 
-async function loadAccount(): Promise<void> {
-  if (!account.value) accountLoading.value = true
-  try {
-    const data = await apiGet<any>(EP.strategyLiveAccount)
-    account.value = data && typeof data === 'object' ? data : {}
-    accountFailed.value = false
-  } catch (err: any) {
-    accountFailed.value = true
-    accountError.value = '账户加载失败：' + errText(err)
-    throw err
-  } finally {
-    accountLoading.value = false
-  }
-}
+const modeLocked = computed(() => modeBusy.value || submitting.value || modeLoading.value || !!modeError.value ||
+  !isTradingMode(modeStatus.value?.effective))
 
-async function loadMode(): Promise<void> {
-  if (!modeStatus.value) modeLoading.value = true
-  try {
-    const data = await apiGet<any>(EP.strategyLiveMode)
-    modeStatus.value = data && typeof data === 'object' ? data : {}
-    modeFailed.value = false
-  } catch (err: any) {
-    modeFailed.value = true
-    modeError.value = '模式状态加载失败：' + errText(err)
-    throw err
-  } finally {
-    modeLoading.value = false
-  }
-}
-
-async function switchMode(target: TradingMode): Promise<void> {
-  if (modeBusy.value) return
-  const bad = modeSwitchError(target, modeConfirm.value)
-  if (bad) {
-    ui.toast(bad, 'err')
-    return
-  }
+async function changeMode(target?: TradingMode) {
+  if (modeLocked.value) return
   const view = modeViewState.value
-  const ok = await ui.confirmDialog(
-    '确认切换交易模式到 ' + target + '？',
-    modeConfirmHtml(target, view),
-    '切到 ' + target
-  )
-  if (!ok) return
-  modeBusy.value = true
-  try {
-    const data = await apiPost<any>(EP.strategyLiveMode, modeSwitchBody(target, modeActor.value, modeConfirm.value))
-    modeStatus.value = data && typeof data === 'object' ? data : modeStatus.value
-    modeFailed.value = false
-    if (target === 'REAL' && !data?.tradingEnabled) {
-      ui.toast('已切到 REAL，但总开关 trading.enabled=false，门禁仍会 BLOCK', 'info')
-    } else {
-      ui.toast('交易模式已切到 ' + target, 'ok')
+  if (target) {
+    const bad = modeSwitchError(target, modeConfirm.value)
+    if (bad) {
+      ui.toast(bad, 'err')
+      return
     }
-    modeConfirm.value = ''
-    void loadGate().catch(() => undefined)
-  } catch (err: any) {
-    ui.toast('切换失败：' + errText(err), 'err')
-  } finally {
-    modeBusy.value = false
-  }
-}
-
-async function resetMode(): Promise<void> {
-  if (modeBusy.value) return
-  const view = modeViewState.value
-  const ok = await ui.confirmDialog(
-    '确认恢复 yml 默认模式？',
-    '<div class="live-confirm-list"><div>删除页面覆盖值，回到 yml 的 <strong>' +
-      view.configured +
-      '</strong>（当前生效 ' +
-      view.effective +
-      '）</div></div>',
-    '恢复默认'
-  )
-  if (!ok) return
+  } else if (!view.hasOverride || !isTradingMode(view.configured)) return
+  const actor = modeActor.value || 'web'
+  const token = modeConfirm.value
   modeBusy.value = true
   try {
-    const path = EP.strategyLiveModeReset + '?actor=' + encodeURIComponent(modeActor.value || 'web')
-    const data = await apiPost<any>(path)
-    modeStatus.value = data && typeof data === 'object' ? data : modeStatus.value
-    modeFailed.value = false
-    ui.toast('已恢复 yml 默认模式 ' + view.configured, 'ok')
-    void loadGate().catch(() => undefined)
+    const ok = target
+      ? await ui.confirmDialog('确认切换交易模式到 ' + target + '？', modeConfirmHtml(target, view), '切到 ' + target)
+      : await ui.confirmDialog('确认恢复 yml 默认模式？',
+          '<div class="live-confirm-list">删除页面覆盖值，回到 yml 的 <strong>' + esc(view.configured) +
+          '</strong>（当前生效 ' + esc(view.effective) + '）</div>', '恢复默认')
+    if (!ok) return
+    if (modeError.value || modeLoading.value || modeViewState.value !== view) {
+      ui.toast('模式状态已更新，请重新确认', 'info')
+      return
+    }
+    const data = target
+      ? await apiPost(EP.strategyLiveMode, modeSwitchBody(target, actor, token))
+      : await apiPost(EP.strategyLiveModeReset + '?actor=' + encodeURIComponent(actor))
+    // 切换前发起的轮询不能覆盖写入结果。
+    clearMode()
+    clearGate()
+    modeStatus.value = data
+    modeTime.value = Date.now()
+    modeConfirm.value = ''
+    if (target === 'REAL' && data?.tradingEnabled === false) {
+      ui.toast('已切到 REAL，但总开关 trading.enabled=false，门禁仍会 BLOCK', 'info')
+    } else if (data?.effective === (target ?? view.configured)) {
+      ui.toast(target ? '交易模式已切到 ' + target : '已恢复 yml 默认模式 ' + view.configured, 'ok')
+    } else {
+      ui.toast('模式写入结果待核实，请刷新', 'info')
+    }
+    void loadGate()
   } catch (err: any) {
-    ui.toast('恢复默认失败：' + errText(err), 'err')
+    modeError.value = '模式写入结果不明，请重新读取。'
+    ui.toast((target ? '切换失败：' : '恢复默认失败：') + errText(err), 'err')
   } finally {
     modeBusy.value = false
   }
 }
 
 async function loadAll(manual: boolean): Promise<void> {
-  error.value = ''
-  if (manual) refreshing.value = true
-  const results = await Promise.all([
-    loadGate().catch((e: unknown) => e),
-    loadAccount().catch((e: unknown) => e),
-    loadMode().catch((e: unknown) => e)
-  ])
-  if (manual) refreshing.value = false
-  const parts: string[] = []
-  for (let i = 0; i < results.length; i++) {
-    const v = results[i]
-    if (v instanceof Error && v.message) parts.push(v.message)
+  const results = await Promise.all([loadGate(), loadAccount(), loadMode()])
+  if (manual) {
+    if (results.every(Boolean)) ui.toast('门禁数据已刷新', 'ok')
+    else ui.toast('刷新完成，但有接口失败', 'err')
   }
-  const msg = parts.join('；')
-  if (msg) error.value = '部分数据加载失败：' + msg
-  updatedAt.value = '刷新于 ' + fmtTime(Date.now())
-  if (manual) ui.toast(msg ? '刷新完成，但有接口失败' : '门禁数据已刷新', msg ? 'err' : 'ok')
 }
 
 function refreshNow(): void {
@@ -284,7 +200,7 @@ function focusField(field: ValidateField): void {
 }
 
 async function submitOrder(): Promise<void> {
-  if (submitting.value) return
+  if (submitting.value || gatePending.value) return
   const input: LiveOrderInput = {
     instId: form.instId,
     side: form.side,
@@ -301,18 +217,22 @@ async function submitOrder(): Promise<void> {
     focusField(v.field)
     return
   }
-  const g = gateData.value || {}
-  const mode = isNil(g.mode) ? '-' : String(g.mode)
-  const allowed = !!g.liveAllowed
-  const ok = await ui.confirmDialog('确认提交下单请求？', confirmBodyHtml(input, allowed, mode), '确认提交')
-  if (!ok) return
+  const g = gateData.value
   submitting.value = true
   try {
+    const ok = await ui.confirmDialog('确认提交下单请求？', confirmBodyHtml(input, g.liveAllowed, g.mode), '确认提交')
+    if (!ok) return
+    if (gatePending.value || gateData.value !== g) {
+      ui.toast('门禁状态已更新，请重新核对后提交', 'info')
+      return
+    }
     const res = await apiPost<any>(EP.strategyLiveOrders, buildOrderBody(input))
     resultHtml.value = orderResultHtml(res || {})
     ui.toast('下单请求已被接受', 'ok')
-    void loadGate().catch(() => undefined)
+    clearGate()
+    void loadGate()
   } catch (err: any) {
+    gateError.value = '请重新读取门禁并核对订单执行结果。'
     resultHtml.value = orderErrorHtml(err)
     if (err && err.status === 422) ui.toast('被门禁拦截（符合预期）：HTTP 422', 'info')
     else ui.toast('下单失败：' + errText(err), 'err')
@@ -335,11 +255,10 @@ onMounted(() => {
       <div>
         <h1>实盘门禁</h1>
         <p class="muted">
-          实盘下单前必须过门禁（模式 / 开关 / 密钥 / 持仓上限 / 当日名义 / 健康度 / 补拉负载 / 行情新鲜度 / 接口错误率）。当前为 SHADOW 环境，门禁必然 BLOCK、下单接口以 HTTP 422 拒绝——这是预期行为，不是故障。
+          查看最近一次门禁评估和交易模式。提交订单时，服务端会重新检查门禁。
         </p>
       </div>
       <div class="page-actions">
-        <span class="hint">{{ updatedAt || '—' }}</span>
         <label class="switch"><input v-model="auto" type="checkbox" /><span>每 10 秒自动刷新</span></label>
         <button class="btn btn-sm" type="button" :disabled="refreshing" :aria-busy="refreshing ? 'true' : 'false'" @click="refreshNow">
           刷新
@@ -347,16 +266,61 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="error" class="alert danger">{{ error }}</div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>门禁总览</h2>
-        <span class="muted">GET /api/v1/strategy/live/gate</span>
+    <section class="card" aria-label="实盘状态">
+      <div class="check-values hint">
+        <span v-if="gateTime">门禁{{ gateError ? '上次成功' : '更新' }} {{ fmtTime(gateTime) }}</span>
+        <span v-if="modeTime">模式{{ modeError ? '上次成功' : '更新' }} {{ fmtTime(modeTime) }}</span>
       </div>
-      <StateBlock v-if="gateLoading && !gateData" kind="loading" text="加载中…" />
-      <StateBlock v-else-if="gateFailed && !gateData" kind="error" :text="gateError" />
-      <div v-else-if="gateData" v-html="gateHtml"></div>
+      <div v-if="gateError" class="alert danger">
+        门禁待核实，以下明细仅供参考。{{ gateError }}
+        <button class="btn btn-sm" type="button" aria-label="重试门禁" :disabled="gateLoading" @click="loadGate">重试门禁</button>
+      </div>
+      <div v-if="modeError" class="alert danger">
+        模式待核实，旧值仅供参考。{{ modeError }}
+        <button class="btn btn-sm" type="button" :disabled="modeLoading" @click="loadMode">重试模式</button>
+      </div>
+      <MetricStrip :items="metrics" @select="showChecks" />
+      <div v-if="blockers.length" class="live-blockers-box">
+        <div class="live-blockers-title">拦截原因 blockers（{{ blockers.length }} 项）</div>
+        <ul class="live-blockers">
+          <li v-for="(reason, i) in blockers" :key="i" v-html="liveBlockerHtml(reason)"></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="gate-layout">
+      <section ref="checkPanel" class="card" aria-label="门禁检查明细">
+        <div class="card-head">
+          <h2>门禁检查明细</h2>
+          <span class="muted" v-if="checks.length">{{ checksMeta }}</span>
+        </div>
+        <StateBlock v-if="gateLoading && !gateData" kind="loading" text="加载中…" />
+        <div v-else-if="!checks.length" class="state">暂无检查明细</div>
+        <details v-for="row in checks" :key="row.id" class="gate-check">
+          <summary>
+            <span class="badge" :data-status="row.level">{{ row.label }} {{ row.level }}</span>
+            <strong>{{ row.id }}</strong> {{ row.message }}
+          </summary>
+          <div v-if="row.values" class="check-values">
+            <span>实际值 <b>{{ row.values.actual }}</b></span>
+            <span>{{ row.values.limitLabel }} <b>{{ row.values.limit }}</b></span>
+          </div>
+          <pre v-if="row.metric" class="json-out">{{ row.metric }}</pre>
+          <p v-else-if="!row.values" class="hint">未返回指标，详见检查说明。</p>
+        </details>
+      </section>
+      <details class="card" :open="wide">
+        <summary>风控上限 caps</summary>
+        <div v-if="capEntries.length" class="kv-grid live-caps-grid">
+          <div v-for="row in capEntries" :key="row[0]" class="kv">
+            <span class="kv-key">{{ row[0] }}</span>
+            <span class="kv-val">{{ row[1] }}</span>
+          </div>
+        </div>
+        <StateBlock v-else-if="gateLoading && !gateData" kind="loading" text="加载中…" />
+        <div v-else class="state">暂无数据（gate 未返回 caps）</div>
+      </details>
     </div>
 
     <div class="card">
@@ -365,7 +329,7 @@ onMounted(() => {
         <span class="muted">GET/POST /api/v1/strategy/live/mode</span>
       </div>
       <StateBlock v-if="modeLoading && !modeStatus" kind="loading" text="加载中…" />
-      <StateBlock v-else-if="modeFailed && !modeStatus" kind="error" :text="modeError" />
+      <StateBlock v-else-if="modeError && !modeStatus" kind="error" text="模式待核实" retry-text="重试" @retry="loadAll(true)" />
       <div v-else>
         <div class="kv-grid">
           <div class="kv">
@@ -386,11 +350,11 @@ onMounted(() => {
           </div>
           <div class="kv">
             <span class="kv-key">总开关 trading.enabled</span>
-            <span class="kv-val">{{ modeViewState.enabled }}</span>
+            <span class="kv-val">{{ modeViewState.enabled ?? '待核实' }}</span>
           </div>
           <div class="kv">
             <span class="kv-key">realReady</span>
-            <span class="kv-val">{{ modeViewState.realReady }}</span>
+            <span class="kv-val">{{ modeViewState.realReady ?? '待核实' }}</span>
           </div>
         </div>
         <p v-if="modeViewState.updated" class="hint">{{ modeViewState.updated }}</p>
@@ -407,9 +371,9 @@ onMounted(() => {
             <p class="hint">写进 okx_runtime_setting.updated_by 审计列</p>
           </div>
         </div>
-        <div class="form-actions">
+        <div role="group" aria-label="切换交易模式" class="form-actions">
           <span class="hint">切换立即生效、无需重启，重启后仍保持；总开关 enabled=false 时 REAL 也不会真正下单。</span>
-          <div class="btn-group">
+          <div class="check-values">
             <button
               v-for="m in TRADING_MODES"
               :key="m"
@@ -417,12 +381,17 @@ onMounted(() => {
               :class="{ 'btn-primary': m === modeViewState.effective }"
               type="button"
               :data-mode="m"
-              :disabled="modeBusy || m === modeViewState.effective"
-              @click="switchMode(m)"
+              :disabled="modeLocked || m === modeViewState.effective"
+              @click="changeMode(m)"
             >
               {{ m }}
             </button>
-            <button class="btn btn-sm" type="button" :disabled="modeBusy || !modeViewState.hasOverride" @click="resetMode">
+          </div>
+        </div>
+        <div role="group" aria-label="恢复默认" class="form-actions">
+          <span class="hint">删除页面覆盖后，恢复默认模式 {{ modeViewState.configured }}。</span>
+          <div class="btn-group">
+            <button class="btn btn-sm" type="button" :disabled="modeLocked || !modeViewState.hasOverride || !isTradingMode(modeViewState.configured)" @click="changeMode()">
               恢复 yml 默认
             </button>
           </div>
@@ -430,32 +399,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>门禁检查明细</h2>
-        <span class="muted">{{ checksMeta }}</span>
-      </div>
-      <div class="table-wrap">
-        <StateBlock v-if="gateLoading && !gateData" kind="loading" text="加载中…" />
-        <StateBlock v-else-if="gateFailed && !gateData" kind="error" :text="gateError" />
-        <DataTable v-else :cols="checkCols" :rows="checks" empty-text="暂无数据" />
-      </div>
-    </div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>风控上限 caps</h2>
-        <span class="muted">gate.caps</span>
-      </div>
-      <div v-if="capEntries.length" class="kv-grid live-caps-grid">
-        <div v-for="row in capEntries" :key="row[0]" class="kv">
-          <span class="kv-key">{{ row[0] }}</span>
-          <span class="kv-val">{{ row[1] }}</span>
-        </div>
-      </div>
-      <StateBlock v-else-if="!gateData" kind="loading" text="加载中…" />
-      <div v-else class="state">暂无数据（gate 未返回 caps）</div>
-    </div>
 
     <div class="card">
       <div class="card-head">
@@ -463,8 +407,12 @@ onMounted(() => {
         <span class="muted">GET /api/v1/strategy/live/account</span>
       </div>
       <StateBlock v-if="accountLoading && !account" kind="loading" text="加载中…" />
-      <StateBlock v-else-if="accountFailed && !account" kind="error" :text="accountError" />
-      <div v-else-if="account">
+      <div v-if="accountError" class="alert danger">
+        账户待核实。{{ accountError }}
+        <button type="button" class="btn btn-sm" :disabled="accountLoading" @click="loadAccount">重试账户</button>
+      </div>
+      <p v-if="accountTime" class="hint">{{ accountError ? '上次成功' : '账户更新' }} {{ fmtTime(accountTime) }}</p>
+      <div v-if="account">
         <div v-if="acct.configured" class="live-account-on">
           已配置 API 密钥（mode={{ acct.mode }}）：余额 {{ fmtInt(acct.balanceCount) }} 条 · 持仓
           {{ fmtInt(acct.positionCount) }} 条，数据来自交易所。
@@ -491,7 +439,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <form class="card" novalidate @submit.prevent="submitOrder">
+    <form class="card" aria-label="受控下单" novalidate @submit.prevent="submitOrder">
       <div class="card-head">
         <h2>受控下单</h2>
         <span class="muted">POST /api/v1/strategy/live/orders（门禁不通过返回 422）</span>
@@ -543,9 +491,10 @@ onMounted(() => {
         </div>
       </div>
       <div class="form-actions">
-        <span class="hint">提交前会弹二次确认；SHADOW 环境预期被 422 拦截。</span>
+        <span class="hint" v-if="gatePending">门禁待核实，请刷新后再提交。</span>
+        <span class="hint" v-else>{{ gateData.mode }} · {{ gateData.liveAllowed ? '放行' : '阻断' }}，提交前请核对模式、方向和张数。</span>
         <div class="btn-group">
-          <button class="btn btn-primary" type="submit" :disabled="submitting" :aria-busy="submitting ? 'true' : 'false'">
+          <button class="btn btn-primary" type="submit" :disabled="submitting || gatePending" :aria-busy="submitting ? 'true' : 'false'">
             提交下单
           </button>
         </div>
@@ -554,3 +503,18 @@ onMounted(() => {
     </form>
   </section>
 </template>
+
+<style scoped>
+.gate-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--space-5); align-items: start; }
+.gate-layout > .card { margin: 0; }
+.card { min-width: 0; overflow-wrap: anywhere; }
+.gate-check { border-top: 1px solid var(--border); }
+summary { padding: var(--space-4) 0; cursor: pointer; }
+.gate-check strong { margin: 0 var(--space-3); }
+.check-values { display: flex; flex-wrap: wrap; gap: var(--space-5); margin-bottom: var(--space-3); }
+.json-out { white-space: pre-wrap; }
+@media (max-width: 900px) {
+  .gate-layout, .form-grid, .kv-grid { grid-template-columns: minmax(0, 1fr); }
+  .card-head, .form-actions { flex-wrap: wrap; }
+}
+</style>

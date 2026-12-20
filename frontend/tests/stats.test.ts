@@ -140,6 +140,46 @@ describe('StatsView（组件）', () => {
     routeByPath()
   })
 
+  it('四面板分别展示趋势，单位分开，买卖按同一时点算净额，回切保留查询与草稿', async () => {
+    const { w } = mountView()
+    const panel = () => w.get('.tab-panel.is-active')
+    const charts = () => panel().findAll('figure')
+    await w.get('#ratio-limit').setValue(1)
+    await panel().get('form').trigger('submit')
+    await flushPromises()
+    expect(charts()).toHaveLength(1)
+    expect(charts()[0].text()).toMatch(/多空比.*最新\s*1.2345/)
+    expect(charts()[0].text()).not.toContain('较上一有效点')
+    expect(panel().text()).toContain('可能不完整')
+    await w.get('#ratio-scope').setValue('ETH')
+    await w.findAll('.tab')[1].trigger('click')
+    await flushPromises()
+    expect(charts().map(c => c.get('figcaption strong').text())).toEqual(['持仓量（USD）', '成交额（USD）'])
+    api.mockResolvedValue([
+      { ...takerRow, tsMs: takerRow.tsMs + 2000, buyVol: 12, sellVol: 5 },
+      { ...takerRow, tsMs: takerRow.tsMs + 1000, buyVol: null, sellVol: 0 },
+      { ...takerRow, buyVol: 10, sellVol: 6 }
+    ])
+    await w.findAll('.tab')[2].trigger('click')
+    await flushPromises()
+    expect(charts()).toHaveLength(3)
+    expect(charts()[0].text()).toMatch(/买入量.*最新\s*12.*较上一有效点.*\+2/)
+    expect(charts()[1].text()).toMatch(/卖出量.*最新\s*5.*较上一有效点.*\+5/)
+    expect(charts()[1].text()).not.toContain('%')
+    expect(charts()[2].text()).toMatch(/净买入量.*最新\s*7.*较上一有效点.*\+3.*75%/)
+    expect(panel().findAll('tbody tr').map(r => r.findAll('td').at(-1)?.text())).toEqual(['7', '-', '4'])
+    routeByPath()
+    await w.findAll('.tab')[3].trigger('click')
+    await flushPromises()
+    expect(charts().map(c => c.get('figcaption strong').text())).toEqual(['持仓量（张）', '持仓量（币）', '持仓量（USD）'])
+    await w.findAll('.tab')[0].trigger('click')
+    await flushPromises()
+    expect(api.mock.calls).toHaveLength(5)
+    expect((w.get('#ratio-scope').element as HTMLInputElement).value).toBe('ETH')
+    expect(panel().get('tbody').text()).toContain('BTC')
+    w.unmount()
+  })
+
   it('挂载不发请求，4 个面板都是「尚未查询」，默认激活多空比', () => {
     const { w } = mountView()
     expect(api.mock.calls.length).toBe(0)

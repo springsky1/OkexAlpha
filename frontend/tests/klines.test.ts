@@ -513,6 +513,41 @@ describe('KlinesView 组件', () => {
     setActivePinia(createPinia())
   })
 
+  it('图表摘要来自实际图表区间，明细只统计表格样本', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.get('#kline-start').setValue('2023-01-01T00:00')
+    const first = { tsMs: 1700000000000, open: 100, close: 110, low: 90, high: 115 }
+    const last = { tsMs: 1700003600000, open: 110, close: 125, low: 101, high: 130 }
+    vi.mocked(apiGet).mockResolvedValueOnce([last]).mockResolvedValueOnce([last, first])
+    await submitQuery(w)
+    expect(w.get('.metric-strip').text()).toMatch(/最新收盘.*125.*25(?:.0+)?%.*130.*90/)
+    expect(w.get('.legend').text()).toContain('共 2 根')
+    expect(w.get('.chart-range').text()).toContain(fmtTime(first.tsMs))
+    expect(w.get('.detail-range').text()).not.toContain(fmtTime(first.tsMs))
+    expect(w.get('.detail-range').text()).toContain(fmtTime(last.tsMs))
+    w.unmount()
+  })
+
+  it('标记价格隐藏成交两列；同条件刷新失败保留，换条件失败清空', async () => {
+    mockApi()
+    const w = mountView()
+    await flushPromises()
+    await w.get('#kline-type').setValue('MARK')
+    await submitQuery(w)
+    expect(w.get('thead').text()).not.toMatch(/成交量|成交额/)
+    vi.mocked(apiGet).mockRejectedValueOnce(new Error('断开'))
+    await submitQuery(w)
+    expect(w.text()).toContain('上次成功')
+    expect(w.find('tbody').exists()).toBe(true)
+    await w.get('#kline-type').setValue('CANDLE')
+    vi.mocked(apiGet).mockRejectedValueOnce(new Error('断开'))
+    await submitQuery(w)
+    expect(w.find('tbody').exists()).toBe(false)
+    expect(w.find('.metric-strip').exists()).toBe(false)
+    w.unmount()
+  })
+
   it('挂载后不自动查询，表格与汇总显示「尚未查询」', async () => {
     mockApi()
     const w = mountView()

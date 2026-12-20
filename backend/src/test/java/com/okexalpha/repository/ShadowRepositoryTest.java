@@ -130,13 +130,15 @@ class ShadowRepositoryTest {
 
         java.util.Map<String, Long> removed = repository.clearLedger();
 
-        assertThat(sqls).hasSize(4);
-        assertThat(sqls.get(0))
+        assertThat(sqls).hasSize(6);
+        assertThat(sqls.get(0)).contains("DELETE FROM okx_shadow_cash_ledger");
+        assertThat(sqls.get(1))
                 .contains("DELETE FROM okx_shadow_order")
                 .contains("NOT LIKE 'LIVE_ORDER%'");
-        assertThat(sqls.get(1)).contains("DELETE FROM okx_shadow_position");
-        assertThat(sqls.get(2)).contains("DELETE FROM okx_health_check");
-        assertThat(sqls.get(3)).contains("DELETE FROM okx_portfolio_snapshot");
+        assertThat(sqls.get(2)).contains("DELETE FROM okx_shadow_position");
+        assertThat(sqls.get(3)).contains("DELETE FROM okx_health_check");
+        assertThat(sqls.get(4)).contains("DELETE FROM okx_portfolio_snapshot");
+        assertThat(sqls.get(5)).contains("UPDATE okx_shadow_account");
         // 真实下单流水是日额度（realNotionalSince）与审计的唯一来源，清账本不能顺手删掉
         assertThat(sqls).noneMatch(sql -> sql.contains("okx_shadow_order WHERE reason LIKE 'LIVE_ORDER%' AND 1=1"));
         assertThat(removed).containsEntry("realOrdersKept", 7L).containsEntry("positions", 3L);

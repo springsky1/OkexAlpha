@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive } from 'vue'
 import { apiGet } from '../api/client'
 import { EP } from '../api/endpoints'
 import { esc, fmtNum, fmtRatio, fmtTime, isNil, toLocalInput } from '../lib/format'
@@ -7,6 +7,8 @@ import { PERIODS, RATIO_TYPES } from '../lib/labels'
 import { useUiStore } from '../stores/ui'
 import DataTable, { type TableCol } from '../components/DataTable.vue'
 import StateBlock from '../components/StateBlock.vue'
+import TrendChart from '../components/TrendChart.vue'
+import { numeric, type Metric } from '../utils/series'
 import InstPicker from '../components/InstPicker.vue'
 import {
   buildOiParams,
@@ -21,11 +23,34 @@ import {
   takerSummary,
   type StatsTabKey
 } from './stats/statsQuery'
+import { useQueryString } from '../composables/useRouteQuery'
 
 const ui = useUiStore()
+const ratioMetrics: Metric[] = [{ title: '多空比', field: 'longShortRatio' }]
+const oivMetrics: Metric[] = [
+  { title: '持仓量（USD）', field: 'oi' },
+  { title: '成交额（USD）', field: 'vol' }
+]
+const takerMetrics: Metric[] = [
+  { title: '买入量', field: 'buyVol' },
+  { title: '卖出量', field: 'sellVol' },
+  {
+    title: '净买入量', field: 'netTakerVol',
+    read: row => {
+      const buy = numeric(row.buyVol)
+      const sell = numeric(row.sellVol)
+      return buy === null || sell === null ? null : buy - sell
+    }
+  }
+]
+const oiMetrics: Metric[] = [
+  { title: '持仓量（张）', field: 'oi' },
+  { title: '持仓量（币）', field: 'oiCcy' },
+  { title: '持仓量（USD）', field: 'oiUsd' }
+]
 
 /* ---------- tab（默认多空比，与 legacy aria-selected 初始值一致） ---------- */
-const activeTab = ref<StatsTabKey>('ratios')
+const activeTab = useQueryString<StatsTabKey>('tab', 'ratios', ['ratios', 'oiv', 'taker', 'oi'])
 
 /* ---------- 4 个表单（默认值与 legacy index.html 一致） ---------- */
 const ratioForm = reactive({ ratioType: 'LSR_ACCOUNT_CCY', scope: 'BTC', period: '1H', start: '', end: '', limit: '500', order: 'desc' })
@@ -83,7 +108,14 @@ const takerCols: TableCol[] = [
   { title: 'marketType', render: (r: any) => esc(isNil(r.marketType) ? '-' : r.marketType) },
   { title: 'period', render: (r: any) => esc(isNil(r.period) ? '-' : r.period) },
   { title: '卖出量 sellVol', num: true, render: (r: any) => fmtNum(r.sellVol) },
-  { title: '买入量 buyVol', num: true, render: (r: any) => fmtNum(r.buyVol) }
+  { title: '买入量 buyVol', num: true, render: (r: any) => fmtNum(r.buyVol) },
+  {
+    title: '净买入量 netTakerVol', num: true, render: (r: any) => {
+      const buy = numeric(r.buyVol)
+      const sell = numeric(r.sellVol)
+      return buy === null || sell === null ? fmtNum(null) : fmtNum(buy - sell)
+    }
+  }
 ]
 
 const oiCols: TableCol[] = [
@@ -311,10 +343,12 @@ async function switchTab(name: StatsTabKey) {
       <div class="card">
         <div class="card-head"><h2>查询结果</h2><span class="muted">{{ panels.ratios.summary }}</span></div>
         <StateBlock v-if="panels.ratios.phase === 'loading'" kind="loading" text="查询中…" />
-        <StateBlock v-else-if="panels.ratios.phase === 'error'" kind="error" :text="'查询失败：' + panels.ratios.fail" />
+        <StateBlock v-else-if="panels.ratios.phase === 'error'" kind="error" :text="'查询失败：' + panels.ratios.fail" retry-text="重试" @retry="loadRatios" />
         <StateBlock v-else-if="panels.ratios.phase === 'idle'" kind="empty" text="尚未查询" />
         <template v-else>
           <div class="table-wrap">
+            <p v-if="panels.ratios.rows.length" class="alert warn">多空比返回数据可能不完整，请结合查询区间核对。</p>
+            <TrendChart :rows="panels.ratios.rows" :metrics="ratioMetrics" time-field="tsMs" value-mode="number" />
             <DataTable :cols="ratioCols" :rows="panels.ratios.rows" empty-text="暂无数据" />
           </div>
         </template>
@@ -371,10 +405,11 @@ async function switchTab(name: StatsTabKey) {
       <div class="card">
         <div class="card-head"><h2>查询结果</h2><span class="muted">{{ panels.oiv.summary }}</span></div>
         <StateBlock v-if="panels.oiv.phase === 'loading'" kind="loading" text="查询中…" />
-        <StateBlock v-else-if="panels.oiv.phase === 'error'" kind="error" :text="'查询失败：' + panels.oiv.fail" />
+        <StateBlock v-else-if="panels.oiv.phase === 'error'" kind="error" :text="'查询失败：' + panels.oiv.fail" retry-text="重试" @retry="loadOiv" />
         <StateBlock v-else-if="panels.oiv.phase === 'idle'" kind="empty" text="尚未查询" />
         <template v-else>
           <div class="table-wrap">
+            <TrendChart :rows="panels.oiv.rows" :metrics="oivMetrics" time-field="tsMs" value-mode="number" />
             <DataTable :cols="oivCols" :rows="panels.oiv.rows" empty-text="暂无数据" />
           </div>
         </template>
@@ -439,10 +474,11 @@ async function switchTab(name: StatsTabKey) {
       <div class="card">
         <div class="card-head"><h2>查询结果</h2><span class="muted">{{ panels.taker.summary }}</span></div>
         <StateBlock v-if="panels.taker.phase === 'loading'" kind="loading" text="查询中…" />
-        <StateBlock v-else-if="panels.taker.phase === 'error'" kind="error" :text="'查询失败：' + panels.taker.fail" />
+        <StateBlock v-else-if="panels.taker.phase === 'error'" kind="error" :text="'查询失败：' + panels.taker.fail" retry-text="重试" @retry="loadTaker" />
         <StateBlock v-else-if="panels.taker.phase === 'idle'" kind="empty" text="尚未查询" />
         <template v-else>
           <div class="table-wrap">
+            <TrendChart :rows="panels.taker.rows" :metrics="takerMetrics" time-field="tsMs" value-mode="number" show-change show-change-percent />
             <DataTable :cols="takerCols" :rows="panels.taker.rows" empty-text="暂无数据" />
           </div>
         </template>
@@ -494,10 +530,11 @@ async function switchTab(name: StatsTabKey) {
       <div class="card">
         <div class="card-head"><h2>查询结果</h2><span class="muted">{{ panels.oi.summary }}</span></div>
         <StateBlock v-if="panels.oi.phase === 'loading'" kind="loading" text="查询中…" />
-        <StateBlock v-else-if="panels.oi.phase === 'error'" kind="error" :text="'查询失败：' + panels.oi.fail" />
+        <StateBlock v-else-if="panels.oi.phase === 'error'" kind="error" :text="'查询失败：' + panels.oi.fail" retry-text="重试" @retry="loadOi" />
         <StateBlock v-else-if="panels.oi.phase === 'idle'" kind="empty" text="尚未查询" />
         <template v-else>
           <div class="table-wrap">
+            <TrendChart :rows="panels.oi.rows" :metrics="oiMetrics" time-field="tsMs" value-mode="number" />
             <DataTable :cols="oiCols" :rows="panels.oi.rows" empty-text="暂无数据" />
           </div>
         </template>

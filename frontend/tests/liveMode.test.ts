@@ -126,6 +126,144 @@ describe('LiveView 交易模式卡片', () => {
     })
   })
 
+  it('DEMO 首屏按接口展示生效模式、总开关和门禁结论', async () => {
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const summary = w.get('[aria-label="实盘状态"]').text()
+    expect(summary).toContain('DEMO')
+    expect(summary).not.toContain('SHADOW')
+    expect(summary).toContain('关闭')
+    expect(summary).toContain('阻断')
+    w.unmount()
+  })
+
+  const allowedGate = { mode: 'REAL', liveAllowed: true, blockers: [], checks: [], caps: { maxPositions: 0 } }
+  const enabledMode = { ...status, effective: 'REAL', override: 'REAL', tradingEnabled: true, realReady: true }
+
+  it('门禁刷新失败，旧值和时间保留，不能据此放行，仅重试门禁', async () => {
+    let failed = false
+    vi.mocked(apiGet).mockImplementation(async path => {
+      if (path === EP.strategyLiveGate && failed) throw new Error('门禁超时')
+      return (path === EP.strategyLiveGate ? allowedGate : path === EP.strategyLiveMode ? enabledMode : {}) as never
+    })
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const summary = w.get('[aria-label="实盘状态"]')
+    expect(summary.text()).toContain('放行 ALLOW')
+    failed = true
+    await w.get('.page-actions button').trigger('click')
+    await flushPromises()
+    expect(summary.text()).not.toContain('ALLOW')
+    expect(summary.text()).toContain('待核实')
+    expect(summary.text()).toMatch(/上次成功.*\d{2}:\d{2}/)
+    expect(w.text()).toContain('最大持仓数')
+    await w.get('input.inst-input').setValue('BTC-USDT-SWAP')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    expect(confirmDialog).not.toHaveBeenCalled()
+    expect(apiPost).not.toHaveBeenCalled()
+    failed = false
+    vi.mocked(apiGet).mockClear()
+    await w.get('button[aria-label="重试门禁"]').trigger('click')
+    await flushPromises()
+    expect(apiGet).toHaveBeenCalledTimes(1)
+    expect(summary.text()).toContain('放行 ALLOW')
+    w.unmount()
+  })
+
+  it.each([
+    ['缺总开关', { ...enabledMode, tradingEnabled: undefined }, allowedGate],
+    ['缺门禁状态', enabledMode, { ...allowedGate, liveAllowed: undefined }],
+    ['模式不一致', status, allowedGate],
+    ['矛盾阻断项', enabledMode, { ...allowedGate, blockers: ['MODE: 未通过'] }],
+    ['错误类型', enabledMode, { ...allowedGate, liveAllowed: 'false' }]
+  ])('%s 时不得视为放行', async (_, mode, gate) => {
+    vi.mocked(apiGet).mockImplementation(async path => (path === EP.strategyLiveMode ? mode : path === EP.strategyLiveGate ? gate : {}) as never)
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const summary = w.get('[aria-label="实盘状态"]')
+    expect(summary.text()).toContain('待核实')
+    expect(summary.text()).not.toContain('ALLOW')
+    expect(w.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    w.unmount()
+  })
+
+  it.each(['模式', '恢复', '下单'])('%s 确认过程中连续点击只弹一次，取消后不提交', async action => {
+    let answer!: (ok: boolean) => void
+    const pending = new Promise<boolean>(resolve => { answer = resolve })
+    confirmDialog.mockReturnValue(pending)
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await w.get('input.inst-input').setValue('BTC-USDT-SWAP')
+    const fire = () => action === '下单' ? w.get('form').trigger('submit')
+      : w.get(action === '模式' ? 'button[data-mode=SHADOW]' : '.btn-group button:last-of-type').trigger('click')
+    await Promise.all([fire(), fire()])
+    answer(false)
+    await flushPromises()
+    expect(confirmDialog).toHaveBeenCalledTimes(1)
+    expect(apiPost).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('下单确认时门禁由放行变为阻断，原确认失效', async () => {
+    let answer!: (ok: boolean) => void
+    const pending = new Promise<boolean>(resolve => { answer = resolve })
+    confirmDialog.mockReturnValue(pending)
+    let blocked = false
+    vi.mocked(apiGet).mockImplementation(async path => (path === EP.strategyLiveMode ? enabledMode :
+      path === EP.strategyLiveGate ? { ...allowedGate, liveAllowed: !blocked } : {}) as never)
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await w.get('input.inst-input').setValue('BTC-USDT-SWAP')
+    await w.get('form').trigger('submit')
+    expect(confirmDialog).toHaveBeenCalledOnce()
+    blocked = true
+    await w.get('.page-actions button').trigger('click')
+    await flushPromises()
+    answer(true)
+    await flushPromises()
+    expect(apiPost).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('切换、恢复默认与受控下单分区，恢复区标出目标默认值', async () => {
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(w.get('[aria-label="切换交易模式"]').find('[data-mode=REAL]').exists()).toBe(true)
+    const reset = w.get('[aria-label="恢复默认"]')
+    expect(reset.text()).toContain('SHADOW')
+    expect(reset.get('button').text()).toContain('恢复 yml 默认')
+    expect(w.get('form[aria-label="受控下单"]').text()).toContain('阻断')
+    w.unmount()
+  })
+
+  it('模式写请求失败后不得继续显示之前的放行，禁止自动重试写入', async () => {
+    vi.mocked(apiGet).mockImplementation(async path => (path === EP.strategyLiveMode ? enabledMode : allowedGate) as never)
+    vi.mocked(apiPost).mockRejectedValueOnce(new Error('请求超时'))
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await w.get('[data-mode=SHADOW]').trigger('click')
+    await flushPromises()
+    const summary = w.get('[aria-label="实盘状态"]')
+    expect(summary.text()).toContain('待核实')
+    expect(summary.text()).not.toContain('ALLOW')
+    expect(apiPost).toHaveBeenCalledOnce()
+    w.unmount()
+  })
+
+  it('DEMO 放行时确认框明确模拟盘且连续提交只发一次', async () => {
+    vi.mocked(apiGet).mockImplementation(async path => (path === EP.strategyLiveMode ? { ...status, tradingEnabled: true } : { ...allowedGate, mode: 'DEMO' }) as never)
+    vi.mocked(apiPost).mockResolvedValueOnce({} as never)
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await w.get('input.inst-input').setValue('BTC-USDT-SWAP')
+    await Promise.all([w.get('form').trigger('submit'), w.get('form').trigger('submit')])
+    await flushPromises()
+    expect(confirmDialog.mock.calls[0][1]).toContain('DEMO 模拟盘')
+    expect(apiPost).toHaveBeenCalledOnce()
+    w.unmount()
+  })
+
   it('展示生效/默认/覆盖/总开关，当前模式按钮禁用', async () => {
     const w = mount(LiveView, { global: { plugins: [createPinia()] } })
     await flushPromises()

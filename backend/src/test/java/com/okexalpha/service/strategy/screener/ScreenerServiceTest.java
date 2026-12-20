@@ -206,7 +206,8 @@ class ScreenerServiceTest {
         OkxProperties.Strategy.Screener base = st.screener();
         OkxProperties.Strategy.Screener cfg = new OkxProperties.Strategy.Screener(enabled, base.intervalMs(),
                 base.topN(), base.maxPositions(), base.capitalUsd(), base.entryRule(), base.ttlMs(),
-                base.weights());
+                base.weights(), base.realEnabled(), base.realStrategyId(), base.realInitOrdAmtUsd(),
+                base.realMaxOpenOrders(), base.realMaxOrdersPerRun(), base.realMaxOrdersPerDay());
         return new OkxProperties(d.baseUrl(), d.connectTimeoutMs(), d.readTimeoutMs(), d.userAgent(), d.retry(),
                 d.rateLimit(), d.backfill(), d.sync(), d.schedule(), d.apiLog(), d.db(),
                 new OkxProperties.Strategy(st.enabled(), st.shadow(), st.health(), st.backtest(), st.trading(),

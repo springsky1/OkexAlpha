@@ -1,0 +1,78 @@
+{
+ "generatedAt": "2026-12-05T02:24:36.664Z",
+ "px": 44349.5,
+ "runs": 1200,
+ "minutes": 2880,
+ "out": {
+  "P1": {
+   "runs": 1200,
+   "meanPnlUsd": -2.16,
+   "medianPnlUsd": 0.44,
+   "p05PnlUsd": -8.78,
+   "p95PnlUsd": 2.92,
+   "worstPnlUsd": -24.34,
+   "lossProb": 0.4,
+   "ruinProb": 0,
+   "avgRounds": 3.38,
+   "avgTpHit": 2.93,
+   "avgStopOut": 0.446,
+   "layerHist": {
+    "1": 4,
+    "2": 65,
+    "3": 196,
+    "4": 232,
+    "5": 703
+   },
+   "peakDDPctP50": 8.7,
+   "peakDDPctP95": 13.86
+  },
+  "P2": {
+   "runs": 1200,
+   "meanPnlUsd": -2.18,
+   "medianPnlUsd": 0.51,
+   "p05PnlUsd": -11.5,
+   "p95PnlUsd": 3.49,
+   "worstPnlUsd": -32.7,
+   "lossProb": 0.284,
+   "ruinProb": 0,
+   "avgRounds": 2.29,
+   "avgTpHit": 1.98,
+   "avgStopOut": 0.307,
+   "layerHist": {
+    "1": 14,
+    "2": 178,
+    "3": 289,
+    "4": 268,
+    "5": 399,
+    "6": 52
+   },
+   "peakDDPctP50": 6.53,
+   "peakDDPctP95": 14.35
+  },
+  "P3": {
+   "runs": 1200,
+   "meanPnlUsd": -3.13,
+   "medianPnlUsd": 0.57,
+   "p05PnlUsd": -15.46,
+   "p95PnlUsd": 4.87,
+   "worstPnlUsd": -68.22,
+   "lossProb": 0.287,
+   "ruinProb": 0,
+   "avgRounds": 2.38,
+   "avgTpHit": 2.08,
+   "avgStopOut": 0.302,
+   "layerHist": {
+    "1": 3,
+    "2": 52,
+    "3": 178,
+    "4": 217,
+    "5": 216,
+    "6": 213,
+    "7": 276,
+    "8": 45
+   },
+   "peakDDPctP50": 6.18,
+   "peakDDPctP95": 17.2
+  }
+ }
+}

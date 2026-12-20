@@ -1,0 +1,10 @@
+const fs=require('fs');const R='reports/liquidation-lab/';
+const pg=JSON.parse(fs.readFileSync(R+'param-design-grid.json','utf8'));
+const g=pg.coins['BTC-USDT-SWAP'];
+console.log('coin keys',Object.keys(g));
+const c=g.configs?g.configs.find(x=>x.id==='G-A'):null;
+console.log('G-A',JSON.stringify(c));
+const inv=JSON.parse(fs.readFileSync(R+'grid-inventory.json','utf8'));
+console.log('\ninv.coins keys',Object.keys(inv.coins));
+const ib=inv.coins.BTC;console.log('inv.BTC keys',Object.keys(ib));
+console.log(JSON.stringify(ib).slice(0,900));

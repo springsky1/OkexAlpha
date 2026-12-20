@@ -14,12 +14,14 @@ const VIEW_LOADERS: Record<string, () => Promise<unknown>> = {
   sync: () => import('../views/SyncView.vue'),
   data: () => import('../views/DataView.vue'),
   'strategy-backtest': () => import('../views/StrategyBacktestView.vue'),
+  'strategy-backtest-v2': () => import('../views/StrategyBacktestV2View.vue'),
   screener: () => import('../views/ScreenerView.vue'),
   shadow: () => import('../views/ShadowView.vue'),
   health: () => import('../views/HealthView.vue'),
   live: () => import('../views/LiveView.vue'),
   account: () => import('../views/AccountView.vue'),
   orders: () => import('../views/OrdersView.vue'),
+  'orders-health': () => import('../views/OrdersHealthView.vue'),
   strategies: () => import('../views/StrategiesView.vue')
 }
 

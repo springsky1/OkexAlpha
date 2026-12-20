@@ -1,0 +1,69 @@
+{
+ "startedAt": "2026-12-05T02:20:48.129Z",
+ "requestedHours": 60,
+ "perFamily": {
+  "BTC-USDT": {
+   "family": "BTC-USDT",
+   "pages": 231,
+   "details": 22959,
+   "oldestTs": 1796351334712,
+   "oldestUtc": "2026-12-04T02:28:54.712Z",
+   "backHours": 23.89,
+   "stopReason": "empty-page@231",
+   "elapsedSec": 103,
+   "heartbeat": [
+    {
+     "page": 50,
+     "total": 5000,
+     "backHours": 3.1,
+     "elapsedSec": 22
+    },
+    {
+     "page": 100,
+     "total": 10000,
+     "backHours": 4.88,
+     "elapsedSec": 45
+    },
+    {
+     "page": 150,
+     "total": 15000,
+     "backHours": 9.39,
+     "elapsedSec": 67
+    },
+    {
+     "page": 200,
+     "total": 20000,
+     "backHours": 18.47,
+     "elapsedSec": 90
+    }
+   ],
+   "file": "BTC-USDT_liq_backfill.ndjson"
+  },
+  "ETH-USDT": {
+   "family": "ETH-USDT",
+   "pages": 116,
+   "details": 11475,
+   "oldestTs": 1796351388059,
+   "oldestUtc": "2026-12-04T02:29:48.059Z",
+   "backHours": 23.89,
+   "stopReason": "empty-page@116",
+   "elapsedSec": 39.7,
+   "heartbeat": [
+    {
+     "page": 50,
+     "total": 5000,
+     "backHours": 3.59,
+     "elapsedSec": 18
+    },
+    {
+     "page": 100,
+     "total": 10000,
+     "backHours": 18.53,
+     "elapsedSec": 35
+    }
+   ],
+   "file": "ETH-USDT_liq_backfill.ndjson"
+  }
+ },
+ "finishedAt": "2026-12-05T02:23:10.993Z"
+}

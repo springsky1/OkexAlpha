@@ -29,10 +29,12 @@ export async function request<T = any>(
   method: string,
   path: string,
   params?: Record<string, unknown> | null,
-  body?: unknown
+  body?: unknown,
+  signal?: AbortSignal
 ): Promise<T> {
   const url = path + buildQuery(params)
   const init: RequestInit = { method: method, headers: { Accept: 'application/json' }, cache: 'no-store' }
+  if (signal) init.signal = signal
   if (body !== undefined && body !== null) {
     (init.headers as Record<string, string>)['Content-Type'] = 'application/json'
     init.body = JSON.stringify(body)
@@ -62,8 +64,8 @@ export async function request<T = any>(
   return unwrap<T>(payload, res.status)
 }
 
-export function apiGet<T = any>(path: string, params?: Record<string, unknown> | null): Promise<T> {
-  return request<T>('GET', path, params, null)
+export function apiGet<T = any>(path: string, params?: Record<string, unknown> | null, signal?: AbortSignal): Promise<T> {
+  return request<T>('GET', path, params, null, signal)
 }
 
 export function apiPost<T = any>(path: string, body?: unknown, params?: Record<string, unknown> | null): Promise<T> {

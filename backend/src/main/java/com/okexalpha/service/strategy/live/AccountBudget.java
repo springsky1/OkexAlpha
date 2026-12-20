@@ -8,12 +8,13 @@ import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.strategy.engine.ShadowMath;
 
 /**
- * 共享账户预算：把「真实账户权益 + 全部影子持仓已用保证金」放到同一份快照里。
+ * 共享账户预算：真实账户的权益与已用保证金放进同一份快照。
  *
- * <p>为什么需要它：策略层闸门（{@link com.okexalpha.strategy.engine.ShadowMath#allowsLayer}）只看
- * <b>单个币</b>的 {@code accountCapitalUsd}，4 个币各自"够用"加起来却远超账户；实盘门禁（{@link TradingGate}）
- * 又只看真实可用资金，和策略层的数字对不上。这里做成唯一出口：影子开仓/加仓与实盘门禁都问同一个问题——
- * 「再占这么多保证金，还在权益的 95% 以内吗」。</p>
+ * <p>为什么需要它：实盘门禁（{@link TradingGate}）不能只看单笔可用资金，还要看「已有持仓占用 + 本笔」
+ * 是否仍在真实权益的 95% 以内。已用保证金必须来自真实账户：影子账本里的模拟持仓不占用交易所保证金，
+ * 把它们加进来会让真实账户明明还有额度却永远开不了单（历史上 932U 影子占用挡住 828U 真实权益）。</p>
+ *
+ * <p>真实已用保证金 = 真实权益 − 真实可用（{@code totalEq − availEq}），保守地把冻结保证金也算进去。</p>
  *
  * <p>权益来源两级：真实账户（{@link RealAccountSource}，失败时不静默放行）→ 策略配置的每币资金之和
  * （{@code okx_strategy.capital_per_coin_usd}）。两级都拿不到时权益为 0，闸门一律拒绝（fail-closed）。</p>
@@ -33,7 +34,7 @@ public class AccountBudget {
      *
      * @param fromRealAccount 权益是否来自真实账户
      * @param equityUsd       账户权益（USD）；0 表示拿不到，任何新增保证金都应被拒绝
-     * @param usedMarginUsd   已用保证金（全部开放影子持仓）
+ * @param usedMarginUsd   已用保证金（真实账户为 totalEq − availEq；仅当真实账户不可用时退回影子账本占用）
      * @param source          来源标记，便于在日志/健康度里核对口径
      */
     public record Budget(boolean fromRealAccount, double equityUsd, double usedMarginUsd, String source) {
@@ -59,7 +60,6 @@ public class AccountBudget {
 
     /** 全账户预算：权益优先取真实账户，读不到时退回「活跃策略的每币资金之和」。 */
     public Budget portfolio() {
-        double used = safeMargin(() -> repository.totalOpenMargin());
         RealAccountSource.Funds funds = null;
         try {
             funds = realAccount == null ? null : realAccount.funds();
@@ -67,8 +67,10 @@ public class AccountBudget {
             log.warn("读取真实账户资金失败，退回配置口径：{}", ex.toString());
         }
         if (funds != null && funds.available() && funds.equityUsd() > 0d) {
-            return new Budget(true, funds.equityUsd(), used, SOURCE_REAL);
+            double realUsed = Math.max(funds.equityUsd() - funds.availableUsd(), 0d);
+            return new Budget(true, funds.equityUsd(), realUsed, SOURCE_REAL);
         }
+        double used = safeMargin(() -> repository.totalOpenMargin());
         double configured = safeMargin(() -> repository.configuredCapitalSum());
         return new Budget(false, configured, used, configured > 0d ? SOURCE_CONFIGURED : SOURCE_UNAVAILABLE);
     }

@@ -12,6 +12,7 @@ import com.okexalpha.service.InstrumentSyncService;
 import com.okexalpha.service.StatusService;
 import com.okexalpha.service.backfill.DailyDataRefreshService;
 import com.okexalpha.service.backfill.IncrementalSyncService;
+import com.okexalpha.service.backfill.MarketSweepService;
 import com.okexalpha.service.sync.PositionTierService;
 import com.okexalpha.web.dto.ApiResponse;
 import com.okexalpha.web.dto.SyncRequests.BasicSyncRequest;
@@ -28,16 +29,19 @@ public class SyncController {
     private final IncrementalSyncService incrementalSyncService;
     private final DailyDataRefreshService dailyDataRefreshService;
     private final PositionTierService positionTierService;
+    private final MarketSweepService marketSweepService;
 
     public SyncController(InstrumentSyncService instrumentSyncService, BasicSyncService basicSyncService,
             StatusService statusService, IncrementalSyncService incrementalSyncService,
-            DailyDataRefreshService dailyDataRefreshService, PositionTierService positionTierService) {
+            DailyDataRefreshService dailyDataRefreshService, PositionTierService positionTierService,
+            MarketSweepService marketSweepService) {
         this.instrumentSyncService = instrumentSyncService;
         this.basicSyncService = basicSyncService;
         this.statusService = statusService;
         this.incrementalSyncService = incrementalSyncService;
         this.dailyDataRefreshService = dailyDataRefreshService;
         this.positionTierService = positionTierService;
+        this.marketSweepService = marketSweepService;
     }
 
     @PostMapping("/instruments")
@@ -96,6 +100,23 @@ public class SyncController {
     @GetMapping("/position-tiers")
     public ApiResponse<PositionTierService.Status> positionTiersStatus() {
         return ApiResponse.ok(positionTierService.status());
+    }
+
+    /** 全市场 K 线滚动补齐的配置与最近一次提交结果（不写库、不打上游）。 */
+    @GetMapping("/market-sweep")
+    public ApiResponse<MarketSweepService.Status> marketSweepStatus() {
+        return ApiResponse.ok(marketSweepService.status());
+    }
+
+    /**
+     * 手动触发一轮全市场补齐（与定时任务共用同一套防重入与跳过规则）。
+     *
+     * @param force 默认 false：距上一轮不足 interval-ms 则跳过；true 忽略该判断
+     */
+    @PostMapping("/market-sweep/run")
+    public ApiResponse<MarketSweepService.Result> runMarketSweep(
+            @RequestParam(required = false, defaultValue = "false") boolean force) {
+        return ApiResponse.ok(marketSweepService.runOnce(force));
     }
 
     /**

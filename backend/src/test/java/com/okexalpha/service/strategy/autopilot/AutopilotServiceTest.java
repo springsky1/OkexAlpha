@@ -297,6 +297,94 @@ class AutopilotServiceTest {
         });
     }
 
+    // ------------------------------------------------------------ 自定义四维范围
+
+    @Test
+    void customFourDimRangesAreSavedAndOverridePreset() {
+        ParamRanges custom = new ParamRanges(
+                new ParamRanges.Range(1d, 125d, 1d),
+                new ParamRanges.Range(1d, 50d, 1d),
+                new ParamRanges.Range(0.5d, 5d, 0.5d),
+                new ParamRanges.Range(1d, 1.5d, 0.5d),
+                new ParamRanges.Range(9d, 9d, 1d),
+                new ParamRanges.Range(50d, 50d, 1d),
+                java.util.List.of("long"));
+        AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null,
+                        "balanced", null, custom));
+
+        assertThat(merged.paramRanges()).isNotNull();
+        assertThat(merged.paramRanges().leverage()).isEqualTo(custom.leverage());
+        assertThat(merged.paramRanges().takeProfitPct()).isNull();
+        assertThat(merged.paramRanges().stopLossPct()).isNull();
+        assertThat(merged.paramRanges().sides()).isEmpty();
+
+        ParamRanges base = AutopilotService.rangesOfPreset("balanced");
+        ParamRanges effective = AutopilotService.rangesOfPreset("balanced", merged.paramRanges());
+        assertThat(effective.leverage()).isEqualTo(custom.leverage());
+        assertThat(effective.maxLayers()).isEqualTo(custom.maxLayers());
+        assertThat(effective.layerStepPct()).isEqualTo(custom.layerStepPct());
+        assertThat(effective.layerScale()).isEqualTo(custom.layerScale());
+        assertThat(effective.takeProfitPct()).isEqualTo(base.takeProfitPct());
+        assertThat(effective.stopLossPct()).isEqualTo(base.stopLossPct());
+        assertThat(effective.sides()).isEqualTo(base.sides());
+    }
+
+    @Test
+    void customRangesEqualToPresetOrAllPresetCollapseToNull() {
+        ParamRanges base = AutopilotService.rangesOfPreset("balanced");
+        ParamRanges same = new ParamRanges(base.leverage(), base.maxLayers(), base.layerStepPct(),
+                base.layerScale(), null, null, null);
+        assertThat(AutopilotService.merge(DEFAULTS, new AutopilotService.ConfigUpdate(null, null, null, null,
+                null, null, null, null, null, null, "balanced", null, same)).paramRanges()).isNull();
+        ParamRanges other = new ParamRanges(
+                new ParamRanges.Range(1d, 125d, 1d),
+                new ParamRanges.Range(1d, 50d, 1d),
+                new ParamRanges.Range(0.5d, 5d, 0.5d),
+                new ParamRanges.Range(1d, 1.5d, 0.5d),
+                null, null, null);
+        assertThat(AutopilotService.merge(DEFAULTS, new AutopilotService.ConfigUpdate(null, null, null, null,
+                null, null, null, null, null, null, "all", null, other)).paramRanges()).isNull();
+    }
+
+    @Test
+    void invalidCustomRangeIsRejectedWith400() {
+        ParamRanges inverted = new ParamRanges(
+                new ParamRanges.Range(10d, 3d, 1d),
+                new ParamRanges.Range(1d, 50d, 1d),
+                new ParamRanges.Range(0.5d, 5d, 0.5d),
+                new ParamRanges.Range(1d, 1.5d, 0.5d),
+                null, null, null);
+        assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS, new AutopilotService.ConfigUpdate(null,
+                null, null, null, null, null, null, null, null, null, "balanced", null, inverted)))
+                .isInstanceOf(BadRequestException.class);
+        ParamRanges fractionalStep = new ParamRanges(
+                new ParamRanges.Range(1d, 5d, 0.5d),
+                new ParamRanges.Range(1d, 50d, 1d),
+                new ParamRanges.Range(0.5d, 5d, 0.5d),
+                new ParamRanges.Range(1d, 1.5d, 0.5d),
+                null, null, null);
+        assertThatThrownBy(() -> AutopilotService.merge(DEFAULTS, new AutopilotService.ConfigUpdate(null,
+                null, null, null, null, null, null, null, null, null, "balanced", null, fractionalStep)))
+                .isInstanceOf(BadRequestException.class);
+    }
+
+    @Test
+    void omittedCustomRangesKeepCurrentValue() {
+        ParamRanges custom = new ParamRanges(
+                new ParamRanges.Range(1d, 125d, 1d),
+                new ParamRanges.Range(1d, 50d, 1d),
+                new ParamRanges.Range(0.5d, 5d, 0.5d),
+                new ParamRanges.Range(1d, 1.5d, 0.5d),
+                null, null, null);
+        AutopilotRepository.Config merged = AutopilotService.merge(DEFAULTS,
+                new AutopilotService.ConfigUpdate(null, null, null, null, null, null, null, null, null, null,
+                        "balanced", null, custom));
+        AutopilotRepository.Config kept = AutopilotService.merge(merged, new AutopilotService.ConfigUpdate(
+                null, null, null, null, null, null, null, null, null, null, null, null));
+        assertThat(kept.paramRanges()).isEqualTo(merged.paramRanges());
+    }
+
     @Test
     void defaultsAreOffAndSafe() {
         assertThat(DEFAULTS.enabled()).isFalse();

@@ -7,31 +7,34 @@ import { drawBtEquity } from '../strategy-backtest/btDraw'
 import type { BtEquityPoint } from '../strategy-backtest/btLogic'
 import { equityEmptyText, focusMeta, type RunningEquityPoint, type RunningFocus } from './running'
 
+import { fmtTime } from '../../lib/format'
+
 const props = withDefaults(
   defineProps<{
     focus: RunningFocus | null
     points: RunningEquityPoint[]
     loading: boolean
     error: string
+    updated: number
     /* 「立即同步」在途：由父组件持有，避免同一按钮被连点 */
     syncing: boolean
   }>(),
   { focus: null, points: () => [], loading: false, error: '', syncing: false }
 )
 
-const emit = defineEmits<{ (e: 'sync'): void }>()
+const emit = defineEmits<{ (e: 'sync' | 'retry' | 'close'): void }>()
 
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 let ro: ResizeObserver | null = null
 
 /* 按 tsMs 升序映射成回测页的点结构；顺带算回撤（曲线上用不到，几何函数要求这个字段） */
 const chartPoints = computed<BtEquityPoint[]>(() => {
-  const src = props.points || []
+  const src = props.points.slice().sort((a, b) => a.tsMs - b.tsMs)
   const out: BtEquityPoint[] = []
   let peak = -Infinity
   for (let i = 0; i < src.length; i++) {
     const p = src[i]
-    if (!p) continue
+    if (!p || p.equityUsd == null || !Number.isFinite(p.tsMs) || p.tsMs <= 0) continue
     const eq = Number(p.equityUsd)
     if (!isFinite(eq)) continue
     if (eq > peak) peak = eq
@@ -43,6 +46,13 @@ const chartPoints = computed<BtEquityPoint[]>(() => {
 
 const emptyText = computed<string>(() => equityEmptyText(chartPoints.value.length))
 const meta = computed<string>(() => focusMeta(props.focus, chartPoints.value.length))
+
+const period = computed(() => {
+  const pts = chartPoints.value
+  if (!pts.length) return ''
+  const start = fmtTime(pts[0].ts_ms)
+  return pts.length === 1 ? start : start + ' 至 ' + fmtTime(pts[pts.length - 1].ts_ms)
+})
 
 function redraw(): void {
   if (!canvasEl.value) return
@@ -75,9 +85,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="card" id="orders-equity">
+  <div class="card" id="orders-equity" @keydown.esc="emit('close')">
     <div class="card-head">
-      <h2>收益曲线</h2>
+      <h2>收益曲线<span v-if="focus"> · {{ focus.title }}</span></h2>
+      <button v-if="focus" type="button" class="btn btn-xs" @click="emit('close')">取消选择</button>
       <span class="page-actions">
         <span class="muted" id="orders-equity-meta">{{ meta }}</span>
         <button
@@ -91,12 +102,22 @@ onBeforeUnmount(() => {
         </button>
       </span>
     </div>
-    <StateBlock v-if="error" kind="error" :text="error" />
-    <StateBlock v-else-if="loading" kind="loading" text="加载中…" />
+    <p v-if="period" class="hint">已加载采样时段（本地时间）{{ period }} · 权益 USD</p>
+    <p v-if="updated" class="hint">上次读取 {{ fmtTime(updated) }}</p>
+    <div v-if="error" class="alert danger" role="alert">
+      {{ error }}{{ period ? '，显示上次成功结果' : '' }}
+      <button class="btn btn-xs" type="button" @click="emit('retry')">重试</button>
+    </div>
+    <StateBlock v-if="loading && !period" kind="loading" text="加载中…" />
     <StateBlock v-else-if="!focus" kind="empty" text="在上方选中一条运行中的订单，查看它的收益曲线" />
-    <StateBlock v-else-if="emptyText" kind="empty" :text="emptyText" />
-    <div class="chart-wrap" v-show="!error && !!focus && !emptyText">
+    <StateBlock v-else-if="emptyText && !error" kind="empty" :text="emptyText" />
+    <div class="chart-wrap" v-show="!!focus && !emptyText">
       <canvas ref="canvasEl"></canvas>
     </div>
   </div>
 </template>
+
+<style scoped>
+#orders-equity { margin: var(--space-6) 0 0; overflow-wrap: anywhere; }
+.page-actions { min-width: 0; }
+</style>

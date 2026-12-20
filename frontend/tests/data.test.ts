@@ -100,10 +100,63 @@ describe('DataView（组件）', () => {
     routeByPath(20)
   })
 
-  it('挂载不发请求，两个结果区都是「尚未查询」', () => {
+  it('挂载不发请求，当前结果区显示「尚未查询」', () => {
     const { w } = mountView()
     expect(api.mock.calls.length).toBe(0)
-    expect(w.findAll('.muted').filter((x) => x.text() === '尚未查询').length).toBe(2)
+    expect(w.findAll('.state').filter((x) => x.text() === '尚未查询').length).toBe(1)
+    w.unmount()
+  })
+
+  it('币种与品种用标签切换，切换时保留各自筛选与页码', async () => {
+    const { w } = mountView()
+    await w.find('#coins-q').setValue('BTC')
+    await w.findAll('form')[0].trigger('submit')
+    await flushPromises()
+    await w.findAll('.data-tabs button')[1].trigger('click')
+    await w.find('#inst-base').setValue('ETH')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    await w.findAll('.data-tabs button')[0].trigger('click')
+    expect((w.find('#coins-q').element as HTMLInputElement).value).toBe('BTC')
+    expect(w.find('#inst-base').exists()).toBe(false)
+    await w.findAll('.data-tabs button')[1].trigger('click')
+    expect((w.find('#inst-base').element as HTMLInputElement).value).toBe('ETH')
+    w.unmount()
+  })
+
+  it('快速翻页时迟到的旧响应不能覆盖当前页', async () => {
+    api.mockImplementation((path: any) => Promise.resolve(path === EP.coins ? coinRows(20) : instRows))
+    const { w } = mountView()
+    await w.find('#coins-limit').setValue('20')
+    await flushPromises()
+    let resolveFirst!: (value: unknown) => void
+    const stale = new Promise((resolve) => { resolveFirst = resolve })
+    api.mockImplementation((path: any, params?: any) => path === EP.coins && params?.offset === 0
+      ? stale
+      : Promise.resolve(coinRows(20)))
+    const refresh = w.findAll('form')[0].trigger('submit')
+    await flushPromises()
+    await w.findAll('.pager')[0].findAll('button')[1].trigger('click')
+    await flushPromises()
+    resolveFirst(coinRows(1))
+    await refresh
+    await flushPromises()
+    expect(w.text()).toContain('记录 21–40 条')
+    w.unmount()
+  })
+
+  it('同条件刷新失败时保留上次成功结果并显示更新时间', async () => {
+    const { w } = mountView()
+    await w.findAll('form')[0].trigger('submit')
+    await flushPromises()
+    expect(w.text()).toContain('C0')
+    expect(w.text()).toMatch(/更新于/)
+    api.mockRejectedValue(new Error('refresh failed'))
+    await w.findAll('form')[0].trigger('submit')
+    await flushPromises()
+    expect(w.text()).toContain('C0')
+    expect(w.text()).toContain('refresh failed')
+    expect(w.text()).toMatch(/更新于/)
     w.unmount()
   })
 
@@ -114,7 +167,7 @@ describe('DataView（组件）', () => {
     await flushPromises()
     expect(api.mock.calls[0][0]).toBe(EP.coins)
     expect(api.mock.calls[0][1]).toEqual({ channel: '', q: 'BTC', limit: 50, offset: 0 })
-    expect(w.text()).toContain('本页 20 条 · 每页 50')
+    expect(w.text()).toContain('本页 20 条')
     expect(w.text()).toContain('品种数')
     w.unmount()
   })
@@ -150,16 +203,17 @@ describe('DataView（组件）', () => {
     await flushPromises()
     const buttons = w.findAll('.pager')[0].findAll('button')
     expect(buttons[1].attributes('disabled')).toBeDefined()
-    expect(w.text()).toContain('本页 7 条 · 每页 50')
+    expect(w.text()).toContain('本页 7 条')
     w.unmount()
   })
 
   it('品种表单按 instType/baseCcy/state 过滤', async () => {
     const { w } = mountView()
+    await w.findAll('.data-tabs button')[1].trigger('click')
     await w.find('#inst-type').setValue('SWAP')
     await w.find('#inst-base').setValue('BTC')
     await w.find('#inst-state').setValue('live')
-    await w.findAll('form')[1].trigger('submit')
+    await w.get('form').trigger('submit')
     await flushPromises()
     expect(api.mock.calls[0][0]).toBe(EP.instruments)
     expect(api.mock.calls[0][1]).toEqual({ instType: 'SWAP', baseCcy: 'BTC', state: 'live', limit: 50, offset: 0 })

@@ -1,0 +1,203 @@
+{
+ "generatedAt": "2026-12-05T03:48:42.192Z",
+ "eq": 100,
+ "params": {
+  "capPct": 30,
+  "lev": 5,
+  "L": 6,
+  "step": 2,
+  "scale": 1.4,
+  "tp": 1.5,
+  "stopPct": 12
+ },
+ "capUsd": 30,
+ "horizon": 120,
+ "BTC-USDT-SWAP": {
+  "events": 35,
+  "n1Ideal": 4.59,
+  "n1Real": 8.87,
+  "minNotional": 4.435,
+  "layerScaleDegraded": [
+   1,
+   1.5,
+   2,
+   3,
+   4,
+   5.5
+  ],
+  "layerNotional": [
+   8.87,
+   13.3,
+   17.74,
+   26.61,
+   35.48,
+   48.78
+  ],
+  "fullTwoSideMargin": 60.31,
+  "ideal": {
+   "n": 35,
+   "mean": 0.25,
+   "median": 0.32,
+   "p05": 0,
+   "p95": 0.81,
+   "worst": -3.79,
+   "lossProb": 0.343,
+   "avgRounds": 6.86,
+   "avgMaxLayer": 1.71,
+   "stopRate": 0.029,
+   "liqRate": 0,
+   "capBreachRate": 0,
+   "avgPeakMargin": 2.85
+  },
+  "rounded": {
+   "n": 35,
+   "mean": 0.57,
+   "median": 0.62,
+   "p05": -0.01,
+   "p95": 1.57,
+   "worst": -4.33,
+   "lossProb": 0.343,
+   "avgRounds": 6.86,
+   "avgMaxLayer": 1.66,
+   "stopRate": 0.029,
+   "liqRate": 0,
+   "capBreachRate": 0,
+   "avgPeakMargin": 5.09
+  },
+  "oscillation": {
+   "crossings": {
+    "p10": 0,
+    "p50": 5,
+    "p90": 16.2
+   },
+   "er": {
+    "p10": 0.02,
+    "p50": 0.13,
+    "p90": 0.19
+   },
+   "vr": {
+    "p10": 0.49,
+    "p50": 0.71,
+    "p90": 0.95
+   },
+   "rangePct": {
+    "p50": 1.42,
+    "p90": 2.52
+   }
+  },
+  "random": {
+   "n": 2000,
+   "mean": 0.13,
+   "median": -0.01,
+   "p05": -0.01,
+   "p95": 1.33,
+   "worst": -0.01,
+   "lossProb": 0.861,
+   "avgRounds": 1.25,
+   "avgMaxLayer": 1.09,
+   "stopRate": 0,
+   "liqRate": 0,
+   "capBreachRate": 0,
+   "avgPeakMargin": 3.73
+  },
+  "oscillationRandom": {
+   "vr": 0.77,
+   "er": 0.07,
+   "crossings": 0
+  }
+ },
+ "ETH-USDT-SWAP": {
+  "events": 49,
+  "n1Ideal": 4.59,
+  "n1Real": 5.57,
+  "minNotional": 1.393,
+  "layerScaleDegraded": [
+   1,
+   1.5,
+   2,
+   2.75,
+   4,
+   5.5
+  ],
+  "layerNotional": [
+   5.57,
+   8.36,
+   11.14,
+   15.32,
+   22.29,
+   30.65
+  ],
+  "fullTwoSideMargin": 37.33,
+  "ideal": {
+   "n": 49,
+   "mean": 0.4,
+   "median": 0.48,
+   "p05": 0,
+   "p95": 0.92,
+   "worst": -0.23,
+   "lossProb": 0.327,
+   "avgRounds": 7.12,
+   "avgMaxLayer": 1.8,
+   "stopRate": 0.02,
+   "liqRate": 0,
+   "capBreachRate": 0,
+   "avgPeakMargin": 2.96
+  },
+  "rounded": {
+   "n": 49,
+   "mean": 0.48,
+   "median": 0.58,
+   "p05": -0.01,
+   "p95": 1.11,
+   "worst": -0.28,
+   "lossProb": 0.327,
+   "avgRounds": 7.12,
+   "avgMaxLayer": 1.8,
+   "stopRate": 0.02,
+   "liqRate": 0,
+   "capBreachRate": 0,
+   "avgPeakMargin": 3.59
+  },
+  "oscillation": {
+   "crossings": {
+    "p10": 0,
+    "p50": 5,
+    "p90": 15
+   },
+   "er": {
+    "p10": 0.01,
+    "p50": 0.11,
+    "p90": 0.19
+   },
+   "vr": {
+    "p10": 0.5,
+    "p50": 0.76,
+    "p90": 1.2
+   },
+   "rangePct": {
+    "p50": 1.38,
+    "p90": 3.21
+   }
+  },
+  "random": {
+   "n": 2000,
+   "mean": 0.07,
+   "median": -0.01,
+   "p05": -0.01,
+   "p95": 0.82,
+   "worst": -0.34,
+   "lossProb": 0.868,
+   "avgRounds": 1.06,
+   "avgMaxLayer": 1.07,
+   "stopRate": 0,
+   "liqRate": 0,
+   "capBreachRate": 0,
+   "avgPeakMargin": 2.32
+  },
+  "oscillationRandom": {
+   "vr": 0.74,
+   "er": 0.07,
+   "crossings": 0
+  }
+ }
+}

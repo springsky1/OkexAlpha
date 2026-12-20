@@ -218,6 +218,7 @@ describe('LiveView 组件', () => {
     vi.clearAllMocks()
     vi.mocked(apiGet).mockImplementation((path: string) => {
       if (path === EP.strategyLiveGate) return Promise.resolve(gate as never)
+      if (path === EP.strategyLiveMode) return Promise.resolve({ effective: 'SHADOW', tradingEnabled: false } as never)
       if (path === EP.strategyLiveAccount) {
         return Promise.resolve({
           configured: false,
@@ -229,6 +230,29 @@ describe('LiveView 组件', () => {
       }
       return Promise.resolve([] as never)
     })
+  })
+
+  it('阻断项置顶，从首屏展开实际值和已配置上限，保留零值', async () => {
+    const sample = { ...gate, blockers: ['DAILY_NOTIONAL: 名义上限已达'], checks: [
+      gate.checks[1], gate.checks[2],
+      { id: 'DAILY_NOTIONAL', level: 'BLOCK', message: '名义上限已达', metric: { usedTodayUsd: 0, dailyCapUsd: 500 } }
+    ] }
+    vi.mocked(apiGet).mockImplementation(async (path) => (path === EP.strategyLiveGate ? sample : {}) as never)
+    const w = mount(LiveView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const summary = w.get('[aria-label="实盘状态"]')
+    expect(summary.text()).toContain('1 项')
+    await summary.get('button').trigger('click')
+    const rows = w.findAll('[aria-label="门禁检查明细"] details')
+    expect(rows[0].get('summary').text()).toContain('DAILY_NOTIONAL')
+    expect(rows[0].attributes('open')).toBeDefined()
+    expect(rows[0].text()).toContain('实际值')
+    expect(rows[0].text()).toContain('0 USD')
+    expect(rows[0].text()).toContain('已配置上限')
+    expect(rows[0].text()).toContain('500 USD')
+    expect(rows[1].get('summary').text()).toContain('WARN')
+    expect(apiPost).not.toHaveBeenCalled()
+    w.unmount()
   })
 
   it('渲染门禁 BLOCK、caps 与未配置账户', async () => {

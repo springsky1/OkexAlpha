@@ -8,6 +8,7 @@ import com.okexalpha.error.ConflictException;
 import com.okexalpha.error.NotFoundException;
 import com.okexalpha.error.UnprocessableException;
 import com.okexalpha.repository.EntrySignalRepository;
+import com.okexalpha.repository.ScreenRealBotRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.service.strategy.live.GateReport;
 import com.okexalpha.service.strategy.live.TradingGate;
@@ -53,6 +54,8 @@ public class EntrySignalService {
     private static final int PENDING_SCAN_LIMIT = 500;
 
     private final EntrySignalRepository signalRepository;
+    /** 真实马丁开单记录（可缺省）：有成功真实单的信号不能再采纳进影子账本。 */
+    private final ScreenRealBotRepository screenRealBotRepository;
     private final ShadowQueryService shadowQueryService;
     private final ShadowRepository shadowRepository;
     private final ShadowEngine shadowEngine;
@@ -63,15 +66,24 @@ public class EntrySignalService {
     @Autowired
     public EntrySignalService(EntrySignalRepository signalRepository, ShadowQueryService shadowQueryService,
                               ShadowRepository shadowRepository, ShadowEngine shadowEngine,
-                              TradingGate tradingGate, OkxProperties properties) {
+                              TradingGate tradingGate, OkxProperties properties,
+                              ScreenRealBotRepository screenRealBotRepository) {
         this(signalRepository, shadowQueryService, shadowRepository, shadowEngine, tradingGate, properties,
-                Clock.systemUTC());
+                Clock.systemUTC(), screenRealBotRepository);
     }
 
     public EntrySignalService(EntrySignalRepository signalRepository, ShadowQueryService shadowQueryService,
                               ShadowRepository shadowRepository, ShadowEngine shadowEngine,
                               TradingGate tradingGate, OkxProperties properties, Clock clock) {
+        this(signalRepository, shadowQueryService, shadowRepository, shadowEngine, tradingGate, properties, clock, null);
+    }
+
+    public EntrySignalService(EntrySignalRepository signalRepository, ShadowQueryService shadowQueryService,
+                              ShadowRepository shadowRepository, ShadowEngine shadowEngine,
+                              TradingGate tradingGate, OkxProperties properties, Clock clock,
+                              ScreenRealBotRepository screenRealBotRepository) {
         this.signalRepository = signalRepository;
+        this.screenRealBotRepository = screenRealBotRepository;
         this.shadowQueryService = shadowQueryService;
         this.shadowRepository = shadowRepository;
         this.shadowEngine = shadowEngine;
@@ -162,6 +174,9 @@ public class EntrySignalService {
         long nowMs = clock.millis();
         signalRepository.expireOverdue(nowMs);
         EntrySignalRow signal = find(id);
+        if (screenRealBotRepository != null && screenRealBotRepository.existsActiveForSignal(id)) {
+            throw new ConflictException("该信号已开真实马丁机器人，不能再采纳到影子账本");
+        }
         if (!EntrySignalRow.PENDING.equals(signal.status())) {
             throw new ConflictException("signal " + id + " 已经是 " + signal.status() + "，不能再采纳");
         }

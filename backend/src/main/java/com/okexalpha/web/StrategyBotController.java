@@ -78,6 +78,17 @@ public class StrategyBotController {
         return ApiResponse.ok(botService.preview(instId, strategyId, initOrdAmt));
     }
 
+    /**
+     * 方向确认闸预检：返回该币最近 72h 1H 走势是否还允许顺向开仓（只读，不下单）。
+     *
+     * <p>批量开单前先过一遍它，避免「回测选出来的币在真实时点已经走完行情」。</p>
+     */
+    @GetMapping("/gate")
+    public ApiResponse<Object> gate(@RequestParam String instId,
+            @RequestParam(required = false) Long strategyId) {
+        return ApiResponse.ok(botService.directionGate(instId, strategyId));
+    }
+
     /** 创建官方合约马丁机器人（真实下单，占用保证金），并登记进本地账本。 */
     @PostMapping("/create")
     public ApiResponse<Map<String, Object>> create(@RequestParam String instId,

@@ -35,6 +35,37 @@ const marginText = computed(() =>
 )
 const leverageMax = computed(() => (preflight.value && !isNil(preflight.value.leverageMax) ? Number(preflight.value.leverageMax) : 125))
 
+/* 资金校验：与后端开仓一致，需同时覆盖保证金与开仓手续费 */
+const estSz = computed(() => {
+  const n = Number(szText.value)
+  if (isFinite(n) && n > 0) return n
+  const s = Number(preflight.value && preflight.value.suggestedSz)
+  return isFinite(s) && s > 0 ? s : 0
+})
+const estNotional = computed(() => {
+  if (!preflight.value) return null
+  const base = Number(preflight.value.notionalPerContractUsd)
+  if (!isFinite(base) || base <= 0 || estSz.value <= 0) return null
+  let n = base * estSz.value
+  const last = Number(preflight.value.lastPx)
+  const px = Number(pxText.value)
+  if (isFinite(last) && last > 0 && isFinite(px) && px > 0) n *= px / last
+  return n
+})
+const estMargin = computed(() => estNotional.value === null ? null : estNotional.value / Math.max(1, Number(leverage.value) || 1))
+const feeTaker = computed(() => {
+  const f = Number(preflight.value && preflight.value.feeTaker)
+  return isFinite(f) && f > 0 ? f : 0.0005
+})
+const estFee = computed(() => estNotional.value === null ? null : estNotional.value * feeTaker.value)
+const availableUsd = computed(() => preflight.value && !isNil(preflight.value.availableUsd) ? Number(preflight.value.availableUsd) : null)
+const requiredUsd = computed(() => estMargin.value === null || estFee.value === null ? null : estMargin.value + estFee.value)
+const insufficientCash = computed(() => availableUsd.value !== null && requiredUsd.value !== null && requiredUsd.value > availableUsd.value + 1e-9)
+const occupancyText = computed(() => availableUsd.value !== null && availableUsd.value > 0 && requiredUsd.value !== null
+  ? (requiredUsd.value / availableUsd.value * 100).toFixed(1) + '%' : '—')
+const cashHint = computed(() => insufficientCash.value
+  ? '可用资金不足：预计需要 ' + fmtMoney(requiredUsd.value) + ' USD，当前可用 ' + fmtMoney(availableUsd.value) + ' USD。请减少张数或降低杠杆。' : '')
+
 /* 最近真实订单 */
 const recent = ref<any[]>([])
 const recentLoading = ref(false)
@@ -48,6 +79,7 @@ const canSubmit = computed(() => {
   if (submitting.value) return false
   if (instId.value.trim() === '') return false
   if (preflight.value && preflight.value.tradable === false) return false
+  if (insufficientCash.value) return false
   return true
 })
 
@@ -285,6 +317,13 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
           </div>
         </div>
 
+        <div v-if="preflight" class="cash-check" data-role="cash-check" :data-insufficient="insufficientCash ? 'true' : 'false'">
+          <div><span>可用资金</span><strong data-role="available-cash">{{ availableUsd === null ? '—' : fmtMoney(availableUsd) + ' USD' }}</strong></div>
+          <div><span>预计保证金</span><strong>{{ estMargin === null ? '—' : fmtMoney(estMargin) + ' USD' }}</strong></div>
+          <div><span>开仓手续费</span><strong>{{ estFee === null ? '—' : fmtMoney(estFee) + ' USD' }}</strong></div>
+          <div><span>预计占用率</span><strong>{{ occupancyText }}</strong></div>
+        </div>
+        <div v-if="insufficientCash" class="alert danger" data-role="insufficient-cash">{{ cashHint }}</div>
         <div v-if="error" class="alert danger" data-role="open-error">{{ error }}</div>
       </div>
       <div class="modal-actions">
@@ -313,6 +352,11 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
   align-items: center;
   gap: var(--space-3);
 }
+.cash-check { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); margin-bottom: var(--space-6); }
+.cash-check > div { display: flex; flex-direction: column; gap: 4px; padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg-panel); }
+.cash-check span { color: var(--color-text-muted); font-size: 12px; }
+.cash-check strong { font-variant-numeric: tabular-nums; }
+.cash-check[data-insufficient="true"] { border-radius: var(--radius-md); outline: 1px solid var(--color-danger); }
+@media (max-width: 640px) { .cash-check { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .modal-body .chip input { margin: 0; }
 </style>
-

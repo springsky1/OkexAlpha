@@ -167,7 +167,9 @@ public record OkxProperties(
          * @param weights       打分权重（见 {@link Weights}）
          */
         public record Screener(boolean enabled, long intervalMs, int topN, int maxPositions, double capitalUsd,
-                String entryRule, long ttlMs, Weights weights) {
+                String entryRule, long ttlMs, Weights weights,
+                boolean realEnabled, Long realStrategyId, double realInitOrdAmtUsd,
+                int realMaxOpenOrders, int realMaxOrdersPerRun, int realMaxOrdersPerDay) {
 
             /**
              * 打分权重，五项都作用在「分位」上而不是原始值上。
@@ -205,6 +207,7 @@ public record OkxProperties(
                         new Strategy.Trading(false, "SHADOW", null, null, null, 0.0005d, 0.0002d, 2d, 50, 50, 0d,
                                 500d, false, new Strategy.Trading.DailyBatch(false, "0 30 8 * * *")),
                         new Strategy.Screener(false, 300_000L, 10, 10, 100d, "ALWAYS_IN", 900_000L,
-                                new Strategy.Screener.Weights(0.35d, -0.20d, -0.20d, 0.15d, -0.10d))));
+                                new Strategy.Screener.Weights(0.35d, -0.20d, -0.20d, 0.15d, -0.10d),
+                                false, null, 0d, 10, 3, 5)));
     }
 }

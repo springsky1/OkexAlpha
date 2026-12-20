@@ -7,6 +7,7 @@ import java.util.Locale;
 import java.util.Map;
 
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import com.okexalpha.client.OkxApiClient;
 import com.okexalpha.domain.AutopilotRunRow;
@@ -15,6 +16,7 @@ import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.domain.PortfolioSnapshotRow;
 import com.okexalpha.domain.ShadowOrderRow;
 import com.okexalpha.domain.ShadowPositionRow;
+import com.okexalpha.domain.ShadowAccountRow;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.error.NotFoundException;
 import com.okexalpha.repository.AutopilotRepository;
@@ -38,10 +40,13 @@ public class ShadowQueryService {
     private final StrategyRepository strategyRepository;
     private final BacktestRepository backtestRepository;
     private final AutopilotRepository autopilotRepository;
+    private final ShadowLedgerService ledger;
 
+    @Autowired
     public ShadowQueryService(ShadowRepository repository, ShadowEngine shadowEngine,
             HealthCheckEngine healthCheckEngine, OkxApiClient client, StrategyRepository strategyRepository,
-            BacktestRepository backtestRepository, AutopilotRepository autopilotRepository) {
+            BacktestRepository backtestRepository, AutopilotRepository autopilotRepository,
+            ShadowLedgerService ledger) {
         this.repository = repository;
         this.shadowEngine = shadowEngine;
         this.healthCheckEngine = healthCheckEngine;
@@ -49,6 +54,14 @@ public class ShadowQueryService {
         this.strategyRepository = strategyRepository;
         this.backtestRepository = backtestRepository;
         this.autopilotRepository = autopilotRepository;
+        this.ledger = ledger;
+    }
+
+    public ShadowQueryService(ShadowRepository repository, ShadowEngine shadowEngine,
+            HealthCheckEngine healthCheckEngine, OkxApiClient client, StrategyRepository strategyRepository,
+            BacktestRepository backtestRepository, AutopilotRepository autopilotRepository) {
+        this(repository, shadowEngine, healthCheckEngine, client, strategyRepository, backtestRepository,
+                autopilotRepository, new ShadowLedgerService(repository));
     }
 
     public List<ShadowPositionRow> positions(String status, int limit, int offset) {
@@ -111,12 +124,21 @@ public class ShadowQueryService {
                     + "; run POST /api/v1/strategy/shadow/tick first");
         }
         boolean closed = shadowEngine.forceClose(pos, paramsOf(pos.strategyId()), CloseReasons.MANUAL_CLOSE, price);
+        ShadowPositionRow settled = closed ? repository.findPosition(id) : null;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", id);
         out.put("instId", pos.instId());
         out.put("closed", closed);
-        out.put("exitPx", price);
-        out.put("unrealizedPnl", pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl());
+        double realized = settled != null && settled.realizedPnlUsd() != null ? settled.realizedPnlUsd() : 0d;
+        out.put("exitPx", settled != null && settled.exitPx() != null ? settled.exitPx() : price);
+        out.put("unrealizedPnl", closed ? realized : (pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl()));
+        if (closed && settled != null) {
+            out.put("grossPnlUsd", settled.grossPnlUsd() == null ? 0d : settled.grossPnlUsd());
+            out.put("feeUsd", settled.feeUsd() == null ? 0d : settled.feeUsd());
+            out.put("fundingUsd", settled.fundingUsd() == null ? 0d : settled.fundingUsd());
+            out.put("realizedPnlUsd", realized);
+            out.put("reentryBlockedUntil", settled.reentryBlockedUntil());
+        }
         if (!closed) {
             out.put("notice", "该持仓未能换算币数量（张数/合约乘数缺失），已跳过，请检查 okx_min_order 快照");
         }
@@ -144,7 +166,8 @@ public class ShadowQueryService {
             }
             if (shadowEngine.forceClose(pos, paramsOf(pos.strategyId()), CloseReasons.MANUAL_CLOSE, price)) {
                 closed++;
-                pnlSum += pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl();
+                ShadowPositionRow settled = repository.findPosition(pos.id());
+                pnlSum += settled != null && settled.realizedPnlUsd() != null ? settled.realizedPnlUsd() : 0d;
             } else {
                 skipped++;
                 skippedInstIds.add(pos.instId());
@@ -160,7 +183,7 @@ public class ShadowQueryService {
         if (!open.isEmpty()) {
             // tick 每 5s 一轮，清空后策略 universe 里的币会被重新开仓；要彻底停手先把 okx.strategy.enabled 关掉
             // 或把策略 status 移出 CANDIDATE/PROMOTED。
-            out.put("notice", "已按最新价逐笔平仓；影子 tick 仍在运行，下一轮可能重新开仓");
+            out.put("notice", "已按最新价逐笔平仓并结算手续费/资金费；同一合约在手动平仓冷却期内不会自动重新开仓，可随时恢复");
         }
         return out;
     }
@@ -263,6 +286,18 @@ public class ShadowQueryService {
         out.put("suggestedMarginUsd", tradable
                 ? minOrder.notionalPerContractUsd() * minOrder.minSz() / ShadowEngine.DEFAULT_LEVERAGE
                 : null);
+        double suggestedNotional = tradable ? minOrder.notionalPerContractUsd() * minOrder.minSz() : 0d;
+        double feeTaker = Math.max(0d, shadowEngine.defaultParams().feeTaker());
+        ShadowAccountRow account = ledger.ensureAccount();
+        double available = account.cashUsd();
+        double suggestedMargin = tradable ? suggestedNotional / ShadowEngine.DEFAULT_LEVERAGE : 0d;
+        double suggestedFee = tradable ? suggestedNotional * feeTaker : 0d;
+        out.put("availableUsd", available);
+        out.put("defaultLeverage", ShadowEngine.DEFAULT_LEVERAGE);
+        out.put("feeTaker", feeTaker);
+        out.put("suggestedNotionalUsd", tradable ? suggestedNotional : null);
+        out.put("suggestedFeeUsd", tradable ? suggestedFee : null);
+        out.put("suggestedMarginRatio", tradable && available > 0d ? (suggestedMargin + suggestedFee) / available : null);
         out.put("leverageMax", ShadowEngine.LEVERAGE_MAX);
         if (!tradable) {
             out.put("notice", "该合约还没有可用的最小下单量快照，请先刷新最小下单量"
@@ -322,6 +357,10 @@ public class ShadowQueryService {
         position.put("leverage", params.leverage());
         position.put("liqPx", result.liqPx());
         position.put("marginUsd", result.marginUsd());
+        position.put("feeUsd", Math.max(0d, params.feeTaker()) * result.notionalUsd());
+        position.put("realizedPnlUsd", 0d);
+        position.put("ownerKey", request.strategyId() == null ? "manual" : "strategy:" + request.strategyId());
+        position.put("layersCount", 1);
         position.put("status", "OPEN");
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("position", position);
@@ -433,5 +472,146 @@ public class ShadowQueryService {
 
     public HealthCheckEngine.CheckResult runHealthCheck() {
         return healthCheckEngine.check();
+    }
+
+    // ---------------------------------------------------------------- 影子账本 v2 查询面
+
+    private static Map<String, Object> page(List<?> items, long total, int limit, int offset) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("items", items);
+        out.put("total", total);
+        out.put("limit", limit);
+        out.put("offset", offset);
+        return out;
+    }
+
+    /** 单账户影子账本总览：账户现金、保证金、已实现/浮动盈亏、费用与引擎状态。 */
+    public Map<String, Object> overview() {
+        ShadowAccountRow account = ledger.ensureAccount();
+        List<ShadowPositionRow> open = repository.openPositions();
+        double margin = 0d, gross = 0d, net = 0d, unrealized = 0d, openFee = 0d;
+        for (ShadowPositionRow pos : open) {
+            double notional = pos.notionalUsd() == null ? 0d : pos.notionalUsd();
+            double posMargin = pos.marginUsd() == null ? 0d : pos.marginUsd();
+            margin += posMargin;
+            gross += notional;
+            net += StrategyParams.LONG.equalsIgnoreCase(pos.side()) ? notional : -notional;
+            unrealized += pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl();
+            openFee += pos.feeUsd() == null ? 0d : pos.feeUsd();
+        }
+        double initial = account.initialCapitalUsd();
+        double realized = account.realizedPnlUsd();
+        double equity = initial + realized + unrealized - openFee;
+        double totalPnl = equity - initial;
+        ShadowRepository.PnlSummary pnl = repository.pnlSummary();
+        int closedPositions = pnl == null ? 0 : pnl.closedPositions();
+
+        Map<String, Object> accountMap = new LinkedHashMap<>();
+        accountMap.put("id", account.id());
+        accountMap.put("epoch", account.epoch());
+        accountMap.put("initialCapitalUsd", initial);
+        accountMap.put("cashUsd", account.cashUsd());
+        accountMap.put("realizedPnlUsd", realized);
+        accountMap.put("feesUsd", account.feesUsd());
+        accountMap.put("fundingUsd", account.fundingUsd());
+        accountMap.put("startedAt", account.startedAt());
+        accountMap.put("updatedAt", account.updatedAt());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("account", accountMap);
+        out.put("epoch", account.epoch());
+        out.put("initialCapitalUsd", initial);
+        out.put("equityUsd", round2(equity));
+        out.put("cashUsd", round2(account.cashUsd()));
+        out.put("availableUsd", round2(account.cashUsd()));
+        out.put("marginUsedUsd", round2(margin));
+        out.put("marginRatio", equity > 0d ? margin / equity : 0d);
+        out.put("unrealizedPnlUsd", round2(unrealized));
+        out.put("openEntryFeeUsd", round2(openFee));
+        out.put("realizedPnlUsd", round2(realized));
+        out.put("feesUsd", round2(account.feesUsd()));
+        out.put("fundingUsd", round2(account.fundingUsd()));
+        out.put("totalPnlUsd", round2(totalPnl));
+        out.put("returnPct", initial > 0d ? totalPnl / initial * 100d : 0d);
+        out.put("grossNotionalUsd", round2(gross));
+        out.put("netNotionalUsd", round2(net));
+        out.put("openPositions", open.size());
+        out.put("closedPositions", closedPositions);
+        out.put("strategies", shadowEngine.activeStrategies().size());
+        out.put("lastTickAtMs", shadowEngine.lastTickAtMs());
+        out.put("lastTickDurationMs", shadowEngine.lastTickDurationMs());
+        out.put("lastTickNote", shadowEngine.lastNote());
+        out.put("lastHealthCheckAtMs", healthCheckEngine.lastCheckAtMs());
+        out.put("lastHealthSummary", healthCheckEngine.lastSummary());
+        out.put("latestPortfolio", repository.latestPortfolio());
+        out.put("latestHealth", repository.latestHealthChecks());
+        out.put("reentryBlocks", repository.activeReentryBlocks());
+        if (margin > initial + Math.max(0d, realized) + 1e-9) {
+            out.put("warning", "当前持仓占用保证金已超过账户权益，可能是旧账本遗留持仓；不会自动改动历史持仓，但可用资金不足时新开仓会被拒绝");
+        }
+        return out;
+    }
+
+    public Map<String, Object> trades(String status, String instId, String side, String ownerKey, String keyword,
+            int limit, int offset) {
+        List<ShadowPositionRow> items = repository.positionHistory(status, instId, side, ownerKey, keyword, limit,
+                offset);
+        long total = repository.countPositionHistory(status, instId, side, ownerKey, keyword);
+        return page(items, total, limit, offset);
+    }
+
+    /** 订单/成交明细：只返回影子账本成交，排除真实下单审计流水（LIVE_AUDIT）。 */
+    public Map<String, Object> executions(String status, String instId, String action, String keyword, int limit,
+            int offset) {
+        List<ShadowOrderRow> items = repository.orderHistory(status, instId, "SHADOW_ONLY", action, keyword, limit,
+                offset);
+        long total = repository.countOrderHistory(status, instId, "SHADOW_ONLY", action, keyword);
+        return page(items, total, limit, offset);
+    }
+
+    public Map<String, Object> cashLedger(String entryType, Long tradeId, int limit, int offset) {
+        List<com.okexalpha.domain.ShadowCashLedgerRow> items = repository.cashLedger(entryType, tradeId, limit,
+                offset);
+        long total = repository.countCashLedger(entryType, tradeId);
+        return page(items, total, limit, offset);
+    }
+
+    public Map<String, Object> equityCurve(String range, Integer maxPoints, Long fromMs, Long toMs) {
+        long now = System.currentTimeMillis();
+        long to = toMs != null && toMs > 0 ? toMs : now;
+        long from;
+        if (fromMs != null && fromMs >= 0) {
+            from = fromMs;
+        } else {
+            String key = range == null || range.isBlank() ? "24h" : range.trim().toLowerCase(Locale.ROOT);
+            switch (key) {
+                case "1h" -> from = to - 3_600_000L;
+                case "24h" -> from = to - 24L * 3_600_000L;
+                case "7d" -> from = to - 7L * 24L * 3_600_000L;
+                case "30d" -> from = to - 30L * 24L * 3_600_000L;
+                case "all" -> from = 0L;
+                default -> throw new BadRequestException("range must be one of 1h, 24h, 7d, 30d, all");
+            }
+        }
+        if (to < from) {
+            throw new BadRequestException("toMs must be >= fromMs");
+        }
+        int cap = maxPoints == null ? 300 : Math.max(2, Math.min(2000, maxPoints));
+        ShadowAccountRow account = ledger.ensureAccount();
+        List<ShadowLedgerService.EquityPoint> items = ledger.curve(from, to, cap);
+        Map<String, Object> out = page(items, items.size(), cap, 0);
+        out.put("range", range == null ? "24h" : range);
+        out.put("fromMs", from);
+        out.put("toMs", to);
+        out.put("initialCapitalUsd", account.initialCapitalUsd());
+        return out;
+    }
+
+    public Map<String, Object> resumeReentry(String instId) {
+        int cleared = ledger.resumeReentry(instId == null ? null : instId.trim());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("cleared", cleared);
+        out.put("instId", instId == null || instId.isBlank() ? null : instId.trim());
+        return out;
     }
 }

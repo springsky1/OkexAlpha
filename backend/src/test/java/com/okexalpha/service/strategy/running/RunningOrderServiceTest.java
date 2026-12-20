@@ -7,6 +7,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.time.OffsetDateTime;
@@ -234,26 +236,24 @@ class RunningOrderServiceTest {
     }
 
     @Test
-    @DisplayName("MARTINGALE：未实现 = 官方持仓各腿 upl 之和，已实现 = 合计 - 未实现")
-    void martingaleDerivesRealizedFromLegs() {
+    @DisplayName("MARTINGALE：列表不逐台查持仓，避免 N+1 拖垮整页；未实现/已实现留未知")
+    void martingaleListSkipsPerBotPositions() {
         given(dcaBotRepository.liveBots()).willReturn(List.of());
         given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
                 json("""
                         {"algoId":"9002","instId":"BTC-USDT-SWAP","direction":"long",
                          "state":"running","investmentAmt":"100","totalPnl":"12"}
                         """)));
-        given(martingaleBotService.positions("9002")).willReturn(List.of(
-                json("{\"upl\":\"3\"}"),
-                json("{\"upl\":\"2\"}")));
 
         Map<String, Object> item = first(service.running("martingale", null));
 
         assertThat(item).containsEntry("investedUsd", 100d)
                 .containsEntry("totalPnlUsd", 12d)
-                .containsEntry("unrealizedPnlUsd", 5d)
-                .containsEntry("realizedPnlUsd", 7d)
                 .containsEntry("equityUsd", 112d);
+        assertThat(item.get("unrealizedPnlUsd")).isNull();
+        assertThat(item.get("realizedPnlUsd")).isNull();
         assertThat((double) item.get("returnPct")).isEqualTo(12d);
+        verify(martingaleBotService, never()).positions(anyString());
     }
 
     @Test
@@ -545,6 +545,184 @@ class RunningOrderServiceTest {
         assertThat(RunningOrderService.num(null)).isNull();
         assertThat(RunningOrderService.num("abc")).isNull();
         assertThat(RunningOrderService.num("NaN")).isNull();
+    }
+
+    @Test
+    @DisplayName("epochMs：数字、数字字符串、ISO 时间都能解析；非法输入返回 null")
+    void epochMsParsesOpenTime() {
+        long ms = 1_760_000_000_123L;
+        assertThat(RunningOrderService.epochMs(String.valueOf(ms))).isEqualTo(ms);
+        assertThat(RunningOrderService.epochMs(ms)).isEqualTo(ms);
+        assertThat(RunningOrderService.epochMs("2026-11-01T00:00:00Z"))
+                .isEqualTo(OffsetDateTime.parse("2026-11-01T00:00:00Z").toInstant().toEpochMilli());
+        assertThat(RunningOrderService.epochMs(" ")).isNull();
+        assertThat(RunningOrderService.epochMs("abc")).isNull();
+        assertThat(RunningOrderService.epochMs(null)).isNull();
+    }
+
+    @Test
+    @DisplayName("开仓时间：永续取持仓 cTime，马丁优先官方 cTime，缺失时退回本地创建时间")
+    void openedAtMsExposedForPerpAndMartingale() {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("instId", "BTC-USDT-SWAP");
+        row.put("posSide", "long");
+        row.put("margin", "100");
+        row.put("upl", "5");
+        row.put("cTime", String.valueOf((long) OPEN_MS));
+        given(accountService.positions("SWAP")).willReturn(positionsEnvelope(row));
+        Map<String, Object> perp = first(service.running("perp", null));
+        assertThat(perp.get("openedAtMs")).isEqualTo((long) OPEN_MS);
+        assertThat(map(perp.get("extra"))).containsEntry("openedAtMs", (long) OPEN_MS);
+
+        given(dcaBotRepository.liveBots()).willReturn(List.of());
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9101","instId":"ETH-USDT-SWAP","direction":"short",
+                         "state":"running","investmentAmt":"80","totalPnl":"-6","cTime":"1760000000123"}
+                        """)));
+        Map<String, Object> official = first(service.running("martingale", null));
+        assertThat(official.get("openedAtMs")).isEqualTo(1_760_000_000_123L);
+
+        given(dcaBotRepository.liveBots()).willReturn(List.of(bot("9102", "SOL-USDT-SWAP", "long",
+                DcaBotRow.STATE_RUNNING, 50d)));
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of());
+        Map<String, Object> local = first(service.running("martingale", null));
+        assertThat(local.get("openedAtMs")).isEqualTo(1_760_000_000_000L);
+    }
+
+    @Test
+    @DisplayName("停滞口径-永续：优先最近成交，缺失回退持仓 uTime，无记录为 null")
+    void perpActivityUsesLatestFillThenPositionUpdate() {
+        long opened = (long) OPEN_MS;
+        long fillOld = opened + 60_000L;
+        long fillNew = opened + 120_000L;
+        long updated = opened + 300_000L;
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("instId", "BTC-USDT-SWAP");
+        row.put("posSide", "long");
+        row.put("margin", "100");
+        row.put("upl", "5");
+        row.put("cTime", String.valueOf(opened));
+        row.put("uTime", String.valueOf(updated));
+        given(accountService.positions("SWAP")).willReturn(positionsEnvelope(row));
+
+        Map<String, Object> fillOldRow = new LinkedHashMap<>();
+        fillOldRow.put("instId", "BTC-USDT-SWAP");
+        fillOldRow.put("posSide", "long");
+        fillOldRow.put("fillTime", String.valueOf(fillOld));
+        fillOldRow.put("side", "buy");
+        Map<String, Object> fillNewRow = new LinkedHashMap<>();
+        fillNewRow.put("instId", "BTC-USDT-SWAP");
+        fillNewRow.put("posSide", "long");
+        fillNewRow.put("fillTime", String.valueOf(fillNew));
+        fillNewRow.put("side", "sell");
+        Map<String, Object> fills = new LinkedHashMap<>();
+        fills.put("ok", true);
+        fills.put("items", List.of(fillOldRow, fillNewRow));
+        given(accountService.fills("SWAP", 100)).willReturn(fills);
+
+        Map<String, Object> item = first(service.running("perp", null));
+        assertThat(item).containsEntry("lastActivityAtMs", fillNew)
+                .containsEntry("lastActivityType", "卖出成交")
+                .containsEntry("lastActivitySource", "fill");
+        assertThat(map(item.get("extra"))).containsEntry("lastActivityAtMs", fillNew)
+                .containsEntry("lastActivityType", "卖出成交")
+                .containsEntry("lastActivitySource", "fill");
+
+        fills.put("items", List.of());
+        Map<String, Object> fallback = first(service.running("perp", null));
+        assertThat(fallback).containsEntry("lastActivityAtMs", updated)
+                .containsEntry("lastActivityType", "持仓变动")
+                .containsEntry("lastActivitySource", "positionUpdate");
+
+        row.remove("uTime");
+        Map<String, Object> none = first(service.running("perp", null));
+        assertThat(none.get("lastActivityAtMs")).isNull();
+        assertThat(none.get("lastActivitySource")).isNull();
+    }
+
+    @Test
+    @DisplayName("停滞口径-马丁：取最新已成交子订单，失败或仅挂单时保持未知")
+    void martingaleActivityUsesLatestSubOrderThenOngoingUpdate() {
+        long opened = (long) OPEN_MS;
+        long subOld = opened + 60_000L;
+        long subNew = opened + 180_000L;
+        long updated = opened + 600_000L;
+        given(dcaBotRepository.liveBots()).willReturn(List.of());
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9201","instId":"ETH-USDT-SWAP","direction":"long",
+                         "state":"running","investmentAmt":"80","totalPnl":"1","cTime":"%d","uTime":"%d"}
+                        """.formatted(opened, updated))));
+        given(martingaleBotService.currentCycleSubOrders("9201")).willReturn(List.of(
+                json("{\"fillTime\":\"%d\",\"side\":\"buy\"}".formatted(subOld)),
+                json("{\"fillTime\":\"%d\",\"side\":\"sell\"}".formatted(subNew))));
+
+        Map<String, Object> item = first(service.running("martingale", null));
+        assertThat(item).containsEntry("lastActivityAtMs", subNew)
+                .containsEntry("lastActivityType", "止盈卖出")
+                .containsEntry("lastActivitySource", "subOrder");
+        assertThat(map(item.get("extra"))).containsEntry("lastActivityAtMs", subNew);
+
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9202","instId":"SOL-USDT-SWAP","direction":"long",
+                         "state":"running","investmentAmt":"50","totalPnl":"0","cTime":"%d","uTime":"%d"}
+                        """.formatted(opened, updated))));
+        given(martingaleBotService.currentCycleSubOrders("9202")).willThrow(new IllegalStateException("502"));
+        Map<String, Object> fallback = first(service.running("martingale", null));
+        assertThat(fallback.get("lastActivityAtMs")).isNull();
+        assertThat(fallback.get("lastActivitySource")).isNull();
+
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of());
+        given(dcaBotRepository.liveBots()).willReturn(List.of(bot("9203", "SOL-USDT-SWAP", "long",
+                DcaBotRow.STATE_RUNNING, 50d)));
+        Map<String, Object> local = first(service.running("martingale", null));
+        assertThat(local.get("lastActivityAtMs")).isNull();
+        assertThat(local.get("lastActivitySource")).isNull();
+    }
+
+    @Test
+    @DisplayName("停滞口径-马丁：等待成交的挂单不算成交活动，只认已成交子订单")
+    void martingaleActivityIgnoresUnfilledSubOrders() {
+        long opened = (long) OPEN_MS;
+        long filledAt = opened + 120_000L;
+        long pendingAt = opened + 300_000L;
+        long updated = opened + 600_000L;
+        given(dcaBotRepository.liveBots()).willReturn(List.of());
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9204","instId":"ACH-USDT-SWAP","direction":"short",
+                         "state":"running","investmentAmt":"1","totalPnl":"0.05","cTime":"%d","uTime":"%d"}
+                        """.formatted(opened, updated))));
+        given(martingaleBotService.currentCycleSubOrders("9204")).willReturn(List.of(
+                json("{\"cycleId\":\"3\",\"side\":\"buy\",\"ordType\":\"limit\",\"state\":\"live\",\"filledSz\":\"0\",\"fillTime\":\"\",\"cTime\":\"%d\",\"uTime\":\"%d\"}".formatted(pendingAt, updated)),
+                json("{\"cycleId\":\"2\",\"side\":\"sell\",\"ordType\":\"limit\",\"state\":\"filled\",\"filledSz\":\"100\",\"fillTime\":\"%d\",\"cTime\":\"%d\",\"uTime\":\"%d\"}".formatted(filledAt, filledAt, filledAt))));
+
+        Map<String, Object> item = first(service.running("martingale", null));
+        assertThat(item).containsEntry("lastActivityAtMs", filledAt)
+                .containsEntry("lastActivitySource", "subOrder");
+    }
+
+    @Test
+    @DisplayName("停滞口径-马丁：子订单结果缓存，重复刷新不重复调用")
+    void martingaleActivityCacheAvoidsRepeatedSubOrderCalls() {
+        long opened = (long) OPEN_MS;
+        long fill = opened + 90_000L;
+        given(dcaBotRepository.liveBots()).willReturn(List.of());
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9301","instId":"ETH-USDT-SWAP","direction":"long",
+                         "state":"running","investmentAmt":"80","totalPnl":"1","cTime":"%d"}
+                        """.formatted(opened))));
+        given(martingaleBotService.currentCycleSubOrders("9301")).willReturn(List.of(
+                json("{\"fillTime\":\"%d\",\"side\":\"buy\"}".formatted(fill))));
+
+        Map<String, Object> first = first(service.running("martingale", null));
+        Map<String, Object> second = first(service.running("martingale", null));
+        assertThat(first.get("lastActivityAtMs")).isEqualTo(fill);
+        assertThat(second.get("lastActivityAtMs")).isEqualTo(fill);
+        verify(martingaleBotService, org.mockito.Mockito.times(1)).currentCycleSubOrders("9301");
     }
 
     // ------------------------------------------------------------ 辅助

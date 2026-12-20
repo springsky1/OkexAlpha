@@ -53,7 +53,7 @@ class HealthPinTest {
         dcaBotRepository = mock(DcaBotRepository.class);
         coinProfileService = mock(CoinProfileService.class);
         service = new HealthQueryService(stateRepository, mock(HealthVerdictRepository.class), dcaBotRepository,
-                coinProfileService, mock(HealthRunService.class), MAPPER);
+                coinProfileService, mock(HealthRunService.class), MAPPER, 60_000L);
         // 默认「写成功一行」，与真实 UPDATE 命中既有状态行时的返回值一致
         given(stateRepository.pin(anyString(), anyString(), anyString(), any(), any())).willReturn(1);
     }

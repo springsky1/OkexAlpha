@@ -36,21 +36,21 @@ class HealthArbiterTest {
     }
 
     @Test
-    @DisplayName("首轮命中最多 WATCH：单轮抖动永远不可能触发平仓")
+    @DisplayName("强平临近属于 immediate：首轮直接 CRITICAL 并阻断")
     void firstRoundCapsAtWatch() {
         HealthArbiter.Decision d = HealthArbiter.decide(null, critical(HealthRules.POS_LIQ_PROXIMITY, "BTC"), NOW);
 
-        assertThat(d.level()).isEqualTo(HealthLevel.WATCH);
-        assertThat(d.blocking()).isFalse();
+        assertThat(d.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(d.blocking()).isTrue();
         assertThat(d.state().confirmationCount()).isEqualTo(1);
     }
 
     @Test
-    @DisplayName("连续 3 轮升 WARN，连续 6 轮才允许 CRITICAL")
+    @DisplayName("非 immediate 规则连续 3 轮升 WARN，连续 6 轮才允许 CRITICAL")
     void escalationIsGraduated() {
-        assertThat(run(HealthRules.POS_LIQ_PROXIMITY, 3).level()).isEqualTo(HealthLevel.WARN);
-        assertThat(run(HealthRules.POS_LIQ_PROXIMITY, 5).level()).isEqualTo(HealthLevel.WARN);
-        HealthArbiter.Decision sixth = run(HealthRules.POS_LIQ_PROXIMITY, 6);
+        assertThat(run(HealthRules.POS_MARGIN_EROSION, 3).level()).isEqualTo(HealthLevel.WARN);
+        assertThat(run(HealthRules.POS_MARGIN_EROSION, 5).level()).isEqualTo(HealthLevel.WARN);
+        HealthArbiter.Decision sixth = run(HealthRules.POS_MARGIN_EROSION, 6);
         assertThat(sixth.level()).isEqualTo(HealthLevel.CRITICAL);
         assertThat(sixth.blocking()).isTrue();
     }
@@ -58,14 +58,14 @@ class HealthArbiterTest {
     @Test
     @DisplayName("降级要连续两轮确认：风险在阈值附近抖动时不会闪烁")
     void releaseNeedsHysteresis() {
-        com.okexalpha.domain.HealthStateRow state = run(HealthRules.POS_LIQ_PROXIMITY, 6).state();
+        com.okexalpha.domain.HealthStateRow state = run(HealthRules.POS_MARGIN_EROSION, 6).state();
         assertThat(state.level()).isEqualTo(HealthLevel.CRITICAL);
 
-        HealthArbiter.Decision first = HealthArbiter.decide(state, ok(HealthRules.POS_LIQ_PROXIMITY, "BTC"), NOW);
+        HealthArbiter.Decision first = HealthArbiter.decide(state, ok(HealthRules.POS_MARGIN_EROSION, "BTC"), NOW);
         assertThat(first.level()).isEqualTo(HealthLevel.CRITICAL);
         assertThat(first.state().releaseCount()).isEqualTo(1);
 
-        HealthArbiter.Decision second = HealthArbiter.decide(first.state(), ok(HealthRules.POS_LIQ_PROXIMITY, "BTC"),
+        HealthArbiter.Decision second = HealthArbiter.decide(first.state(), ok(HealthRules.POS_MARGIN_EROSION, "BTC"),
                 NOW);
         assertThat(second.level()).isEqualTo(HealthLevel.OK);
     }
@@ -114,19 +114,19 @@ class HealthArbiterTest {
     @Test
     @DisplayName("单维度 CRITICAL 降为 WARN；两个维度同时报才保留 CRITICAL")
     void singleDimensionCriticalIsDowngraded() {
-        List<RuleResult> single = List.of(critical(HealthRules.POS_LIQ_PROXIMITY, "BTC"),
-                ok(HealthRules.POS_MARGIN_EROSION, "BTC"));
+        List<RuleResult> single = List.of(critical(HealthRules.POS_MARGIN_EROSION, "BTC"),
+                ok(HealthRules.POS_HOLD_TIMEOUT, "BTC"));
         List<RuleResult> gated = HealthArbiter.applyDimensionGate(single);
         assertThat(gated.get(0).level()).isEqualTo(HealthLevel.WARN);
         assertThat(gated.get(0).blocking()).isFalse();
 
         // 强平距离与浮亏侵蚀同属 MARGIN 维度，不能算「两个独立维度」——
         // 它们本来就是同一件事的两个侧面，同时报只说明保证金这一个维度紧张。
-        List<RuleResult> sameDimension = List.of(critical(HealthRules.POS_LIQ_PROXIMITY, "BTC"),
-                critical(HealthRules.POS_MARGIN_EROSION, "BTC"));
+        List<RuleResult> sameDimension = List.of(critical(HealthRules.POS_MARGIN_EROSION, "BTC"),
+                critical(HealthRules.POS_FUNDING_BLEED, "BTC"));
         assertThat(HealthArbiter.applyDimensionGate(sameDimension).get(0).level()).isEqualTo(HealthLevel.WARN);
 
-        List<RuleResult> two = List.of(critical(HealthRules.POS_LIQ_PROXIMITY, "BTC"),
+        List<RuleResult> two = List.of(critical(HealthRules.POS_MARGIN_EROSION, "BTC"),
                 critical(HealthRules.POS_LIQUIDITY_DEGRADE, "BTC"));
         assertThat(HealthArbiter.applyDimensionGate(two).get(0).level()).isEqualTo(HealthLevel.CRITICAL);
     }

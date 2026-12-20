@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
 
 vi.mock('../src/api/client', () => ({
   apiGet: vi.fn(),
@@ -49,6 +50,14 @@ function mountView() {
   const pinia = createPinia()
   setActivePinia(pinia)
   return mount(JobsView, { global: { plugins: [pinia] } })
+}
+
+async function openJobs(query: string) {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/jobs', component: JobsView }] })
+  await router.push('/jobs?' + query)
+  const w = mount(JobsView, { global: { plugins: [createPinia(), router] } })
+  await flushPromises()
+  return { w, router }
 }
 
 beforeEach(() => {
@@ -149,6 +158,94 @@ describe('作业列表纯逻辑（legacy renderJobs / jobActionButtons 等价）
 })
 
 describe('作业列表组件（legacy loadJobs / toggleJobDetail / jobAction 等价）', () => {
+  it('完成比例与失败数独立，零任务不画进度条', async () => {
+    get.mockResolvedValue([job({ taskFailed: 1 }), job({ id: 'empty', taskTotal: 0, taskDone: 0 })])
+    const w = mountView()
+    await flushPromises()
+    const headers = w.findAll('thead th').map(th => th.text())
+    expect(headers).toContain('失败数')
+    const [active, empty] = w.findAll('tbody tr')
+    expect(active.findAll('td')[headers.indexOf('失败数')].text()).toBe('1')
+    expect(active.text()).toContain('50%')
+    expect(empty.find('.bar').exists()).toBe(false)
+    expect(empty.text()).not.toContain('%')
+    w.unmount()
+  })
+
+  it('轮询不重叠、不应用未提交的输入，切换条件时丢弃慢响应且不混用旧结果', async () => {
+    vi.useFakeTimers()
+    let complete!: (v: BackfillJob[]) => void
+    get.mockResolvedValueOnce([job()]).mockReturnValueOnce(new Promise(resolve => { complete = resolve }))
+    const w = mountView()
+    try {
+      await flushPromises()
+      await w.get('#jobs-status').setValue('FAILED')
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(get).toHaveBeenCalledTimes(2)
+      expect(get).toHaveBeenLastCalledWith('/api/v1/backfill/jobs', expect.objectContaining({ status: '' }))
+      get.mockRejectedValueOnce(new Error('换条件失败'))
+      await w.get('form').trigger('submit')
+      await flushPromises()
+      complete([job({ id: 'stale' })])
+      await flushPromises()
+      expect(w.text()).toContain('换条件失败')
+      expect(w.text()).not.toContain('job-1')
+      expect(w.text()).not.toContain('stale')
+      expect(w.find('time').exists()).toBe(false)
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('同条件刷新失败保留结果、分页位置与成功时间', async () => {
+    get.mockResolvedValueOnce([job()]).mockRejectedValueOnce(new Error('刷新超时'))
+    const w = mountView()
+    await flushPromises()
+    const refreshed = w.get('time').text()
+    expect(refreshed).toMatch(/\d\d:\d\d:\d\d/)
+    await w.get('.page-actions button').trigger('click')
+    await flushPromises()
+    expect(w.get('time').text()).toBe(refreshed)
+    expect(w.text()).toContain('刷新超时')
+    expect(w.text()).toContain('job-1')
+    expect(w.get('.pager-info').text()).toBe('第 1–1 条')
+    w.unmount()
+  })
+
+  it('直达翻页范围外的作业，切换到失败筛选时重置页码并清除旧详情', async () => {
+    jobsState.offset = 100
+    get.mockResolvedValueOnce([job()]).mockResolvedValueOnce({
+      job: job({ id: 42, status: 'FAILED', error: '拉取失败' }),
+      tasks: [{ taskKey: 'TEST-1', lastError: '限流' }]
+    })
+    const { w, router } = await openJobs('jobId=42')
+    expect(get).toHaveBeenCalledWith('/api/v1/backfill/jobs/42', { includeTasks: 'true' })
+    expect(w.text()).toContain('拉取失败')
+    expect(w.text()).toContain('限流')
+    expect(w.text()).toContain('job-1')
+    get.mockResolvedValueOnce([])
+    await router.push('/jobs?status=FAILED&dataType=KLINE')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith('/api/v1/backfill/jobs', { status: 'FAILED', dataType: 'KLINE', offset: 0, limit: 50 })
+    expect(w.get<HTMLSelectElement>('#jobs-status').element.value).toBe('FAILED')
+    expect(w.text()).not.toContain('限流')
+    w.unmount()
+  })
+
+  it('非法条件忽略，详情失败不阻断正常列表', async () => {
+    get.mockResolvedValueOnce([job()])
+    const { w, router } = await openJobs('jobId=bad&status=oops&dataType=unknown')
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenCalledWith('/api/v1/backfill/jobs', { status: '', dataType: '', offset: 0, limit: 50 })
+    get.mockResolvedValueOnce([job()]).mockRejectedValueOnce(new Error('作业不存在'))
+    await router.push('/jobs?jobId=123')
+    await flushPromises()
+    expect(w.text()).toContain('作业不存在')
+    expect(w.text()).toContain('job-1')
+    w.unmount()
+  })
+
   it('进入页面即按 offset=0 / limit=50 拉取列表并渲染进度', async () => {
     get.mockResolvedValue([job()])
     const w = mountView()

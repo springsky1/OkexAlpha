@@ -25,6 +25,7 @@ import java.util.List;
  * @param minLotOnly       每层只开平台最小张数（与真实单口径一致；缺省 false = 按保证金 × 杠杆换算张数）
  * @param bot              策略形态：{@code LOCAL}（缺省，本地马丁回放）/ {@code CONTRACT_DCA}
  *                         （OKX 合约马丁机器人：加仓按首层等差、每层只开平台最小张数）
+ * @param pxStepsMult      OKX 合约马丁层距倍率；1 = 等距，缺省 1
  */
 public record BacktestRequest(
         List<String> instIds,
@@ -43,5 +44,15 @@ public record BacktestRequest(
         Long strategyId,
         ParamRanges ranges,
         Boolean minLotOnly,
-        String bot) {
+        String bot,
+        Double pxStepsMult) {
+
+    /** 兼容所有未带 V2 层距倍率的既有调用点。 */
+    public BacktestRequest(List<String> instIds, String bar, Long startMs, Long endMs, Integer coinLimit,
+            Integer combos, Integer topN, Double marginUsd, Double accountCapitalUsd, Integer maxHoldHours,
+            Double fundingPer8hPct, Long seed, String label, Long strategyId, ParamRanges ranges,
+            Boolean minLotOnly, String bot) {
+        this(instIds, bar, startMs, endMs, coinLimit, combos, topN, marginUsd, accountCapitalUsd, maxHoldHours,
+                fundingPer8hPct, seed, label, strategyId, ranges, minLotOnly, bot, 1d);
+    }
 }

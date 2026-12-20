@@ -1,0 +1,233 @@
+{
+ "generatedAt": "2026-12-05T02:21:41.677Z",
+ "BTC": {
+  "baseRate": 0.03,
+  "baseEventCount": 260,
+  "totalWindows": 8617,
+  "p90Rv1h": 0.145,
+  "scan": [
+   {
+    "pctl": 0.5,
+    "thresholdUsd": 7212,
+    "events": 4308,
+    "hitRate": 0.055,
+    "lift": 1.82
+   },
+   {
+    "pctl": 0.75,
+    "thresholdUsd": 23193,
+    "events": 2149,
+    "hitRate": 0.096,
+    "lift": 3.18
+   },
+   {
+    "pctl": 0.9,
+    "thresholdUsd": 83169,
+    "events": 853,
+    "hitRate": 0.162,
+    "lift": 5.36
+   },
+   {
+    "pctl": 0.95,
+    "thresholdUsd": 192844,
+    "events": 425,
+    "hitRate": 0.238,
+    "lift": 7.88
+   },
+   {
+    "pctl": 0.99,
+    "thresholdUsd": 778834,
+    "events": 86,
+    "hitRate": 0.337,
+    "lift": 11.18
+   }
+  ],
+  "dir": {
+   "downBars": 4507,
+   "upBars": 4133,
+   "downRvMed": 0.053,
+   "upRvMed": 0.052,
+   "downForcedMed": 7296,
+   "upForcedMed": 7159
+  },
+  "decay": [
+   {
+    "hoursAfter": 0,
+    "medRv": 0.169,
+    "n": 74
+   },
+   {
+    "hoursAfter": 1,
+    "medRv": 0.12,
+    "n": 74
+   },
+   {
+    "hoursAfter": 2,
+    "medRv": 0.114,
+    "n": 74
+   },
+   {
+    "hoursAfter": 3,
+    "medRv": 0.109,
+    "n": 74
+   },
+   {
+    "hoursAfter": 4,
+    "medRv": 0.083,
+    "n": 74
+   },
+   {
+    "hoursAfter": 6,
+    "medRv": 0.077,
+    "n": 74
+   }
+  ],
+  "rvAcf": [
+   {
+    "lag5m": 1,
+    "acf": 0.647
+   },
+   {
+    "lag5m": 2,
+    "acf": 0.565
+   },
+   {
+    "lag5m": 3,
+    "acf": 0.527
+   },
+   {
+    "lag5m": 6,
+    "acf": 0.501
+   },
+   {
+    "lag5m": 12,
+    "acf": 0.45
+   }
+  ],
+  "adxBase": null
+ },
+ "ETH": {
+  "baseRate": 0.032,
+  "baseEventCount": 280,
+  "totalWindows": 8617,
+  "p90Rv1h": 0.166,
+  "scan": [
+   {
+    "pctl": 0.5,
+    "thresholdUsd": 6475,
+    "events": 4307,
+    "hitRate": 0.057,
+    "lift": 1.76
+   },
+   {
+    "pctl": 0.75,
+    "thresholdUsd": 19825,
+    "events": 2149,
+    "hitRate": 0.091,
+    "lift": 2.81
+   },
+   {
+    "pctl": 0.9,
+    "thresholdUsd": 63914,
+    "events": 856,
+    "hitRate": 0.151,
+    "lift": 4.64
+   },
+   {
+    "pctl": 0.95,
+    "thresholdUsd": 152925,
+    "events": 429,
+    "hitRate": 0.212,
+    "lift": 6.53
+   },
+   {
+    "pctl": 0.99,
+    "thresholdUsd": 720648,
+    "events": 87,
+    "hitRate": 0.345,
+    "lift": 10.61
+   }
+  ],
+  "dir": {
+   "downBars": 4458,
+   "upBars": 4182,
+   "downRvMed": 0.062,
+   "upRvMed": 0.061,
+   "downForcedMed": 6609,
+   "upForcedMed": 6242
+  },
+  "decay": [
+   {
+    "hoursAfter": 0,
+    "medRv": 0.187,
+    "n": 79
+   },
+   {
+    "hoursAfter": 1,
+    "medRv": 0.134,
+    "n": 79
+   },
+   {
+    "hoursAfter": 2,
+    "medRv": 0.113,
+    "n": 79
+   },
+   {
+    "hoursAfter": 3,
+    "medRv": 0.098,
+    "n": 79
+   },
+   {
+    "hoursAfter": 4,
+    "medRv": 0.086,
+    "n": 79
+   },
+   {
+    "hoursAfter": 6,
+    "medRv": 0.075,
+    "n": 79
+   }
+  ],
+  "rvAcf": [
+   {
+    "lag5m": 1,
+    "acf": 0.521
+   },
+   {
+    "lag5m": 2,
+    "acf": 0.441
+   },
+   {
+    "lag5m": 3,
+    "acf": 0.403
+   },
+   {
+    "lag5m": 6,
+    "acf": 0.381
+   },
+   {
+    "lag5m": 12,
+    "acf": 0.302
+   }
+  ],
+  "adxBase": null
+ },
+ "liveStats": {
+  "totalEvents": 1706,
+  "minutesCovered": 21,
+  "perMinuteUsd": {
+   "p50": 163854,
+   "p90": 477011,
+   "p99": 1019958,
+   "max": 1065224,
+   "sum": 4733897
+  },
+  "singleOrderUsd": {
+   "p50": 217,
+   "p90": 4539,
+   "max": 401921
+  },
+  "longLiquidatedShare": 0.387,
+  "windowSec": 1320
+ }
+}

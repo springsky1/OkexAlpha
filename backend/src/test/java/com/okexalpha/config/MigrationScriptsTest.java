@@ -54,7 +54,10 @@ class MigrationScriptsTest {
                 "023_strategy_screener",
                 "024_screener_schema_sync",
                 "025_kline_compression_retention",
-                "026_shadow_param_fingerprint");
+                "026_shadow_param_fingerprint",
+                "027_shadow_ledger_v2",
+                "028_screen_real_bot",
+                "029_account_equity_snapshot");
     }
 
     @Test

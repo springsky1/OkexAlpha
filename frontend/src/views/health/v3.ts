@@ -192,38 +192,21 @@ export function verdictCols(): Col[] {
   ]
 }
 
-/* 规则准确率：这一列回答「这套阈值到底准不准」——命中率低的规则不是噪声，是阈值该调了。
- * 分母为 0 时显示「样本不足」而不是 0%：0% 会被误读成「这条规则总是错」。 */
+/* 24 小时事后结果：旧接口的 total 包含未知和不适用，不能作有效分母。 */
 export function accuracyCols(): Col[] {
+  const count = (title: string, key: string): Col => ({ title, num: true, render: (r: any) =>
+    Number.isFinite(r[key]) ? fmtInt(r[key]) : '—' })
   return [
-    {
-      title: '规则',
-      render: (r: any) =>
-        '<span class="mono">' + esc(r.rule) + '</span><br /><span class="muted">' +
-        esc(isNil(r.title) ? '' : r.title) + '</span>'
-    },
+    { title: '规则', render: (r: any) => esc(r.title || r.rule) + '<br><span class="muted">' + esc(r.rule) + '</span>' },
     { title: '维度', render: (r: any) => esc(tagText(r.tag)) },
-    { title: '命中率', num: true, render: (r: any) => accuracyText(r.accuracy) },
-    { title: '命中', num: true, render: (r: any) => fmtInt(r.hits) },
-    { title: '已兑现', num: true, render: (r: any) => fmtInt(r.total) },
-    { title: '样本', render: (r: any) => sampleHint(r) }
+    { title: '24 小时命中率', num: true, render: (r: any) => {
+      if (!Number.isFinite(r.validTotal)) return '新口径不可用'
+      if (!r.validTotal) return '暂无有效样本'
+      return Number.isFinite(r.validHitRate) ? (r.validHitRate * 100).toFixed(1) + '%' : '新口径不可用'
+    } },
+    count('命中', 'hits'), count('未命中', 'misses'), count('有效样本', 'validTotal'),
+    count('未知', 'unknownCount'), count('不适用', 'notApplicableCount'), count('待回填', 'pendingCount')
   ]
-}
-
-function accuracyText(v: unknown): string {
-  if (isNil(v)) return '<span class="muted">样本不足</span>'
-  const n = Number(v)
-  if (!isFinite(n)) return '<span class="muted">样本不足</span>'
-  // 命中率高＝这条规则报得准；低＝阈值太松（总报但没有后果）或需要重标定
-  const cls = n >= 0.8 ? 'ok' : n >= 0.5 ? 'warn' : 'danger'
-  return '<span class="health-pill ' + cls + '">' + (n * 100).toFixed(0) + '%</span>'
-}
-
-function sampleHint(r: any): string {
-  const total = Number(r?.total)
-  if (!isFinite(total) || total <= 0) return '<span class="muted">还没有满 24h 的兑现</span>'
-  if (total < 10) return '<span class="muted">只有 ' + fmtInt(total) + ' 条，参考意义有限</span>'
-  return '<span class="muted">' + fmtInt(total) + ' 条已满 24h</span>'
 }
 
 /* 画像一行摘要：接在币详情标题下面 */

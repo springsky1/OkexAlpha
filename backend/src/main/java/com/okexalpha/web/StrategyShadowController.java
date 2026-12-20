@@ -84,6 +84,53 @@ public class StrategyShadowController {
         return ApiResponse.ok(service.orders(status, instId, page.limit(), page.offset()));
     }
 
+    /** 单账户账本总览（权益/可用资金/保证金/费用/引擎状态）。 */
+    @GetMapping("/shadow/overview")
+    public ApiResponse<Map<String, Object>> overview() {
+        return ApiResponse.ok(service.overview());
+    }
+
+    /** 交易记录（持仓回合，含已平仓与未平仓），服务端筛选与分页。 */
+    @GetMapping("/shadow/trades")
+    public ApiResponse<Map<String, Object>> trades(@RequestParam(required = false) String status,
+            @RequestParam(required = false) String instId, @RequestParam(required = false) String side,
+            @RequestParam(required = false) String ownerKey, @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) Integer limit, @RequestParam(required = false) Integer offset) {
+        PageArgs page = PageArgs.of(limit, offset, 50, 200);
+        return ApiResponse.ok(service.trades(status, instId, side, ownerKey, keyword, page.limit(), page.offset()));
+    }
+
+    /** 订单/成交明细（排除真实下单审计 LIVE_AUDIT）。 */
+    @GetMapping("/shadow/executions")
+    public ApiResponse<Map<String, Object>> executions(@RequestParam(required = false) String status,
+            @RequestParam(required = false) String instId, @RequestParam(required = false) String action,
+            @RequestParam(required = false) String keyword, @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) Integer offset) {
+        PageArgs page = PageArgs.of(limit, offset, 100, 500);
+        return ApiResponse.ok(service.executions(status, instId, action, keyword, page.limit(), page.offset()));
+    }
+
+    @GetMapping("/shadow/cash-ledger")
+    public ApiResponse<Map<String, Object>> cashLedger(@RequestParam(required = false) String entryType,
+            @RequestParam(required = false) Long tradeId, @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) Integer offset) {
+        PageArgs page = PageArgs.of(limit, offset, 100, 500);
+        return ApiResponse.ok(service.cashLedger(entryType, tradeId, page.limit(), page.offset()));
+    }
+
+    @GetMapping("/shadow/equity-curve")
+    public ApiResponse<Map<String, Object>> equityCurve(@RequestParam(required = false) String range,
+            @RequestParam(required = false) Integer maxPoints, @RequestParam(required = false) Long fromMs,
+            @RequestParam(required = false) Long toMs) {
+        return ApiResponse.ok(service.equityCurve(range, maxPoints, fromMs, toMs));
+    }
+
+    /** 恢复被手动平仓冷却阻止的自动再开仓（不传 instId 表示恢复全部）。 */
+    @PostMapping("/shadow/reentry/resume")
+    public ApiResponse<Map<String, Object>> resumeReentry(@RequestParam(required = false) String instId) {
+        return ApiResponse.ok(service.resumeReentry(instId));
+    }
+
     @GetMapping("/shadow/portfolio")
     public ApiResponse<List<PortfolioSnapshotRow>> portfolio(@RequestParam(required = false) Integer limit,
             @RequestParam(required = false) Integer offset) {

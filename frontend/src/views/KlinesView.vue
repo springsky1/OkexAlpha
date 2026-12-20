@@ -1,6 +1,8 @@
 <script setup lang="ts">
 /* K 线查询页：legacy index.html data-page="klines" + app.js 第 7 区（1367~2118）1:1 迁移 */
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
+import { fmtNum, fmtTime } from '../lib/format'
+import MetricStrip from '../components/MetricStrip.vue'
 import { apiGet } from '../api/client'
 import { EP } from '../api/endpoints'
 import { BARS, KLINE_TYPES } from '../lib/labels'
@@ -14,21 +16,61 @@ import { anyRatioEnabled, drawChart } from './klines/chartDraw'
 import { ensureRatio, loadChartSeries } from './klines/data'
 import { buildKlineQuery, klineLimitSuffix, klineMeta, quickRangeValues } from './klines/form'
 import type { ChartInfo, ChartOpts, KlineRow, LastQuery, LineKey, RatioCache, RatioKey } from './klines/types'
+import { useQueryString } from '../composables/useRouteQuery'
 
 const ui = useUiStore()
 
 /* ---------- 表单状态（默认值与 legacy index.html 的默认值一致） ---------- */
-const instId = ref('BTC-USDT-SWAP')
-const bar = ref('1H')
-const klineType = ref('CANDLE')
-const order = ref('desc')
-const limitRaw = ref('500')
-const startRaw = ref('')
-const endRaw = ref('')
+const qInstId = useQueryString<string>('instId', 'BTC-USDT-SWAP')
+const qBar = useQueryString<string>('bar', '1H')
+const qKlineType = useQueryString<string>('klineType', 'CANDLE')
+const qOrder = useQueryString<string>('order', 'desc')
+const qLimit = useQueryString<string>('limit', '500')
+const qStart = useQueryString<string>('start', '')
+const qEnd = useQueryString<string>('end', '')
+const instId = computed({ get: () => qInstId.value, set: (v: string) => { qInstId.value = v } })
+const bar = computed({ get: () => qBar.value, set: (v: string) => { qBar.value = v } })
+const klineType = computed({ get: () => qKlineType.value, set: (v: string) => { qKlineType.value = v } })
+const order = computed({ get: () => qOrder.value, set: (v: string) => { qOrder.value = v } })
+const limitRaw = computed({ get: () => qLimit.value, set: (v: string) => { qLimit.value = v } })
+const startRaw = computed({ get: () => qStart.value, set: (v: string) => { qStart.value = v } })
+const endRaw = computed({ get: () => qEnd.value, set: (v: string) => { qEnd.value = v } })
 
 /* ---------- 查询结果 / 图表状态（对应 legacy ui.klines） ---------- */
 const rows = ref<KlineRow[]>([])
-const chartRows = ref<KlineRow[]>([])
+const chartRows = shallowRef<KlineRow[]>([])
+const resultType = ref('')
+const markCols = KLINE_COLS.filter(c => !['成交量 vol', '成交额（计价币）'].includes(c.title))
+const updated = ref(0)
+let resultKey = ''
+let requestId = 0
+let overlayId = 0
+
+function numeric(value: unknown) {
+  if (value == null || String(value).trim() === '') return null
+  return Number.isFinite(Number(value)) ? Number(value) : null
+}
+
+function timeRange(list: KlineRow[]) {
+  const times = list.map(r => numeric(r.tsMs)).filter((t): t is number => t !== null)
+  return times.length ? fmtTime(Math.min(...times)) + ' 至 ' + fmtTime(Math.max(...times)) : '暂无时间范围'
+}
+
+const metrics = computed(() => {
+  const points = chartRows.value
+  if (!points.length) return []
+  const open = numeric(points[0].open)
+  const close = numeric(points[points.length - 1].close)
+  const change = open && close !== null ? (close - open) / open * 100 : null
+  const values = (key: 'high' | 'low') => points.map(r => numeric(r[key])).filter((v): v is number => v !== null)
+  const highs = values('high'), lows = values('low')
+  return [
+    { label: '最新收盘', value: close === null ? '—' : fmtNum(close) },
+    { label: '首开至末收', value: change === null ? '—' : change.toFixed(2) + '%' },
+    { label: '区间最高', value: highs.length ? fmtNum(Math.max(...highs)) : '—' },
+    { label: '区间最低', value: lows.length ? fmtNum(Math.min(...lows)) : '—' }
+  ]
+})
 const chartInfo = ref<ChartInfo | null>(null)
 const chartRatio = ref<RatioCache | null>(null)
 const lastQuery = ref<LastQuery | null>(null)
@@ -78,6 +120,11 @@ function clearTimes() {
 }
 
 function reset() {
+  requestId++
+  overlayId++
+  busy.value = false
+  resultKey = ''
+  updated.value = 0
   instId.value = 'BTC-USDT-SWAP'
   bar.value = '1H'
   klineType.value = 'CANDLE'
@@ -119,56 +166,78 @@ async function submit() {
     ui.toast(q.toast, 'err')
     return
   }
-  lastQuery.value = { instId: q.instId, bar: q.bar, startMs: q.startMs, endMs: q.endMs }
+  const id = ++requestId
+  overlayId++
+  const key = JSON.stringify(q.params)
+  if (resultKey !== key) {
+    rows.value = []
+    chartRows.value = []
+    chartRatio.value = null
+    chartInfo.value = null
+    lastQuery.value = null
+    updated.value = 0
+    summary.value = chartMeta.value = '查询中…'
+    redraw()
+  }
 
   busy.value = true
-  tableState.value = 'loading'
+  if (!updated.value) tableState.value = 'loading'
   tableError.value = ''
   try {
     const data = await apiGet<KlineRow[]>(EP.klines, q.params)
+    if (id !== requestId) return
     const list: KlineRow[] = Array.isArray(data) ? data : []
     const meta = klineMeta(q.instId, q.bar, q.klineType)
     /* 表格按 limit 取一页；返回条数等于 limit 时提示一次，避免误以为区间数据缺失 */
     const suffix = klineLimitSuffix(q.limit, list.length)
+    const series = await loadChartSeries(q, list)
+    if (id !== requestId) return
+    resultKey = key
+    updated.value = Date.now()
+    resultType.value = q.klineType
+    lastQuery.value = { instId: q.instId, bar: q.bar, startMs: q.startMs, endMs: q.endMs }
     rows.value = list
     summary.value = klineSummaryText(list, meta, suffix)
-    chartMeta.value = chartMetaText(list.length, q.klineType)
+    chartMeta.value = chartMetaText(series.rows.length, q.klineType)
     tableState.value = 'done'
     if (!list.length) ui.toast('查询成功，但没有匹配的数据', 'info')
 
-    /* 图表按"选中时间范围"整段取数：表格只按 limit 取一页，图表不受 limit 限制 */
-    if (q.startMs !== null) chartHint.value = '正在加载 ' + q.bar + ' 区间数据…'
+    chartRows.value = series.rows
+    chartInfo.value = { truncated: series.truncated }
+    chartRatio.value = null
+    redraw()
+    const overlay = ++overlayId
     try {
-      const series = await loadChartSeries(
-        { instId: q.instId, bar: q.bar, klineType: q.klineType, startMs: q.startMs, endMs: q.endMs },
-        list
-      )
-      chartRows.value = series.rows
-      chartInfo.value = { truncated: series.truncated }
-      chartRatio.value = await ensureRatio(q.instId, q.bar, q.startMs, q.endMs, {
+      const ratio = await ensureRatio(q.instId, q.bar, q.startMs, q.endMs, {
         enabled: anyRatioEnabled(opts),
         cached: chartRatio.value,
         onLoading: () => {
           chartHint.value = '正在加载多空比数据…'
         }
       })
+      if (id !== requestId || overlay !== overlayId) return
+      chartRatio.value = ratio
       redraw()
       if (series.truncated) ui.toast('区间数据超过 30000 根，图表只显示最近的部分', 'info')
     } catch (chartErr) {
-      chartInfo.value = null
+      if (id !== requestId || overlay !== overlayId) return
       redraw()
       const msg = (chartErr as { message?: string }).message || String(chartErr)
       ui.toast('图表数据加载失败：' + msg, 'err')
     }
     ui.touchRefresh()
   } catch (err) {
+    if (id !== requestId) return
     const msg = (err as { message?: string }).message || String(err)
-    tableState.value = 'error'
+    if (!updated.value) {
+      tableState.value = 'error'
+      summary.value = chartMeta.value = '查询失败'
+    }
     tableError.value = '查询失败：' + msg
-    error.value = msg
+    error.value = updated.value ? `刷新失败：${msg} · 上次成功 ${fmtTime(updated.value)}` : msg
     ui.toast('K 线查询失败：' + msg, 'err')
   } finally {
-    busy.value = false
+    if (id === requestId) busy.value = false
   }
 }
 
@@ -180,6 +249,7 @@ function onOptToggle(key: LineKey, e: Event) {
 
 /* 多空比勾选：首次勾选时按当前查询条件拉取，之后走缓存 */
 async function onRatioToggle(key: RatioKey, e: Event) {
+  const overlay = ++overlayId
   const q = lastQuery.value
   opts[key] = (e.target as HTMLInputElement).checked
   if (!q) {
@@ -190,14 +260,17 @@ async function onRatioToggle(key: RatioKey, e: Event) {
     return
   }
   try {
-    chartRatio.value = await ensureRatio(q.instId, q.bar, q.startMs, q.endMs, {
+    const ratio = await ensureRatio(q.instId, q.bar, q.startMs, q.endMs, {
       enabled: anyRatioEnabled(opts),
       cached: chartRatio.value,
       onLoading: () => {
         chartHint.value = '正在加载多空比数据…'
       }
     })
+    if (overlay !== overlayId) return
+    chartRatio.value = ratio
   } catch (err) {
+    if (overlay !== overlayId) return
     const msg = (err as { message?: string }).message || String(err)
     ui.toast('多空比加载失败：' + msg, 'err')
   }
@@ -234,6 +307,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  requestId++
+  overlayId++
   if (ro) ro.disconnect()
   ro = null
   if (resizeTimer) clearTimeout(resizeTimer)
@@ -323,6 +398,9 @@ onBeforeUnmount(() => {
           <span class="legend-item muted">{{ chartMeta }}</span>
         </div>
       </div>
+      <p v-if="updated" class="chart-range muted">图表 · {{ lastQuery?.instId }} · {{ lastQuery?.bar }} · {{ resultType }} · {{ timeRange(chartRows) }}</p>
+      <p v-if="chartInfo?.truncated" class="alert" role="status">图表达到 30,000 根上限，仅显示最近的数据，区间可能不完整。</p>
+      <MetricStrip v-if="metrics.length" :items="metrics" />
       <div class="chart-toolbar">
         <label class="chart-toggle">
           <input :checked="opts.close" type="checkbox" @change="onOptToggle('close', $event)">
@@ -360,10 +438,11 @@ onBeforeUnmount(() => {
 
     <div class="card">
       <div class="card-head"><h2>查询结果</h2><span class="muted">{{ summary }}</span></div>
+      <p v-if="updated" class="detail-range muted">明细 · {{ rows.length }} 条 · {{ timeRange(rows) }}</p>
       <div>
         <StateBlock v-if="tableState === 'loading'" kind="loading" text="查询中…" />
-        <StateBlock v-else-if="tableState === 'error'" kind="error" :text="tableError" />
-        <DataTable v-else-if="rows.length" :cols="KLINE_COLS" :rows="rows" />
+        <StateBlock v-else-if="tableState === 'error'" kind="error" :text="tableError" retry-text="重试" @retry="submit" />
+        <DataTable v-else-if="rows.length" :cols="resultType === 'MARK' ? markCols : KLINE_COLS" :rows="rows" />
         <StateBlock v-else kind="empty" :text="tableState === 'done' ? '暂无数据' : '尚未查询'" />
       </div>
     </div>

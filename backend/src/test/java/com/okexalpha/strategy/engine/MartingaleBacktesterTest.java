@@ -537,15 +537,15 @@ class MartingaleBacktesterTest {
     void botLadderTriggersAreFirstEntryBased() {
         StrategyParams p = params(StrategyParams.LONG, 100, 10, 5, 5, 1d, 50, 90, 24);
 
-        // 已成交 1 层（首层 100），下一层（第 2 层）＝ 100 ×(1−2×5%) = 90
+        // 已成交 1 层（首层 100），第一张安全单＝100 ×(1−1×5%) = 95
         assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.BOT_LADDER, 100, 95, 1))
-                .isCloseTo(90d, within(1e-9));
-        // 已成交 2 层，第 3 层 ＝ 100 ×(1−3×5%) = 85，而不是相对上一层 90 再降 5%（= 85.5）
+                .isCloseTo(95d, within(1e-9));
+        // 已成交 2 层，第二张安全单＝100 ×(1−2×5%) = 90，而不是相对上一层 90 再降 5%（= 85.5）
         assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.BOT_LADDER, 100, 90, 2))
-                .isCloseTo(85d, within(1e-9));
+                .isCloseTo(90d, within(1e-9));
         // 做空方向镜像
         assertThat(MartingaleBacktester.layerTriggerPrice(p, false, LayerStepMode.BOT_LADDER, 100, 105, 1))
-                .isCloseTo(110d, within(1e-9));
+                .isCloseTo(105d, within(1e-9));
 
         // 递推口径保持既有行为：只相对上一层成交价
         assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.RECURSIVE, 100, 95, 1))
@@ -557,32 +557,61 @@ class MartingaleBacktesterTest {
     @Test
     @DisplayName("BOT_LADDER 参与回放：同一根 bar 的加仓层数比递推少，证明触价口径真的生效")
     void botLadderChangesLayerCountInReplay() {
-        // 加仓间距 5%：等差阶梯 = 90 / 85 / 80；递推 = 95 / 90.25 / 85.74。
-        // 每根 bar 最多加一层，所以用「首层 100 之后的第一根 bar 只跌到 94」把两种口径分开：
-        // 等差首层触发价是 90（没到），递推首层触发价是 95（到了）。
+        // 加仓间距 5%：等差阶梯 = 95 / 90 / 85；递推 = 95 / 90.25 / 85.74。
+        // 每根 bar 最多加一层；第二根 bar 的低点 90.1 只触发递推的第二张安全单。
         // 杠杆 1x + 止损 100% 让止损价贴近 0，避免「同一根 bar 止损优先」遮住加仓。
         StrategyParams p = new StrategyParams(StrategyParams.LONG, 100, 1, 5, 5, 1d, 50, 100, 24,
                 0d, 0d, 0d, 0d, 10_000d);
         List<PriceBar> bars = List.of(
                 bar(0, 100, 100.1, 99.9, 100),
                 bar(1, 100, 100.1, 94, 94),
-                bar(2, 94, 94.1, 88, 88));
+                bar(2, 94, 94.1, 90.1, 90.1));
 
         EngineState ladder = MartingaleBacktester.run(bars, p,
                 EngineConfig.standard().withLayerStepMode(LayerStepMode.BOT_LADDER)).endState();
         EngineState recursive = MartingaleBacktester.run(bars, p, EngineConfig.standard()).endState();
 
-        // 等差：bar1 的 94 未到 90（不加），bar2 的 88 打到 90 → 2 层；
+        // 等差：bar1 打到 95、bar2 未到 90 → 2 层；
         // 递推：bar1 打到 95、bar2 打到 90.25 → 3 层
         assertThat(ladder.layers()).isEqualTo(2);
         assertThat(recursive.layers()).isEqualTo(3);
-        // 层数差异直接体现在占用名义上：每层 100U（margin 100 × 1x），等差 2 层 ≈ 200U、递推 3 层 ≈ 300U
         assertThat(ladder.costNotional()).isCloseTo(200d, within(5d));
         assertThat(recursive.costNotional()).isCloseTo(300d, within(5d));
         assertThat(ladder.firstEntryPx()).isEqualTo(100d);
         assertThat(recursive.firstEntryPx()).isEqualTo(100d);
         // 默认形态（EngineConfig.standard / 未传 bot）不受影响
         assertThat(EngineConfig.standard().layerStepMode()).isEqualTo(LayerStepMode.RECURSIVE);
+    }
+
+    @Test
+    @DisplayName("BOT_LADDER 支持 pxStepsMult：首层安全单从 1 倍 step 开始累计")
+    void botLadderSupportsSpacingMultiplier() {
+        StrategyParams p = params(StrategyParams.LONG, 100, 10, 5, 1, 1d, 50, 90, 24);
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.BOT_LADDER, 100, 100, 1, 2d))
+                .isCloseTo(99d, within(1e-9));
+        assertThat(MartingaleBacktester.layerTriggerPrice(p, true, LayerStepMode.BOT_LADDER, 100, 99, 2, 2d))
+                .isCloseTo(97d, within(1e-9));
+        EngineConfig config = EngineConfig.standard().withLayerStepMode(LayerStepMode.BOT_LADDER)
+                .withPxStepsMult(2d);
+        assertThat(config.pxStepsMult()).isEqualTo(2d);
+    }
+
+    @Test
+    @DisplayName("BOT_LADDER 回放读取 pxStepsMult：等距触发第二层，几何层距不触发")
+    void botLadderReplayUsesSpacingMultiplier() {
+        StrategyParams p = params(StrategyParams.LONG, 100, 10, 5, 1, 1d, 50, 90, 24);
+        List<PriceBar> bars = List.of(
+                bar(0, 100, 100.1, 99.9, 100),
+                bar(1, 100, 100.1, 98.5, 98.5),
+                bar(2, 98.5, 98.6, 97.9, 97.9));
+
+        EngineConfig equalSpacing = EngineConfig.standard().withLayerStepMode(LayerStepMode.BOT_LADDER)
+                .withPxStepsMult(1d);
+        EngineConfig geometricSpacing = EngineConfig.standard().withLayerStepMode(LayerStepMode.BOT_LADDER)
+                .withPxStepsMult(2d);
+
+        assertThat(MartingaleBacktester.run(bars, p, equalSpacing).endState().layers()).isEqualTo(3);
+        assertThat(MartingaleBacktester.run(bars, p, geometricSpacing).endState().layers()).isEqualTo(2);
     }
 
     @Test

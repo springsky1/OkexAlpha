@@ -1,7 +1,7 @@
 /* 实盘门禁页纯逻辑（1:1 对应 legacy app.js 5215-5625） */
 import { esc, fmtInt, fmtNum, fmtRatio, isNil } from '../../lib/format'
 import type { Col } from '../shadow/logic'
-import { levelBadge, metricFold, prettyJson, timeText } from '../shadow/logic'
+import { prettyJson, timeText } from '../shadow/logic'
 
 export const LIVE_POLL_MS = 10000
 export const LIVE_CONFIRM_TOKEN = 'CONFIRM-REAL-TRADING'
@@ -87,9 +87,13 @@ export function confirmBodyHtml(input: LiveOrderInput, allowed: boolean, mode: s
     (input.reduceOnly ? '是' : '否') + '</li>'
   html += '<li>confirm：<code>' + esc(input.confirm.trim() || '(空)') + '</code></li>'
   html += '</ul>'
-  html += allowed
-    ? '<p class="hint">门禁当前 liveAllowed=true，这次提交会真的发往交易所。</p>'
-    : '<p class="hint">当前 mode=<strong>' + esc(mode) + '</strong>、liveAllowed=false：后端会以 HTTP 422 拒绝并列出拦截原因，这是预期行为，不会真的下单。</p>'
+  if (!allowed) {
+    html += '<p class="hint">当前 mode=<strong>' + esc(mode) + '</strong>、liveAllowed=false。若门禁仍阻断，服务端将返回 HTTP 422。提交时以服务端重新评估为准。</p>'
+  } else if (mode === 'DEMO') {
+    html += '<p class="hint">当前为 DEMO 模拟盘，提交时服务端将重新检查门禁。</p>'
+  } else {
+    html += '<p class="hint">当前为 REAL 实盘，门禁复核通过后订单会真的发往交易所。</p>'
+  }
   return html
 }
 
@@ -118,7 +122,7 @@ export interface LiveGateModel {
 export function liveGateModel(gate: any): LiveGateModel {
   const g = gate || {}
   const mode = isNil(g.mode) ? '-' : String(g.mode)
-  const allowed = !!g.liveAllowed
+  const allowed = g.liveAllowed === true
   const isShadow = mode.toUpperCase() === 'SHADOW'
   const blockers = Array.isArray(g.blockers) ? g.blockers : []
   return {
@@ -134,13 +138,38 @@ export function liveGateModel(gate: any): LiveGateModel {
   }
 }
 
-export function liveChecksCols(): Col[] {
-  return [
-    { title: '检查项 id', render: (r: any) => '<span class="mono">' + esc(r.id) + '</span>' },
-    { title: 'level', render: (r: any) => levelBadge(r.level) },
-    { title: 'message', render: (r: any) => esc(isNil(r.message) ? '-' : r.message) },
-    { title: 'metric', render: (r: any) => metricFold(r.metric) }
-  ]
+const severity: Record<string, number> = { BLOCK: 0, WARN: 1, PASS: 2 }
+
+// 上限仅取同一次评估的配置，区分影子和实盘持仓。
+function checkValues(id: string, metric: any, caps: any) {
+  const usd = (v: unknown) => isNil(v) ? '未返回' : fmtNum(v) + ' USD'
+  const count = (v: unknown) => isNil(v) ? '未返回' : fmtInt(v)
+  const limitLabel = '已配置上限'
+  switch (id) {
+    case 'DAILY_NOTIONAL':
+      return { actual: usd(metric.usedTodayUsd ?? caps.usedTodayUsd), limit: usd(metric.dailyCapUsd ?? caps.maxDailyNotionalUsd), limitLabel }
+    case 'REAL_POSITION_LIMIT':
+      return { actual: count(metric.realPositions), limit: count(metric.maxPositions ?? caps.maxPositions), limitLabel }
+    case 'POSITION_LIMIT':
+      return { actual: count(metric.openPositions), limit: count(metric.maxShadowPositions ?? caps.maxShadowPositions), limitLabel }
+    case 'AVAILABLE_MARGIN':
+      return { actual: usd(metric.availableUsd), limit: usd(metric.requiredUsd), limitLabel: '所需保证金' }
+    case 'PORTFOLIO_MARGIN':
+      return { actual: usd(metric.usedMarginUsd), limit: usd(metric.gateUsd), limitLabel: '组合保证金门槛' }
+  }
+}
+
+export function liveChecks(gate: any) {
+  const rows: any[] = Array.isArray(gate?.checks) ? gate.checks : []
+  return rows.filter(Boolean).map(row => {
+    const level = String(row.level || '待核实').toUpperCase()
+    return {
+      id: row.id, level, message: row.message,
+      label: level === 'BLOCK' ? '阻断' : level === 'WARN' ? '警告' : level === 'PASS' ? '通过' : '',
+      values: checkValues(row.id, row.metric ?? {}, gate.caps ?? {}),
+      metric: row.metric ? prettyJson(row.metric) : ''
+    }
+  }).sort((a, b) => (severity[a.level] ?? 3) - (severity[b.level] ?? 3))
 }
 
 /* checks meta：PASS n · WARN n · BLOCK n（顺序按 PASS/WARN/BLOCK，其余附加） */
@@ -309,8 +338,8 @@ export interface ModeViewModel {
   override: string
   source: string
   hasOverride: boolean
-  enabled: boolean
-  realReady: boolean
+  enabled: boolean | null
+  realReady: boolean | null
   updated: string
   warning: string
 }
@@ -322,7 +351,7 @@ export function modeView(status: any): ModeViewModel {
   const effective = isNil(s.effective) ? (rawOverride || '—') : String(s.effective)
   const configured = isNil(s.configured) ? '—' : String(s.configured)
   const hasOverride = !!rawOverride
-  const enabled = s.tradingEnabled === undefined ? true : !!s.tradingEnabled
+  const enabled = typeof s.tradingEnabled === 'boolean' ? s.tradingEnabled : null
   const who = isNil(s.updatedBy) ? '' : String(s.updatedBy)
   const when = isNil(s.updatedAt) ? '' : String(s.updatedAt)
   const note = isNil(s.note) ? '' : String(s.note)
@@ -332,7 +361,7 @@ export function modeView(status: any): ModeViewModel {
   if (note) updated += (updated ? ' · ' : '') + note
   const warns: string[] = []
   if (hasOverride && rawOverride !== configured) warns.push('页面覆盖 ' + rawOverride + ' 与 yml 默认 ' + configured + ' 不同')
-  if (!enabled) warns.push('总开关 okx.strategy.trading.enabled=false：即使 mode=REAL，门禁仍 BLOCK、不会真正下单')
+  if (enabled === false) warns.push('总开关 okx.strategy.trading.enabled=false：即使 mode=REAL，门禁仍 BLOCK、不会真正下单')
   if (s.persistError) warns.push('持久化读取失败：' + String(s.persistError))
   return {
     effective,
@@ -341,7 +370,7 @@ export function modeView(status: any): ModeViewModel {
     source: String(s.source || '') === 'PAGE' ? '页面覆盖' : 'yml 默认',
     hasOverride,
     enabled,
-    realReady: !!s.realReady,
+    realReady: typeof s.realReady === 'boolean' ? s.realReady : null,
     updated,
     warning: warns.join('；')
   }

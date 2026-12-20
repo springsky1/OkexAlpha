@@ -1,10 +1,11 @@
 /* 回测页的会话状态与接口调度（等价 legacy 里除 DOM 渲染外的全部逻辑）：
    批次列表 / 批次详情 / 逐币明细缓存 / 冠军资金曲线与逐笔 / 提交 / 取消 / 提升。
    组件只读这个 reactive 对象，渲染与事件绑定都极薄，保证切换路由后状态可保持。 */
-import { computed, reactive, type ComputedRef } from 'vue'
+import { computed, effectScope, reactive, type ComputedRef } from 'vue'
+import { useSectionRead } from '../../composables/useSectionRead'
 import { ApiError, apiGet, apiPost } from '../../api/client'
 import { EP } from '../../api/endpoints'
-import { fmtInt } from '../../lib/format'
+import { fmtInt, fmtTime } from '../../lib/format'
 import { useUiStore } from '../../stores/ui'
 import {
   BT_COIN_LIMIT,
@@ -45,6 +46,8 @@ export interface BtSession {
     runsError: string
     runsTotal: number
     runsLoaded: boolean
+    runsUpdated: number
+    detailUpdated: number
     selectedId: number
     detail: BtRunDetailPayload | null
     detailLoading: boolean
@@ -72,6 +75,8 @@ export interface BtSession {
   loadRuns: (silent?: boolean) => Promise<void>
   loadDetail: (id: number, silent?: boolean) => Promise<void>
   openRun: (id: number) => Promise<void>
+  closeRun: () => void
+  stopReads: () => void
   toggleResult: (row: BtResult) => Promise<void>
   loadCoins: (aggId: number, force?: boolean) => Promise<BtResult[] | null>
   loadEquity: (resultId: number) => Promise<void>
@@ -95,12 +100,23 @@ export function newBtForm(): BtSubmitFormState {
 export function createBtSession(): BtSession {
   const ui = useUiStore()
 
+  // 会话跨路由复用，读请求按分区取消。离页时保留已展示的数据。
+  const reads = effectScope(true).run(() => ({
+    list: useSectionRead<BtRunsPayload>(),
+    detail: useSectionRead<BtRunDetailPayload>(),
+    equity: useSectionRead<BtEquityPoint[]>(),
+    trades: useSectionRead<BtTrade[]>()
+  }))!
+  const coinReads = new Map<number, ReturnType<typeof useSectionRead<BtResult[]>>>()
+
   const state = reactive({
     runs: [] as BtRun[],
     runsLoading: false,
     runsError: '',
     runsTotal: 0,
     runsLoaded: false,
+    runsUpdated: 0,
+    detailUpdated: 0,
     selectedId: 0,
     detail: null as BtRunDetailPayload | null,
     detailLoading: false,
@@ -124,6 +140,8 @@ export function createBtSession(): BtSession {
 
   /* 并发保护：详情/曲线的请求序号，只接受最后一次发起的响应 */
   let detailSeq = 0
+  let listSeq = 0
+  let viewId = 0
   let championSeq = 0
 
   const active = computed(function () {
@@ -133,6 +151,7 @@ export function createBtSession(): BtSession {
 
   const champAgg = computed(function (): BtResult | null {
     const d = state.detail
+    if (d?.best && d.best.id === state.champAggId) return d.best
     if (!d || !state.champAggId) return null
     const list = d.results || []
     for (let i = 0; i < list.length; i++) {
@@ -159,148 +178,143 @@ export function createBtSession(): BtSession {
   }
 
   async function loadRuns(silent?: boolean): Promise<void> {
-    if (!silent) {
-      state.runsLoading = true
-      state.runsError = ''
+    const seq = ++listSeq
+    if (!silent) state.runsLoading = true
+    const { list } = reads
+    const ok = await list.load('runs', signal => apiGet(EP.strategyBacktests, { limit: BT_LIST_LIMIT }, signal))
+    if (seq !== listSeq) return
+    state.runsLoading = false
+    if (!ok) {
+      state.runsError = '加载批次列表失败：' + list.error.value
+      if (!silent) ui.toast('加载回测批次失败：' + list.error.value, 'err')
+      return
     }
-    try {
-      const data = await apiGet<BtRunsPayload>(EP.strategyBacktests, { limit: BT_LIST_LIMIT })
-      const items = data && Array.isArray(data.items) ? data.items : []
-      state.runs = items
-      state.runsTotal = Number(data && data.total) || items.length
-      state.runsLoaded = true
-      state.runsError = ''
-    } catch (err) {
-      const msg = btErrText(err)
-      state.runsError = '加载批次列表失败：' + msg
-      ui.toast('加载回测批次失败：' + msg, 'err')
-    } finally {
-      state.runsLoading = false
-    }
+    const data = list.data.value
+    state.runs = Array.isArray(data?.items) ? data.items : []
+    state.runsTotal = Number(data?.total) || state.runs.length
+    state.runsLoaded = true
+    state.runsUpdated = list.updated.value
+    state.runsError = ''
   }
 
-  function resetChampion(): void {
-    state.champAggId = 0
-    state.champCoinId = 0
+  function clearSeries() {
+    ++championSeq
+    viewId = 0
+    reads.equity.clear()
+    reads.trades.clear()
     state.equity = []
-    state.equityError = ''
     state.trades = []
-    state.tradesError = ''
+    state.equityError = state.tradesError = ''
+    state.equityLoading = state.tradesLoading = false
+  }
+
+  function resetChampion() {
+    state.champAggId = state.champCoinId = 0
+    clearSeries()
+  }
+
+  function stopReads() {
+    ++listSeq
+    ++detailSeq
+    ++championSeq
+    for (const read of Object.values(reads)) read.clear()
+    for (const read of coinReads.values()) read.clear()
+    coinReads.clear()
+    state.coinsLoading = {}
+    state.runsLoading = state.detailLoading = state.equityLoading = state.tradesLoading = false
+  }
+
+  function closeRun() {
+    ++detailSeq
+    reads.detail.clear()
+    for (const read of coinReads.values()) read.clear()
+    coinReads.clear()
+    state.selectedId = state.detailUpdated = 0
+    state.detail = null
+    state.detailLoading = false
+    state.detailError = ''
+    state.expanded = {}
+    state.coins = {}
+    state.coinsLoading = {}
+    resetChampion()
   }
 
   async function loadDetail(id: number, silent?: boolean): Promise<void> {
-    if (!id) return
+    if (!id || id !== state.selectedId) return
     const seq = ++detailSeq
-    if (!silent) {
-      state.detailLoading = true
-      state.detailError = ''
+    if (!silent) state.detailLoading = true
+    const { detail } = reads
+    const ok = await detail.load(String(id), signal => apiGet(EP.strategyBacktest(String(id)), null, signal))
+    if (seq !== detailSeq) return
+    state.detailLoading = false
+    const data = detail.data.value
+    if (!ok || !data?.run) {
+      state.detailError = '加载失败：' + (detail.error.value || '缺少批次信息')
+      if (!silent) ui.toast(state.detailError, 'err')
+      return
     }
-    try {
-      const data = await apiGet<BtRunDetailPayload>(EP.strategyBacktest(String(id)))
-      if (seq !== detailSeq) return
-      const results = data && Array.isArray(data.results) ? data.results : []
-      const payload: BtRunDetailPayload = {
-        run: data ? (data.run || null) : null,
-        results: results,
-        resultTotal: Number(data && data.resultTotal) || results.length,
-        best: data ? (data.best || null) : null
-      }
-      state.detail = payload
-      state.detailError = ''
-      const nextBest = payload.best && payload.best.id ? Number(payload.best.id) : results.length ? Number(results[0].id) : 0
-      if (nextBest && nextBest !== state.champAggId) {
-        state.champAggId = nextBest
-        state.champCoinId = 0
-      }
-      if (state.champAggId) await loadChampion()
-      else resetChampion()
-    } catch (err) {
-      if (seq !== detailSeq) return
-      const msg = btErrText(err)
-      state.detailError = '加载失败：' + msg
-      state.detail = null
+    const results = Array.isArray(data.results) ? data.results : []
+    state.detail = { ...data, results, resultTotal: data.resultTotal ?? results.length }
+    state.detailUpdated = detail.updated.value
+    state.detailError = ''
+    const nextBest = Number(data.best?.id ?? results[0]?.id ?? 0)
+    if (!nextBest) return resetChampion()
+    if (state.champAggId !== nextBest && !results.some(row => row.id === state.champAggId)) {
       resetChampion()
-      ui.toast('加载批次详情失败：' + msg, 'err')
-    } finally {
-      if (seq === detailSeq) state.detailLoading = false
+      state.champAggId = nextBest
     }
+    await loadChampion()
   }
 
   async function openRun(id: number): Promise<void> {
-    const next = Number(id)
-    if (!next) return
-    if (next !== state.selectedId) {
-      state.expanded = {}
-      state.coins = {}
-      state.coinsLoading = {}
-      resetChampion()
-    }
-    state.selectedId = next
-    await loadDetail(next)
+    if (!id) return
+    if (id !== state.selectedId) closeRun()
+    state.selectedId = id
+    await loadDetail(id)
   }
 
-  async function loadCoins(aggId: number, force?: boolean): Promise<BtResult[] | null> {
-    const id = Number(aggId)
-    if (!id) return null
+  async function loadCoins(id: number, force?: boolean): Promise<BtResult[] | null> {
+    if (!id || !state.selectedId) return null
     if (!force && state.coins[id]) return state.coins[id]
-    state.coinsLoading = Object.assign({}, state.coinsLoading, { [id]: true })
-    try {
-      const rows = await apiGet<BtResult[]>(EP.strategyBacktestResults(String(state.selectedId), String(id)), {
-        limit: BT_COIN_LIMIT
-      })
-      const list = Array.isArray(rows) ? rows : []
-      state.coins[id] = list
-      return list
-    } finally {
-      const next = Object.assign({}, state.coinsLoading)
-      delete next[id]
-      state.coinsLoading = next
-    }
+    const section = coinReads.get(id) ?? effectScope(true).run(() => useSectionRead<BtResult[]>())!
+    coinReads.set(id, section)
+    state.coinsLoading[id] = true
+    const path = EP.strategyBacktestResults(String(state.selectedId), String(id))
+    const ok = await section.load(path, signal => apiGet(path, { limit: BT_COIN_LIMIT }, signal))
+    if (section !== coinReads.get(id)) return null
+    delete state.coinsLoading[id]
+    if (!ok) throw new Error(section.error.value)
+    const list = section.data.value
+    state.coins[id] = Array.isArray(list) ? list : []
+    return state.coins[id]
   }
 
-  async function loadEquity(resultId: number): Promise<void> {
-    const id = Number(resultId)
-    const runId = state.selectedId
-    if (!id || !runId) {
-      state.equity = []
-      return
-    }
+  function failure(msg: string, updated: number) {
+    return '加载失败：' + msg + (updated ? ' · 上次成功 ' + fmtTime(updated) : '')
+  }
+
+  async function loadEquity(id: number): Promise<void> {
+    const seq = championSeq
+    const { equity } = reads
+    const path = EP.strategyBacktestEquity(String(state.selectedId), String(id))
     state.equityLoading = true
-    state.equityError = ''
-    try {
-      const rows = await apiGet<BtEquityPoint[]>(EP.strategyBacktestEquity(String(runId), String(id)), {
-        limit: BT_EQUITY_LIMIT
-      })
-      state.equity = Array.isArray(rows) ? rows : []
-    } catch (err) {
-      state.equity = []
-      state.equityError = '加载失败：' + btErrText(err)
-    } finally {
-      state.equityLoading = false
-    }
+    const ok = await equity.load(path, signal => apiGet(path, { limit: BT_EQUITY_LIMIT }, signal))
+    if (seq !== championSeq) return
+    state.equityLoading = false
+    state.equityError = ok ? '' : failure(equity.error.value, equity.updated.value)
+    if (ok) state.equity = equity.data.value ?? []
   }
 
-  async function loadTrades(resultId: number): Promise<void> {
-    const id = Number(resultId)
-    const runId = state.selectedId
-    if (!runId) {
-      state.trades = []
-      return
-    }
+  async function loadTrades(id: number): Promise<void> {
+    const seq = championSeq
+    const { trades } = reads
+    const path = EP.strategyBacktestTrades(String(state.selectedId))
     state.tradesLoading = true
-    state.tradesError = ''
-    try {
-      const rows = await apiGet<BtTrade[]>(EP.strategyBacktestTrades(String(runId)), {
-        resultId: id || undefined,
-        limit: BT_TRADE_LIMIT
-      })
-      state.trades = Array.isArray(rows) ? rows : []
-    } catch (err) {
-      state.trades = []
-      state.tradesError = '加载失败：' + btErrText(err)
-    } finally {
-      state.tradesLoading = false
-    }
+    const ok = await trades.load(path + ':' + id, signal => apiGet(path, { resultId: id, limit: BT_TRADE_LIMIT }, signal))
+    if (seq !== championSeq) return
+    state.tradesLoading = false
+    state.tradesError = ok ? '' : failure(trades.error.value, trades.updated.value)
+    if (ok) state.trades = trades.data.value ?? []
   }
 
   async function loadChampion(): Promise<void> {
@@ -310,6 +324,9 @@ export function createBtSession(): BtSession {
       resetChampion()
       return
     }
+    const next = state.champCoinId || aggId
+    if (next !== viewId) clearSeries()
+    viewId = next
     const seq = ++championSeq
     try {
       await loadCoins(aggId)
@@ -317,7 +334,6 @@ export function createBtSession(): BtSession {
       ui.toast('加载冠军逐币明细失败：' + btErrText(err), 'err')
     }
     if (seq !== championSeq) return
-    const viewId = state.champCoinId || aggId
     await Promise.all([loadEquity(viewId), loadTrades(viewId)])
   }
 
@@ -348,6 +364,7 @@ export function createBtSession(): BtSession {
   }
 
   async function submit(form: BtSubmitFormState): Promise<number> {
+    if (state.submitBusy) return 0
     const built = btBuildPayload(form)
     if (!built.ok) {
       if (built.box) state.error = built.message
@@ -382,15 +399,18 @@ export function createBtSession(): BtSession {
 
   async function cancelRun(): Promise<void> {
     const id = state.selectedId
-    if (!id) return
+    if (!id || state.cancelBusy) return
+    state.cancelBusy = true
     const ok = await ui.confirmDialog(
       '取消回测批次',
       '<p>确认取消回测 <span class="mono">#' + id + '</span>？</p>' +
         '<p class="muted">已完成的中间结果会保留，未跑完的部分标记为已取消。</p>',
       '确认取消'
     )
-    if (!ok) return
-    state.cancelBusy = true
+    if (!ok || id !== state.selectedId) {
+      state.cancelBusy = false
+      return
+    }
     try {
       const data = await apiPost<{ runId: number; canceled: boolean; status: string }>(EP.strategyBacktestCancel(String(id)))
       const status = data && data.status ? data.status : ''
@@ -405,6 +425,7 @@ export function createBtSession(): BtSession {
   }
 
   async function promote(): Promise<void> {
+    if (state.promoteBusy) return
     const row = champAgg.value
     const runId = state.selectedId
     if (!runId) return
@@ -438,6 +459,8 @@ export function createBtSession(): BtSession {
     loadRuns,
     loadDetail,
     openRun,
+    closeRun,
+    stopReads,
     toggleResult,
     loadCoins,
     loadEquity,

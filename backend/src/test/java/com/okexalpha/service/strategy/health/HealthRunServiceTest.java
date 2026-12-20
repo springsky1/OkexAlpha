@@ -74,7 +74,7 @@ class HealthRunServiceTest {
 
     /** verdict 流水的一条（持久化断言只看这几个字段）。 */
     private record Saved(String kind, String id, String rule, String level, boolean blocking, String quality,
-            String message) {
+            String message, String metric) {
     }
 
     private ShadowRepository shadowRepository;
@@ -116,10 +116,12 @@ class HealthRunServiceTest {
         given(shadowRepository.apiOutcomeCountsByGroup(anyInt())).willReturn(new long[] {0L, 0L, 0L, 0L});
         given(shadowRepository.portfolioEquityStats(anyLong()))
                 .willReturn(new ShadowRepository.EquityStats(10_000d, 10_000d, 0d, nowMs()));
+        given(shadowRepository.accountEquityStats(anyLong()))
+                .willReturn(new ShadowRepository.EquityStats(10_000d, 10_000d, 0d, nowMs()));
         given(shadowRepository.latestPortfolio()).willReturn(portfolio(10_000d));
         given(shadowRepository.latestFundingRate(anyString())).willReturn(null);
         given(realAccountSource.funds())
-                .willReturn(new RealAccountSource.Funds(true, 10_000d, 9_000d, 0, nowMs(), "ok"));
+                .willReturn(new RealAccountSource.Funds(false, 0d, 0d, 0, nowMs(), "unavailable"));
         given(dcaBotService.liveBots()).willReturn(List.of());
         given(coinProfileService.latestAll(anyList())).willReturn(Map.of());
         given(coinProfileService.currentSpreadBps(anyString())).willReturn(null);
@@ -129,7 +131,7 @@ class HealthRunServiceTest {
         given(positionTierService.mmrFor(anyString(), anyDouble())).willReturn(OptionalDouble.empty());
         given(tradeClient.positions("SWAP")).willReturn(List.of());
         given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of());
-        given(martingaleBotService.subOrders(anyString())).willReturn(List.of());
+        given(martingaleBotService.currentCycleSubOrders(anyString())).willReturn(List.of());
         given(shadowEngine.strategyParams()).willReturn(Map.of());
         given(shadowEngine.lastPrice(anyString())).willReturn(0d);
         given(shadowEngine.defaultParams()).willReturn(null);
@@ -138,7 +140,8 @@ class HealthRunServiceTest {
                 any(), any(), any(), any(), anyString(), anyString(), anyString()))
                 .willAnswer(inv -> {
                     saved.add(new Saved(inv.getArgument(1), inv.getArgument(2), inv.getArgument(3),
-                            inv.getArgument(4), inv.getArgument(5), inv.getArgument(10), inv.getArgument(11)));
+                            inv.getArgument(4), inv.getArgument(5), inv.getArgument(10), inv.getArgument(11),
+                            inv.getArgument(12)));
                     return 1L;
                 });
 
@@ -170,7 +173,7 @@ class HealthRunServiceTest {
     // ------------------------------------------------------------------ 持续性确认（G3）
 
     @Test
-    @DisplayName("绝对底线触发的 CRITICAL 首轮也只能到 WATCH，不阻断下单")
+    @DisplayName("强平临近属于 immediate：首轮直接 CRITICAL 并阻断下单")
     void firstRoundCriticalIsCappedToWatch() {
         given(positionTierService.mmrFor(anyString(), anyDouble())).willReturn(OptionalDouble.of(0.005d));
         // 距强平 0.1%，远低于 2×mmr×lever = 10% 的绝对底线。
@@ -179,9 +182,9 @@ class HealthRunServiceTest {
         HealthRunService.RunResult result = service.run();
 
         Saved liq = ruleOf(HealthRules.POS_LIQ_PROXIMITY);
-        assertThat(liq.level()).isEqualTo(HealthLevel.WATCH);
-        assertThat(result.blocking()).isFalse();
-        assertThat(result.warnEffective()).isZero();
+        assertThat(liq.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(result.blocking()).isTrue();
+        assertThat(result.warnEffective()).isGreaterThanOrEqualTo(1);
         verify(stateRepository, atLeastOnce()).upsert(any());
     }
 
@@ -195,8 +198,8 @@ class HealthRunServiceTest {
 
         service.run();
 
-        // 维度闸把单维度 CRITICAL 降到 WARN，但确认轮数足够时不再往下降。
-        assertThat(ruleOf(HealthRules.POS_LIQ_PROXIMITY).level()).isEqualTo(HealthLevel.WARN);
+        // immediate 规则不受确认轮数约束，也不被单维度闸降级。
+        assertThat(ruleOf(HealthRules.POS_LIQ_PROXIMITY).level()).isEqualTo(HealthLevel.CRITICAL);
     }
 
     // ------------------------------------------------------------------ 例外通道（M1）
@@ -230,7 +233,7 @@ class HealthRunServiceTest {
     // ------------------------------------------------------------------ 维度闸（G6）
 
     @Test
-    @DisplayName("单维度回撤 CRITICAL 被降为 WARN 并留下降级证据")
+    @DisplayName("账户回撤属于硬事实：直接 CRITICAL、不被单维度闸降级，但只提示不阻断下单")
     void singleDimensionDrawdownIsDowngraded() {
         given(realAccountSource.funds())
                 .willReturn(new RealAccountSource.Funds(true, 8_000d, 7_000d, 0, nowMs(), "ok"));
@@ -244,11 +247,47 @@ class HealthRunServiceTest {
         service.run();
 
         Saved drawdown = ruleOf(HealthRules.ACCOUNT_DRAWDOWN);
-        assertThat(drawdown.level()).isEqualTo(HealthLevel.WARN);
+        assertThat(drawdown.level()).isEqualTo(HealthLevel.CRITICAL);
         assertThat(drawdown.blocking()).isFalse();
         verify(verdictRepository, atLeastOnce()).insert(any(), eq(HealthObjectKind.PORTFOLIO), eq("ACCOUNT"),
-                eq(HealthRules.ACCOUNT_DRAWDOWN), eq(HealthLevel.WARN), eq(false), any(), any(), any(), any(),
+                eq(HealthRules.ACCOUNT_DRAWDOWN), eq(HealthLevel.CRITICAL), eq(false), any(), any(), any(), any(),
                 anyString(), anyString(), anyString());
+        verify(shadowRepository).recordAccountEquity(anyLong(), eq(8_000d), eq(7_000d), eq(0));
+    }
+
+    @Test
+    @DisplayName("实盘回撤只比实盘自己的峰值，不拿影子账本 5700 的峰值压 823 的实盘权益")
+    void drawdownUsesRealEquitySeriesNotShadowPeak() {
+        given(realAccountSource.funds())
+                .willReturn(new RealAccountSource.Funds(true, 823d, 500d, 32, nowMs(), "ok"));
+        given(shadowRepository.portfolioEquityStats(anyLong()))
+                .willReturn(new ShadowRepository.EquityStats(724d, 5_700d, -12d, nowMs()));
+        given(shadowRepository.accountEquityStats(anyLong()))
+                .willReturn(new ShadowRepository.EquityStats(823d, 823d, 0d, nowMs()));
+
+        HealthRunService.RunResult result = service.run();
+
+        Saved drawdown = ruleOf(HealthRules.ACCOUNT_DRAWDOWN);
+        assertThat(drawdown.level()).isEqualTo(HealthLevel.OK);
+        assertThat(drawdown.message()).contains("实盘账户权益").doesNotContain("5700");
+        verify(shadowRepository).recordAccountEquity(anyLong(), eq(823d), eq(500d), eq(32));
+        assertThat(result.blocking()).isFalse();
+    }
+
+    @Test
+    @DisplayName("实盘回撤 15% 以上只报 CRITICAL 告警，不再阻断下单")
+    void realDrawdownCriticalDoesNotBlock() {
+        given(realAccountSource.funds())
+                .willReturn(new RealAccountSource.Funds(true, 8_000d, 7_000d, 0, nowMs(), "ok"));
+        given(shadowRepository.accountEquityStats(anyLong()))
+                .willReturn(new ShadowRepository.EquityStats(8_000d, 10_000d, 0d, nowMs()));
+
+        HealthRunService.RunResult result = service.run();
+
+        Saved drawdown = ruleOf(HealthRules.ACCOUNT_DRAWDOWN);
+        assertThat(drawdown.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(drawdown.blocking()).isFalse();
+        assertThat(result.blocking()).isFalse();
     }
 
     // ------------------------------------------------------------------ 可信度传递
@@ -341,6 +380,78 @@ class HealthRunServiceTest {
 
 
     // ------------------------------------------------------------ 锚点价兜底
+
+    @Test
+    @DisplayName("真实账户可用时利用率用真实权益与真实已用保证金，不读影子账本占用")
+    void realBasisUtilizationUsesRealEquityAndUsedMargin() {
+        given(realAccountSource.funds())
+                .willReturn(new RealAccountSource.Funds(true, 10_000d, 7_000d, 0, nowMs(), "ok"));
+        given(shadowRepository.totalOpenMargin()).willReturn(9_000d);
+
+        service.run();
+
+        Saved util = ruleOf(HealthRules.UTILIZATION);
+        assertThat(metricNumber(util, "utilizationPct")).isBetween(29.9d, 30.1d);
+        assertThat(util.message()).contains("30.0%").doesNotContain("90");
+        verify(shadowRepository, never()).totalOpenMargin();
+    }
+
+    @Test
+    @DisplayName("真实账户可用时组合敞口与币种体检只覆盖真实仓，影子模拟仓不参与")
+    void realBasisExposureExcludesShadowPositionsAndCoins() throws Exception {
+        given(realAccountSource.funds())
+                .willReturn(new RealAccountSource.Funds(true, 10_000d, 9_000d, 1, nowMs(), "ok"));
+        given(shadowRepository.openPositions()).willReturn(List.of(
+                positionOn("CAP-USDT-SWAP", 100d, 100d, 99.9d, 10d, 5_000d, 500d)));
+        given(tradeClient.positions("SWAP")).willReturn(List.of(
+                exchangePositionOn("ANTHROPIC-USDT-SWAP", 100d, 70d, 3d, 1_000d)));
+
+        service.run();
+
+        assertThat(saved).noneMatch(s -> "CAP-USDT-SWAP".equals(s.id()));
+        List<Saved> exposures = rulesOf(HealthRules.COIN_EXPOSURE);
+        assertThat(exposures).extracting(Saved::id).containsExactly("ANTHROPIC-USDT-SWAP");
+        assertThat(metricNumber(exposures.get(0), "totalNotionalUsd")).isBetween(999d, 1_001d);
+        Saved cluster = ruleOf(HealthRules.CLUSTER_EXPOSURE);
+        assertThat(cluster.metric()).doesNotContain("CAP-USDT-SWAP");
+        assertThat(metricNumber(cluster, "notionalUsd")).isBetween(999d, 1_001d);
+    }
+
+    @Test
+    @DisplayName("同一币上真实仓与影子仓并存时，真实基准只按真实仓判定，不被影子强平风险污染")
+    void realBasisCoinHealthIgnoresShadowPositionOnSameInst() throws Exception {
+        given(realAccountSource.funds())
+                .willReturn(new RealAccountSource.Funds(true, 10_000d, 9_000d, 1, nowMs(), "ok"));
+        given(positionTierService.mmrFor(anyString(), anyDouble())).willReturn(OptionalDouble.of(0.005d));
+        given(shadowRepository.openPositions()).willReturn(List.of(position(100d, 100d, 99.9d, 10d, 1_000d, 100d)));
+        given(tradeClient.positions("SWAP")).willReturn(List.of(exchangePosition(100d, 50d, 3d, 300d)));
+
+        service.run();
+
+        Saved liq = ruleOf(HealthRules.POS_LIQ_PROXIMITY);
+        assertThat(liq.level()).isNotEqualTo(HealthLevel.CRITICAL);
+        assertThat(liq.metric()).doesNotContain("coinPositions");
+        assertThat(ruleOf(HealthRules.POS_PRICE_STALE).metric()).doesNotContain("coinPositions");
+    }
+
+    @Test
+    @DisplayName("真实账户不可用时回退影子账本，且权益、占用、敞口、回撤全部保持影子口径")
+    void shadowBasisFallbackStaysConsistent() throws Exception {
+        given(realAccountSource.funds())
+                .willReturn(new RealAccountSource.Funds(false, 0d, 0d, 0, nowMs(), "unavailable"));
+        given(shadowRepository.totalOpenMargin()).willReturn(2_000d);
+        given(shadowRepository.openPositions()).willReturn(List.of(position(100d, 100d, 90d, 3d, 500d, 166d)));
+        given(tradeClient.positions("SWAP")).willReturn(List.of(exchangePosition(100d, 50d, 3d, 5_000d)));
+
+        service.run();
+
+        assertThat(metricNumber(ruleOf(HealthRules.UTILIZATION), "utilizationPct")).isBetween(19.9d, 20.1d);
+        Saved exposure = ruleOf(HealthRules.COIN_EXPOSURE);
+        assertThat(exposure.id()).isEqualTo(INST);
+        assertThat(metricNumber(exposure, "totalNotionalUsd")).isBetween(499d, 501d);
+        assertThat(metricString(ruleOf(HealthRules.ACCOUNT_DRAWDOWN), "basis")).isEqualTo("SHADOW");
+        assertThat(ruleOf(HealthRules.POS_PRICE_STALE).metric()).doesNotContain("coinPositions");
+    }
 
     @Test
     @DisplayName("机器人挂在既无持仓也无影子价的币上时，用最新收盘价补锚点，不让整组规则失明")
@@ -453,7 +564,12 @@ class HealthRunServiceTest {
 
     private static ShadowPositionRow position(Double markPx, double entryPx, double liqPx, double leverage,
             double notionalUsd, double marginUsd) {
-        return new ShadowPositionRow(1L, null, INST, StrategyParams.LONG, 1d, entryPx, markPx, notionalUsd, 0d,
+        return positionOn(INST, markPx, entryPx, liqPx, leverage, notionalUsd, marginUsd);
+    }
+
+    private static ShadowPositionRow positionOn(String instId, Double markPx, double entryPx, double liqPx,
+            double leverage, double notionalUsd, double marginUsd) {
+        return new ShadowPositionRow(1L, null, instId, StrategyParams.LONG, 1d, entryPx, markPx, notionalUsd, 0d,
                 leverage, liqPx, marginUsd, "OPEN", at(nowMs() - 3_600_000L), at(nowMs()), null);
     }
 
@@ -473,7 +589,12 @@ class HealthRunServiceTest {
 
     private static JsonNode exchangePosition(double avgPx, double liqPx, double leverage, double notionalUsd)
             throws Exception {
-        return MAPPER.readTree("{\"instId\":\"" + INST + "\",\"pos\":\"1\",\"posSide\":\"long\","
+        return exchangePositionOn(INST, avgPx, liqPx, leverage, notionalUsd);
+    }
+
+    private static JsonNode exchangePositionOn(String instId, double avgPx, double liqPx, double leverage,
+            double notionalUsd) throws Exception {
+        return MAPPER.readTree("{\"instId\":\"" + instId + "\",\"pos\":\"1\",\"posSide\":\"long\","
                 + "\"avgPx\":\"" + avgPx + "\",\"markPx\":\"100\",\"liqPx\":\"" + liqPx + "\","
                 + "\"notionalUsd\":\"" + notionalUsd + "\",\"lever\":\"" + leverage + "\"}");
     }
@@ -503,5 +624,25 @@ class HealthRunServiceTest {
     private Saved ruleOf(String ruleId) {
         return saved.stream().filter(row -> ruleId.equals(row.rule())).findFirst()
                 .orElseThrow(() -> new AssertionError("没有落库的判定：" + ruleId));
+    }
+
+    private List<Saved> rulesOf(String ruleId) {
+        return saved.stream().filter(row -> ruleId.equals(row.rule())).toList();
+    }
+
+    private static double metricNumber(Saved row, String field) {
+        try {
+            return MAPPER.readTree(row.metric()).path(field).asDouble();
+        } catch (Exception ex) {
+            throw new AssertionError("无法解析 metric." + field + "：" + row.metric(), ex);
+        }
+    }
+
+    private static String metricString(Saved row, String field) {
+        try {
+            return MAPPER.readTree(row.metric()).path(field).asText();
+        } catch (Exception ex) {
+            throw new AssertionError("无法解析 metric." + field + "：" + row.metric(), ex);
+        }
     }
 }

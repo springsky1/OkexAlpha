@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /* 结果排行 + 逐币明细：等价 legacy renderBtResults / renderBtCoinsInner（app.js 3842-3914） */
 import { fmtInt, fmtNum, isNil } from '../../lib/format'
-import { btPctCell, btVerdictBadge, type BtResult } from './btLogic'
+import { computed, ref } from 'vue'
+import { btOosRate, btRate, btWinRate, btPctCell, btVerdictBadge, type BtResult } from './btLogic'
 
-defineProps<{
+const props = defineProps<{
   rows: BtResult[]
   total: number
   active: boolean
@@ -14,17 +15,36 @@ defineProps<{
 }>()
 const emit = defineEmits<{ toggle: [row: BtResult]; pick: [aggId: number, coinId: number] }>()
 
-function winRateText(v: unknown): string {
-  return isNil(v) ? '-' : Number(v).toFixed(2) + '%'
+type SortKey = 'netPnlPct' | 'maxDrawdownPct'
+const by = ref<SortKey>()
+const asc = ref(true)
+function sort(key: SortKey) {
+  asc.value = by.value === key ? !asc.value : key === 'maxDrawdownPct'
+  by.value = key
 }
+function direction(key: SortKey) {
+  return by.value !== key ? 'none' : asc.value ? 'ascending' : 'descending'
+}
+function arrow(key: SortKey) {
+  return by.value !== key ? '↕' : asc.value ? '↑' : '↓'
+}
+const ranked = computed(() => {
+  const key = by.value
+  if (!key) return props.rows
+  return [...props.rows].sort((a, b) => {
+    const left = a[key], right = b[key]
+    if (left == null || right == null) return Number(left == null) - Number(right == null)
+    return asc.value ? left - right : right - left
+  })
+})
 
 function summaryText(shown: number, total: number): string {
-  return shown ? '展示前 ' + shown + ' 个 / 共 ' + fmtInt(total) + ' 个参数组合 · 点击行展开逐币明细' : ''
+  return shown ? '只比较已加载 ' + shown + ' 组 / 共 ' + fmtInt(total) + ' 组 · 排名沿用原结果' : ''
 }
 </script>
 
 <template>
-  <div class="card">
+  <div class="card" role="region" aria-label="候选参数">
     <div class="card-head">
       <h2>结果排行</h2>
       <span class="muted">{{ summaryText(rows.length, total) }}</span>
@@ -36,10 +56,14 @@ function summaryText(shown: number, total: number): string {
       <table class="table-jobs">
         <thead>
           <tr>
-            <th class="num">rank</th>
-            <th>paramKey</th>
-            <th class="num">净收益率</th>
-            <th class="num">最大回撤</th>
+            <th class="num">原排名</th>
+            <th>候选参数</th>
+            <th class="num" :aria-sort="direction('netPnlPct')">
+              <button type="button" class="btn btn-xs" @click="sort('netPnlPct')">净收益率 {{ arrow('netPnlPct') }}</button>
+            </th>
+            <th class="num" :aria-sort="direction('maxDrawdownPct')">
+              <button type="button" class="btn btn-xs" @click="sort('maxDrawdownPct')">最大回撤 {{ arrow('maxDrawdownPct') }}</button>
+            </th>
             <th class="num">Sharpe</th>
             <th class="num">胜率</th>
             <th class="num">交易数</th>
@@ -49,16 +73,16 @@ function summaryText(shown: number, total: number): string {
           </tr>
         </thead>
         <tbody>
-          <template v-for="r in rows" :key="r.id">
+          <template v-for="r in ranked" :key="r.id">
             <tr :class="champAggId === r.id ? 'is-selected' : ''" @click="emit('toggle', r)">
               <td class="num">{{ isNil(r.rank) ? '-' : r.rank }}</td>
               <td class="mono">{{ isNil(r.paramKey) ? '-' : r.paramKey }}</td>
               <td class="num" v-html="btPctCell(r.netPnlPct)"></td>
-              <td class="num">{{ fmtNum(r.maxDrawdownPct) }}%</td>
+              <td class="num">{{ btRate(r.maxDrawdownPct) }}</td>
               <td class="num">{{ fmtNum(r.sharpe) }}</td>
-              <td class="num">{{ winRateText(r.winRate) }}</td>
+              <td class="num">{{ btWinRate(r) }}</td>
               <td class="num">{{ fmtInt(r.tradeCount) }}</td>
-              <td class="num" v-html="btPctCell(r.oosNetPnlPct)"></td>
+              <td class="num">{{ btOosRate(r) }}</td>
               <td v-html="btVerdictBadge(r.verdict)"></td>
               <td>
                 <div class="row-actions">
@@ -92,7 +116,7 @@ function summaryText(shown: number, total: number): string {
                       <tr v-for="c in coins[r.id]" :key="c.id" :class="champCoinId === c.id ? 'is-selected' : ''">
                         <td class="mono">{{ c.instId }}</td>
                         <td class="num">{{ fmtInt(c.tradeCount) }}</td>
-                        <td class="num">{{ winRateText(c.winRate) }}</td>
+                        <td class="num">{{ btWinRate(c) }}</td>
                         <td class="num" v-html="btPctCell(c.netPnlPct)"></td>
                         <td class="num">{{ fmtNum(c.maxDrawdownPct) }}%</td>
                         <td class="num">{{ fmtNum(c.sharpe) }}</td>

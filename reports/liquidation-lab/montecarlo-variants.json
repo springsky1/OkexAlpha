@@ -1,0 +1,143 @@
+{
+ "generatedAt": "2026-12-05T02:25:28.974Z",
+ "rvP": {
+  "p75": 0.09110204834065135,
+  "p90": 0.14527992481089091,
+  "p95": 0.19000041102981818
+ },
+ "fP99": 791948,
+ "RUNS": 900,
+ "MIN": 2880,
+ "out": {
+  "G0 无门控": {
+   "single": {
+    "meanPnl": -0.75,
+    "medianPnl": -0.44,
+    "p05": -3.26,
+    "lossProb": 0.782,
+    "avgRounds": 0.79,
+    "tpRate": 0.79,
+    "stopRate": 0,
+    "blockedPct": 0,
+    "peakDDP95": 4.8
+   },
+   "martingale": {
+    "meanPnl": -2.42,
+    "medianPnl": -0.49,
+    "p05": -10.08,
+    "lossProb": 0.634,
+    "avgRounds": 2.05,
+    "tpRate": 1.8,
+    "stopRate": 0.25,
+    "blockedPct": 0,
+    "peakDDP95": 13,
+    "ruinProb": 0,
+    "avgMaxLayer": 2.14
+   }
+  },
+  "G1 RV1h>=P75": {
+   "single": {
+    "meanPnl": -0.55,
+    "medianPnl": -0.31,
+    "p05": -2.83,
+    "lossProb": 0.676,
+    "avgRounds": 0.82,
+    "tpRate": 0.82,
+    "stopRate": 0,
+    "blockedPct": 18,
+    "peakDDP95": 4.3
+   },
+   "martingale": {
+    "meanPnl": -1.8,
+    "medianPnl": -0.08,
+    "p05": -9.65,
+    "lossProb": 0.563,
+    "avgRounds": 1.99,
+    "tpRate": 1.79,
+    "stopRate": 0.2,
+    "blockedPct": 18.3,
+    "peakDDP95": 13.1,
+    "ruinProb": 0,
+    "avgMaxLayer": 1.98
+   }
+  },
+  "G1b RV1h>=P90": {
+   "single": {
+    "meanPnl": -0.36,
+    "medianPnl": -0.14,
+    "p05": -2.1,
+    "lossProb": 0.576,
+    "avgRounds": 0.78,
+    "tpRate": 0.78,
+    "stopRate": 0,
+    "blockedPct": 42.1,
+    "peakDDP95": 3.4
+   },
+   "martingale": {
+    "meanPnl": -0.73,
+    "medianPnl": 0.06,
+    "p05": -9.53,
+    "lossProb": 0.39,
+    "avgRounds": 1.78,
+    "tpRate": 1.64,
+    "stopRate": 0.13,
+    "blockedPct": 44.9,
+    "peakDDP95": 12.3,
+    "ruinProb": 0,
+    "avgMaxLayer": 1.87
+   }
+  },
+  "G1c RV1h>=P95": {
+   "single": {
+    "meanPnl": -0.14,
+    "medianPnl": 0,
+    "p05": -1.93,
+    "lossProb": 0.228,
+    "avgRounds": 0.56,
+    "tpRate": 0.56,
+    "stopRate": 0,
+    "blockedPct": 81.6,
+    "peakDDP95": 3.3
+   },
+   "martingale": {
+    "meanPnl": -0.52,
+    "medianPnl": 0,
+    "p05": -6.1,
+    "lossProb": 0.181,
+    "avgRounds": 1.25,
+    "tpRate": 1.16,
+    "stopRate": 0.09,
+    "blockedPct": 82.4,
+    "peakDDP95": 12,
+    "ruinProb": 0,
+    "avgMaxLayer": 1.05
+   }
+  },
+  "G2 强平代理>=P99": {
+   "single": {
+    "meanPnl": -0.42,
+    "medianPnl": -0.05,
+    "p05": -2.32,
+    "lossProb": 0.542,
+    "avgRounds": 0.68,
+    "tpRate": 0.68,
+    "stopRate": 0,
+    "blockedPct": 44.9,
+    "peakDDP95": 3.3
+   },
+   "martingale": {
+    "meanPnl": -1.2,
+    "medianPnl": 0,
+    "p05": -9.38,
+    "lossProb": 0.478,
+    "avgRounds": 1.46,
+    "tpRate": 1.33,
+    "stopRate": 0.12,
+    "blockedPct": 46.2,
+    "peakDDP95": 12,
+    "ruinProb": 0,
+    "avgMaxLayer": 1.88
+   }
+  }
+ }
+}

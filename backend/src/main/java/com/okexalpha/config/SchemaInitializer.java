@@ -36,7 +36,8 @@ public class SchemaInitializer implements ApplicationRunner {
             "okx_schema_migration",
             // 策略相关（阶段 C）
             "okx_min_order", "okx_strategy", "okx_backtest_run", "okx_backtest_result", "okx_backtest_trade",
-            "okx_backtest_equity", "okx_shadow_order", "okx_shadow_position", "okx_health_check",
+            "okx_backtest_equity", "okx_shadow_order", "okx_shadow_position", "okx_shadow_account",
+            "okx_shadow_cash_ledger", "okx_health_check",
             "okx_portfolio_snapshot", "okx_credential_vault",
             // 订单中心本地镜像（平台真实订单 / 已平仓仓位 / 逐笔成交）
             "okx_exchange_order", "okx_exchange_position", "okx_exchange_fill",
@@ -45,7 +46,7 @@ public class SchemaInitializer implements ApplicationRunner {
             // 健康度处置动作流水（G4 动作后冷却），见 021 迁移
             "okx_health_action_log",
             // 订单页「运行中订单」的权益曲线采样，见 022 迁移
-            "okx_running_equity",
+            "okx_running_equity", "okx_account_equity_snapshot",
             // 筛选开单（快照 / 明细 / 入场信号），见 023 迁移
             "okx_screen_snapshot", "okx_screen_row", "okx_entry_signal");
 

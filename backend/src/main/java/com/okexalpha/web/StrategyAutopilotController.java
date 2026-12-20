@@ -54,7 +54,7 @@ public class StrategyAutopilotController {
         AutopilotService.ConfigUpdate update = new AutopilotService.ConfigUpdate(request.enabled(),
                 request.intervalDays(), request.runAt(), request.bar(), request.coinLimit(), request.combos(),
                 request.autoPromote(), autoShadow, autoReal, request.maxRealOrders(), request.preset(),
-                request.actor());
+                request.actor(), request.paramRanges());
         return ApiResponse.ok(service.updateConfig(update));
     }
 

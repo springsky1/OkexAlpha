@@ -14,6 +14,8 @@ import org.springframework.transaction.annotation.Transactional;
 import com.okexalpha.domain.HealthCheckRow;
 import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.domain.PortfolioSnapshotRow;
+import com.okexalpha.domain.ShadowAccountRow;
+import com.okexalpha.domain.ShadowCashLedgerRow;
 import com.okexalpha.domain.ShadowOrderRow;
 import com.okexalpha.domain.ShadowPositionRow;
 
@@ -60,17 +62,29 @@ public class ShadowRepository {
             rs.getString("status"),
             rs.getObject("opened_at", OffsetDateTime.class),
             rs.getObject("updated_at", OffsetDateTime.class),
-            rs.getObject("closed_at", OffsetDateTime.class));
+            rs.getObject("closed_at", OffsetDateTime.class),
+            rs.getString("owner_key"),
+            rs.getObject("exit_px", Double.class),
+            rs.getObject("realized_pnl_usd", Double.class),
+            rs.getObject("gross_pnl_usd", Double.class),
+            rs.getObject("fee_usd", Double.class),
+            rs.getObject("funding_usd", Double.class),
+            rs.getString("close_reason"),
+            rs.getObject("layers_count", Integer.class),
+            rs.getObject("reentry_blocked_until", OffsetDateTime.class));
 
     private static final String POSITION_COLUMNS = """
             SELECT id, strategy_id, inst_id, side, sz, entry_px, mark_px, notional_usd, unrealized_pnl, leverage,
-                   liq_px, margin_usd, status, opened_at, updated_at, closed_at
+                   liq_px, margin_usd, status, opened_at, updated_at, closed_at,
+                   owner_key, exit_px, realized_pnl_usd, gross_pnl_usd, fee_usd, funding_usd,
+                   close_reason, layers_count, reentry_blocked_until
             FROM okx_shadow_position
             """;
 
     private static final String ORDER_COLUMNS = """
             SELECT id, strategy_id, inst_id, side, ord_type, sz, px, notional_usd, status, reason, signal_ts_ms,
-                   decided_at
+                   decided_at, trade_id, action, source, fee_usd, funding_usd, gross_pnl_usd, realized_pnl_usd,
+                   client_order_id
             FROM okx_shadow_order
             """;
 
@@ -86,7 +100,15 @@ public class ShadowRepository {
             rs.getString("status"),
             rs.getString("reason"),
             rs.getObject("signal_ts_ms", Long.class),
-            rs.getObject("decided_at", OffsetDateTime.class));
+            rs.getObject("decided_at", OffsetDateTime.class),
+            rs.getObject("trade_id", Long.class),
+            rs.getString("action"),
+            rs.getString("source"),
+            rs.getObject("fee_usd", Double.class),
+            rs.getObject("funding_usd", Double.class),
+            rs.getObject("gross_pnl_usd", Double.class),
+            rs.getObject("realized_pnl_usd", Double.class),
+            rs.getString("client_order_id"));
 
     private static final RowMapper<HealthCheckRow> HEALTH_MAPPER = (ResultSet rs, int rowNum) -> new HealthCheckRow(
             rs.getLong("id"),
@@ -107,7 +129,21 @@ public class ShadowRepository {
             rs.getObject("gross_notional_usd", Double.class),
             rs.getObject("net_notional_usd", Double.class),
             rs.getObject("unrealized_pnl_usd", Double.class),
-            rs.getObject("created_at", OffsetDateTime.class));
+            rs.getObject("created_at", OffsetDateTime.class),
+            rs.getObject("initial_capital_usd", Double.class),
+            rs.getObject("cash_usd", Double.class),
+            rs.getObject("margin_used_usd", Double.class),
+            rs.getObject("realized_pnl_usd", Double.class),
+            rs.getObject("fees_usd", Double.class),
+            rs.getObject("funding_usd", Double.class),
+            rs.getObject("open_entry_fee_usd", Double.class));
+
+    private static final String PORTFOLIO_COLUMNS = """
+            SELECT id, ts_ms, equity_usd, available_usd, position_count, gross_notional_usd, net_notional_usd,
+                   unrealized_pnl_usd, created_at, initial_capital_usd, cash_usd, margin_used_usd,
+                   realized_pnl_usd, fees_usd, funding_usd, open_entry_fee_usd
+            FROM okx_portfolio_snapshot
+            """;
 
     // ---------------------------------------------------------------- 策略
 
@@ -199,7 +235,7 @@ public class ShadowRepository {
             return 0d;
         }
         Double sum = jdbcTemplate.queryForObject("""
-                SELECT COALESCE(sum(unrealized_pnl), 0) FROM okx_shadow_position
+                SELECT COALESCE(sum(realized_pnl_usd), 0) FROM okx_shadow_position
                 WHERE strategy_id = ? AND inst_id = ? AND status = 'CLOSED'
                 """, Double.class, strategyId, instId);
         return sum == null ? 0d : sum;
@@ -220,7 +256,7 @@ public class ShadowRepository {
 
     public PnlSummary pnlSummary() {
         return jdbcTemplate.queryForObject("""
-                SELECT coalesce(sum(unrealized_pnl) FILTER (WHERE status = 'CLOSED'), 0) AS realized,
+                SELECT coalesce(sum(realized_pnl_usd) FILTER (WHERE status = 'CLOSED'), 0) AS realized,
                        coalesce(sum(unrealized_pnl) FILTER (WHERE status = 'OPEN'), 0) AS unrealized,
                        count(*) FILTER (WHERE status = 'CLOSED') AS closed_cnt
                 FROM okx_shadow_position
@@ -244,14 +280,24 @@ public class ShadowRepository {
     public long insertPosition(Long strategyId, String instId, String side, double sz, double entryPx, double markPx,
             double notionalUsd, double unrealizedPnl, double leverage, double liqPx, double marginUsd,
             String paramFingerprint) {
+        return insertPosition(strategyId, instId, side, sz, entryPx, markPx, notionalUsd, unrealizedPnl, leverage,
+                liqPx, marginUsd, paramFingerprint,
+                strategyId == null ? "manual" : "strategy:" + strategyId, 0d);
+    }
+
+    /** 带 owner_key 与开仓手续费的持仓插入（新账本用）。 */
+    public long insertPosition(Long strategyId, String instId, String side, double sz, double entryPx, double markPx,
+            double notionalUsd, double unrealizedPnl, double leverage, double liqPx, double marginUsd,
+            String paramFingerprint, String ownerKey, double feeUsd) {
         Long id = jdbcTemplate.queryForObject("""
                 INSERT INTO okx_shadow_position (
                     strategy_id, inst_id, side, sz, entry_px, mark_px, notional_usd, unrealized_pnl, leverage,
-                    liq_px, margin_usd, param_fingerprint, status, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', now(), now())
+                    liq_px, margin_usd, param_fingerprint, owner_key, fee_usd, funding_usd, realized_pnl_usd,
+                    gross_pnl_usd, layers_count, status, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 1, 'OPEN', now(), now())
                 RETURNING id
                 """, Long.class, strategyId, instId, side, sz, entryPx, markPx, notionalUsd, unrealizedPnl,
-                leverage, liqPx, marginUsd, paramFingerprint);
+                leverage, liqPx, marginUsd, paramFingerprint, ownerKey, feeUsd);
         if (id == null) {
             throw new IllegalStateException("insert okx_shadow_position returned no id");
         }
@@ -297,29 +343,81 @@ public class ShadowRepository {
                 """, markPx, unrealizedPnl, id);
     }
 
+    /** 加仓后更新持仓并累计手续费/层数。 */
+    public void updatePositionAfterLayer(long id, double sz, double entryPx, double markPx, double unrealizedPnl,
+            double notionalUsd, double marginUsd, double liqPx, int layersCount, double feeUsd) {
+        jdbcTemplate.update("""
+                UPDATE okx_shadow_position
+                SET sz = ?, entry_px = ?, mark_px = ?, unrealized_pnl = ?, notional_usd = ?, margin_usd = ?,
+                    liq_px = ?, layers_count = ?, fee_usd = ?, updated_at = now()
+                WHERE id = ?
+                """, sz, entryPx, markPx, unrealizedPnl, notionalUsd, marginUsd, liqPx, layersCount, feeUsd, id);
+    }
+
+    /** 平仓写回交易回合的全部结算字段（已实现盈亏、毛盈亏、手续费、资金费、平仓原因、冷却截止）。 */
+    public void closePositionFull(long id, double exitPx, double markPx, double grossPnlUsd, double feeUsd,
+            double fundingUsd, double realizedPnlUsd, String closeReason, OffsetDateTime reentryBlockedUntil) {
+        jdbcTemplate.update("""
+                UPDATE okx_shadow_position
+                SET exit_px = ?, mark_px = ?, unrealized_pnl = 0, gross_pnl_usd = ?, fee_usd = ?, funding_usd = ?,
+                    realized_pnl_usd = ?, close_reason = ?, reentry_blocked_until = ?, status = 'CLOSED',
+                    closed_at = now(), updated_at = now()
+                WHERE id = ?
+                """, exitPx, markPx, grossPnlUsd, feeUsd, fundingUsd, realizedPnlUsd, closeReason,
+                reentryBlockedUntil, id);
+    }
+
+    public void updatePositionFee(long id, double feeUsd) {
+        jdbcTemplate.update("UPDATE okx_shadow_position SET fee_usd = ?, updated_at = now() WHERE id = ?", feeUsd, id);
+    }
+
+    public void updatePositionLayers(long id, int layersCount) {
+        jdbcTemplate.update("UPDATE okx_shadow_position SET layers_count = ?, updated_at = now() WHERE id = ?",
+                layersCount, id);
+    }
+
     // ---------------------------------------------------------------- 订单
 
     public long insertOrder(Long strategyId, String instId, String side, String ordType, double sz, double px,
             double notionalUsd, String status, String reason, Long signalTsMs) {
+        boolean liveAudit = reason != null && reason.startsWith("LIVE_ORDER");
+        return insertOrderFull(strategyId, instId, side, ordType, sz, px, notionalUsd, status, reason, signalTsMs,
+                null, actionOf(reason), liveAudit ? "LIVE_AUDIT" : "SHADOW", null, null, null, null, null);
+    }
+
+    /** 动作/成交订单完整插入（新账本用）。 */
+    public long insertOrderFull(Long strategyId, String instId, String side, String ordType, double sz, double px,
+            double notionalUsd, String status, String reason, Long signalTsMs, Long tradeId, String action,
+            String source, Double feeUsd, Double fundingUsd, Double grossPnlUsd, Double realizedPnlUsd,
+            String clientOrderId) {
         Long id = jdbcTemplate.queryForObject("""
                 INSERT INTO okx_shadow_order (
                     strategy_id, inst_id, side, ord_type, sz, px, notional_usd, status, reason, signal_ts_ms,
-                    decided_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+                    decided_at, trade_id, action, source, fee_usd, funding_usd, gross_pnl_usd, realized_pnl_usd,
+                    client_order_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now(), ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
-                """, Long.class, strategyId, instId, side, ordType, sz, px, notionalUsd, status, reason, signalTsMs);
+                """, Long.class, strategyId, instId, side, ordType, sz, px, notionalUsd, status, reason, signalTsMs,
+                tradeId, action, source, feeUsd, fundingUsd, grossPnlUsd, realizedPnlUsd, clientOrderId);
         if (id == null) {
             throw new IllegalStateException("insert okx_shadow_order returned no id");
         }
         return id;
     }
 
+    public static String actionOf(String reason) {
+        if (reason == null) return "OTHER";
+        if (reason.startsWith("LIVE_ORDER")) return "LIVE_ORDER";
+        return switch (reason) {
+            case "OPEN", "COPY_OPEN" -> "OPEN";
+            case "LAYER" -> "ADD";
+            case "TP", "SL", "LIQUIDATION", "TIMEOUT", "MANUAL_CLOSE", "CLOSE_ALL" -> "CLOSE";
+            default -> "OTHER";
+        };
+    }
+
     public List<ShadowOrderRow> orders(String status, String instId, int limit, int offset) {
-        StringBuilder sql = new StringBuilder("""
-                SELECT id, strategy_id, inst_id, side, ord_type, sz, px, notional_usd, status, reason, signal_ts_ms,
-                       decided_at
-                FROM okx_shadow_order WHERE 1 = 1
-                """);
+        StringBuilder sql = new StringBuilder(ORDER_COLUMNS + " WHERE 1 = 1");
         List<Object> args = new java.util.ArrayList<>();
         if (status != null && !status.isBlank()) {
             sql.append(" AND status = ?");
@@ -411,31 +509,40 @@ public class ShadowRepository {
 
     public void insertPortfolio(long tsMs, double equityUsd, double availableUsd, int positionCount,
             double grossNotionalUsd, double netNotionalUsd, double unrealizedPnlUsd, String detailJson) {
+        insertPortfolioFull(tsMs, equityUsd, availableUsd, positionCount, grossNotionalUsd, netNotionalUsd,
+                unrealizedPnlUsd, detailJson, null, null, null, null, null, null, null);
+    }
+
+    public void insertPortfolioFull(long tsMs, double equityUsd, double availableUsd, int positionCount,
+            double grossNotionalUsd, double netNotionalUsd, double unrealizedPnlUsd, String detailJson,
+            Double initialCapitalUsd, Double cashUsd, Double marginUsedUsd, Double realizedPnlUsd, Double feesUsd,
+            Double fundingUsd, Double openEntryFeeUsd) {
         jdbcTemplate.update("""
                 INSERT INTO okx_portfolio_snapshot (
                     ts_ms, equity_usd, available_usd, position_count, gross_notional_usd, net_notional_usd,
-                    unrealized_pnl_usd, detail
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                    unrealized_pnl_usd, detail, initial_capital_usd, cash_usd, margin_used_usd, realized_pnl_usd,
+                    fees_usd, funding_usd, open_entry_fee_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (ts_ms) DO NOTHING
                 """, tsMs, equityUsd, availableUsd, positionCount, grossNotionalUsd, netNotionalUsd,
-                unrealizedPnlUsd, detailJson);
+                unrealizedPnlUsd, detailJson, initialCapitalUsd, cashUsd, marginUsedUsd, realizedPnlUsd, feesUsd,
+                fundingUsd, openEntryFeeUsd);
     }
 
     public List<PortfolioSnapshotRow> portfolio(int limit, int offset) {
-        return jdbcTemplate.query("""
-                SELECT id, ts_ms, equity_usd, available_usd, position_count, gross_notional_usd, net_notional_usd,
-                       unrealized_pnl_usd, created_at
-                FROM okx_portfolio_snapshot ORDER BY ts_ms DESC LIMIT ? OFFSET ?
-                """, PORTFOLIO_MAPPER, limit, offset);
+        return jdbcTemplate.query(PORTFOLIO_COLUMNS + " ORDER BY ts_ms DESC LIMIT ? OFFSET ?",
+                PORTFOLIO_MAPPER, limit, offset);
     }
 
     public PortfolioSnapshotRow latestPortfolio() {
-        List<PortfolioSnapshotRow> rows = jdbcTemplate.query("""
-                SELECT id, ts_ms, equity_usd, available_usd, position_count, gross_notional_usd, net_notional_usd,
-                       unrealized_pnl_usd, created_at
-                FROM okx_portfolio_snapshot ORDER BY ts_ms DESC LIMIT 1
-                """, PORTFOLIO_MAPPER);
+        List<PortfolioSnapshotRow> rows = jdbcTemplate.query(
+                PORTFOLIO_COLUMNS + " ORDER BY ts_ms DESC LIMIT 1", PORTFOLIO_MAPPER);
         return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    public List<PortfolioSnapshotRow> portfolioRange(long fromMs, long toMs) {
+        return jdbcTemplate.query(PORTFOLIO_COLUMNS
+                + " WHERE ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC", PORTFOLIO_MAPPER, fromMs, toMs);
     }
 
     // ---------------------------------------------------------------- 健康度
@@ -595,6 +702,35 @@ public class ShadowRepository {
             return new EquityStats(rs.getDouble("latest_equity"), rs.getDouble("peak"),
                     rs.getDouble("latest_upnl"), rs.getLong("latest_ts"));
         }, since, since, since, since);
+    }
+
+    /** 记录一条实盘账户权益快照（回撤判据专用；与影子账本的 okx_portfolio_snapshot 分开存放）。 */
+    public void recordAccountEquity(long tsMs, double equityUsd, double availableUsd, int positionCount) {
+        jdbcTemplate.update("""
+                INSERT INTO okx_account_equity_snapshot (ts_ms, equity_usd, available_usd, position_count)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (ts_ms) DO UPDATE SET equity_usd = EXCLUDED.equity_usd,
+                    available_usd = EXCLUDED.available_usd, position_count = EXCLUDED.position_count
+                """, tsMs, equityUsd, availableUsd, positionCount);
+    }
+
+    /** 实盘账户权益的 30 天统计：峰值与最新值来自同一张实盘快照表，不混入影子账本。 */
+    public EquityStats accountEquityStats(long nowMs) {
+        long since = nowMs - 30L * 24L * 3600_000L;
+        return jdbcTemplate.query("""
+                SELECT coalesce(max(equity_usd), 0) AS peak,
+                       coalesce(max(equity_usd) FILTER (WHERE ts_ms = (SELECT max(ts_ms) FROM okx_account_equity_snapshot
+                                                                      WHERE ts_ms >= ?)), 0) AS latest_equity,
+                       coalesce(max(ts_ms) FILTER (WHERE ts_ms = (SELECT max(ts_ms) FROM okx_account_equity_snapshot
+                                                                  WHERE ts_ms >= ?)), 0) AS latest_ts
+                FROM okx_account_equity_snapshot WHERE ts_ms >= ?
+                """, rs -> {
+            if (!rs.next()) {
+                return EquityStats.empty();
+            }
+            return new EquityStats(rs.getDouble("latest_equity"), rs.getDouble("peak"), 0d,
+                    rs.getLong("latest_ts"));
+        }, since, since, since);
     }
 
     public long countRunningBackfills() {
@@ -763,12 +899,266 @@ public class ShadowRepository {
     @Transactional
     public Map<String, Long> clearLedger() {
         Map<String, Long> removed = new java.util.LinkedHashMap<>();
+        removed.put("cashLedger", (long) jdbcTemplate.update("DELETE FROM okx_shadow_cash_ledger"));
         removed.put("orders", (long) jdbcTemplate.update(
                 "DELETE FROM okx_shadow_order WHERE reason IS NULL OR reason NOT LIKE 'LIVE_ORDER%'"));
         removed.put("positions", (long) jdbcTemplate.update("DELETE FROM okx_shadow_position"));
         removed.put("healthChecks", (long) jdbcTemplate.update("DELETE FROM okx_health_check"));
         removed.put("portfolioSnapshots", (long) jdbcTemplate.update("DELETE FROM okx_portfolio_snapshot"));
+        int updated = jdbcTemplate.update("""
+                UPDATE okx_shadow_account
+                SET epoch = epoch + 1, initial_capital_usd = 1000, cash_usd = 1000, realized_pnl_usd = 0,
+                    fees_usd = 0, funding_usd = 0, started_at = now(), updated_at = now()
+                WHERE id = 1
+                """);
+        if (updated == 0) {
+            jdbcTemplate.update("""
+                    INSERT INTO okx_shadow_account (id, epoch, initial_capital_usd, cash_usd, realized_pnl_usd,
+                        fees_usd, funding_usd, started_at, updated_at)
+                    VALUES (1, 1, 1000, 1000, 0, 0, 0, now(), now())
+                    """);
+        }
         removed.put("realOrdersKept", realOrderCount());
         return removed;
+    }
+
+    // ---------------------------------------------------------------- 单账户账本 v2
+
+    private static final RowMapper<ShadowAccountRow> ACCOUNT_MAPPER = (ResultSet rs, int rowNum) ->
+            new ShadowAccountRow(
+                    rs.getInt("id"),
+                    rs.getLong("epoch"),
+                    rs.getDouble("initial_capital_usd"),
+                    rs.getDouble("cash_usd"),
+                    rs.getDouble("realized_pnl_usd"),
+                    rs.getDouble("fees_usd"),
+                    rs.getDouble("funding_usd"),
+                    rs.getObject("started_at", OffsetDateTime.class),
+                    rs.getObject("updated_at", OffsetDateTime.class));
+
+    private static final RowMapper<ShadowCashLedgerRow> CASH_MAPPER = (ResultSet rs, int rowNum) ->
+            new ShadowCashLedgerRow(
+                    rs.getLong("id"),
+                    rs.getLong("ts_ms"),
+                    rs.getString("entry_type"),
+                    rs.getDouble("amount_usd"),
+                    rs.getDouble("balance_after_usd"),
+                    rs.getObject("trade_id", Long.class),
+                    rs.getObject("order_id", Long.class),
+                    rs.getString("note"),
+                    rs.getObject("created_at", OffsetDateTime.class));
+
+    public ShadowAccountRow findAccount() {
+        List<ShadowAccountRow> rows = jdbcTemplate.query(
+                "SELECT * FROM okx_shadow_account WHERE id = 1", ACCOUNT_MAPPER);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** 事务内锁定账户行，所有现金/保证金/已实现变动都经这一行串行化。 */
+    public ShadowAccountRow lockAccount() {
+        List<ShadowAccountRow> rows = jdbcTemplate.query(
+                "SELECT * FROM okx_shadow_account WHERE id = 1 FOR UPDATE", ACCOUNT_MAPPER);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    public void insertAccount(double initialCapitalUsd, long tsMs) {
+        jdbcTemplate.update("""
+                INSERT INTO okx_shadow_account (id, epoch, initial_capital_usd, cash_usd, realized_pnl_usd,
+                    fees_usd, funding_usd, started_at, updated_at)
+                VALUES (1, 0, ?, ?, 0, 0, 0, now(), now())
+                ON CONFLICT (id) DO NOTHING
+                """, initialCapitalUsd, initialCapitalUsd);
+    }
+
+    public void updateAccount(double cashUsd, double realizedPnlUsd, double feesUsd, double fundingUsd) {
+        jdbcTemplate.update("""
+                UPDATE okx_shadow_account
+                SET cash_usd = ?, realized_pnl_usd = ?, fees_usd = ?, funding_usd = ?, updated_at = now()
+                WHERE id = 1
+                """, cashUsd, realizedPnlUsd, feesUsd, fundingUsd);
+    }
+
+    public long insertCashLedger(long tsMs, String entryType, double amountUsd, double balanceAfterUsd,
+            Long tradeId, Long orderId, String note) {
+        Long id = jdbcTemplate.queryForObject("""
+                INSERT INTO okx_shadow_cash_ledger (ts_ms, entry_type, amount_usd, balance_after_usd, trade_id,
+                    order_id, note)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
+                """, Long.class, tsMs, entryType, amountUsd, balanceAfterUsd, tradeId, orderId, note);
+        if (id == null) {
+            throw new IllegalStateException("insert okx_shadow_cash_ledger returned no id");
+        }
+        return id;
+    }
+
+    public List<ShadowCashLedgerRow> cashLedger(String entryType, Long tradeId, int limit, int offset) {
+        StringBuilder sql = new StringBuilder("SELECT * FROM okx_shadow_cash_ledger WHERE 1 = 1");
+        List<Object> args = new java.util.ArrayList<>();
+        if (entryType != null && !entryType.isBlank()) {
+            sql.append(" AND entry_type = ?");
+            args.add(entryType.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (tradeId != null) {
+            sql.append(" AND trade_id = ?");
+            args.add(tradeId);
+        }
+        sql.append(" ORDER BY ts_ms DESC, id DESC LIMIT ? OFFSET ?");
+        args.add(limit);
+        args.add(offset);
+        return jdbcTemplate.query(sql.toString(), CASH_MAPPER, args.toArray());
+    }
+
+    public long countCashLedger(String entryType, Long tradeId) {
+        StringBuilder sql = new StringBuilder("SELECT count(*) FROM okx_shadow_cash_ledger WHERE 1 = 1");
+        List<Object> args = new java.util.ArrayList<>();
+        if (entryType != null && !entryType.isBlank()) {
+            sql.append(" AND entry_type = ?");
+            args.add(entryType.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (tradeId != null) {
+            sql.append(" AND trade_id = ?");
+            args.add(tradeId);
+        }
+        Long n = jdbcTemplate.queryForObject(sql.toString(), Long.class, args.toArray());
+        return n == null ? 0L : n;
+    }
+
+    public ShadowOrderRow findOrderByClientId(String clientOrderId) {
+        if (clientOrderId == null || clientOrderId.isBlank()) return null;
+        List<ShadowOrderRow> rows = jdbcTemplate.query(
+                ORDER_COLUMNS + " WHERE client_order_id = ?", ORDER_MAPPER, clientOrderId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** 订单明细（服务端筛选 + 分页）；source 为空表示全部，executions 传 SHADOW_ONLY 排除真实审计。 */
+    public List<ShadowOrderRow> orderHistory(String status, String instId, String source, String action,
+            String keyword, int limit, int offset) {
+        List<Object> args = new java.util.ArrayList<>();
+        String where = orderWhere(status, instId, source, action, keyword, args);
+        args.add(limit);
+        args.add(offset);
+        return jdbcTemplate.query(ORDER_COLUMNS + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                ORDER_MAPPER, args.toArray());
+    }
+
+    public long countOrderHistory(String status, String instId, String source, String action, String keyword) {
+        List<Object> args = new java.util.ArrayList<>();
+        String where = orderWhere(status, instId, source, action, keyword, args);
+        Long n = jdbcTemplate.queryForObject("SELECT count(*) FROM okx_shadow_order" + where, Long.class,
+                args.toArray());
+        return n == null ? 0L : n;
+    }
+
+    private String orderWhere(String status, String instId, String source, String action, String keyword,
+            List<Object> args) {
+        StringBuilder w = new StringBuilder(" WHERE 1 = 1");
+        if (status != null && !status.isBlank()) {
+            w.append(" AND status = ?");
+            args.add(status.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (instId != null && !instId.isBlank()) {
+            w.append(" AND upper(inst_id) LIKE ?");
+            args.add("%" + instId.trim().toUpperCase(java.util.Locale.ROOT) + "%");
+        }
+        if ("SHADOW_ONLY".equalsIgnoreCase(source)) {
+            w.append(" AND COALESCE(source, 'SHADOW') <> 'LIVE_AUDIT'");
+        } else if (source != null && !source.isBlank()) {
+            w.append(" AND source = ?");
+            args.add(source.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (action != null && !action.isBlank()) {
+            w.append(" AND action = ?");
+            args.add(action.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (keyword != null && !keyword.isBlank()) {
+            w.append(" AND (upper(inst_id) LIKE ? OR upper(COALESCE(reason, '')) LIKE ? OR upper(COALESCE(action, '')) LIKE ?)");
+            String k = "%" + keyword.trim().toUpperCase(java.util.Locale.ROOT) + "%";
+            args.add(k);
+            args.add(k);
+            args.add(k);
+        }
+        return w.toString();
+    }
+
+    public List<ShadowPositionRow> positionHistory(String status, String instId, String side, String ownerKey,
+            String keyword, int limit, int offset) {
+        List<Object> args = new java.util.ArrayList<>();
+        String where = positionWhere(status, instId, side, ownerKey, keyword, args);
+        args.add(limit);
+        args.add(offset);
+        return jdbcTemplate.query(POSITION_COLUMNS + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                POSITION_MAPPER, args.toArray());
+    }
+
+    public long countPositionHistory(String status, String instId, String side, String ownerKey, String keyword) {
+        List<Object> args = new java.util.ArrayList<>();
+        String where = positionWhere(status, instId, side, ownerKey, keyword, args);
+        Long n = jdbcTemplate.queryForObject("SELECT count(*) FROM okx_shadow_position" + where, Long.class,
+                args.toArray());
+        return n == null ? 0L : n;
+    }
+
+    public OffsetDateTime reentryBlockedUntil(String instId) {
+        return jdbcTemplate.queryForObject("""
+                SELECT max(reentry_blocked_until) FROM okx_shadow_position
+                WHERE inst_id = ? AND status = 'CLOSED'
+                """, OffsetDateTime.class, instId);
+    }
+
+    public int clearReentryBlocks(String instId) {
+        if (instId == null || instId.isBlank()) {
+            return jdbcTemplate.update("""
+                    UPDATE okx_shadow_position SET reentry_blocked_until = NULL
+                    WHERE reentry_blocked_until IS NOT NULL AND reentry_blocked_until > now()
+                    """);
+        }
+        return jdbcTemplate.update("""
+                UPDATE okx_shadow_position SET reentry_blocked_until = NULL
+                WHERE inst_id = ? AND reentry_blocked_until IS NOT NULL AND reentry_blocked_until > now()
+                """, instId);
+    }
+
+    /** 当前仍在冷却期内的合约（每个合约只返回最晚到期时间），用于页面展示恢复入口。 */
+    public List<Map<String, Object>> activeReentryBlocks() {
+        return jdbcTemplate.query("""
+                SELECT inst_id, max(reentry_blocked_until) AS until_ts FROM okx_shadow_position
+                WHERE reentry_blocked_until > now()
+                GROUP BY inst_id ORDER BY inst_id
+                """, (rs, rowNum) -> {
+            Map<String, Object> item = new java.util.LinkedHashMap<>();
+            item.put("instId", rs.getString("inst_id"));
+            item.put("reentryBlockedUntil", rs.getObject("until_ts", OffsetDateTime.class));
+            return item;
+        });
+    }
+
+    private String positionWhere(String status, String instId, String side, String ownerKey, String keyword,
+            List<Object> args) {
+        StringBuilder w = new StringBuilder(" WHERE 1 = 1");
+        if (status != null && !status.isBlank()) {
+            w.append(" AND status = ?");
+            args.add(status.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (instId != null && !instId.isBlank()) {
+            w.append(" AND upper(inst_id) LIKE ?");
+            args.add("%" + instId.trim().toUpperCase(java.util.Locale.ROOT) + "%");
+        }
+        if (side != null && !side.isBlank()) {
+            w.append(" AND side = ?");
+            args.add(side.trim().toLowerCase(java.util.Locale.ROOT));
+        }
+        if (ownerKey != null && !ownerKey.isBlank()) {
+            w.append(" AND owner_key = ?");
+            args.add(ownerKey.trim());
+        }
+        if (keyword != null && !keyword.isBlank()) {
+            w.append(" AND (upper(inst_id) LIKE ? OR upper(COALESCE(close_reason, '')) LIKE ? OR COALESCE(owner_key, '') LIKE ?)");
+            String k = "%" + keyword.trim().toUpperCase(java.util.Locale.ROOT) + "%";
+            args.add(k);
+            args.add(k);
+            args.add("%" + keyword.trim() + "%");
+        }
+        return w.toString();
     }
 }

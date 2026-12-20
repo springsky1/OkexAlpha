@@ -6,6 +6,8 @@ import {
   btChampionMeta,
   btCanPromote,
   btMetrics,
+  btOosRate,
+  btWinRate,
   btParseJson,
   btPctCell,
   btSame,
@@ -53,7 +55,7 @@ const showInSample = computed(() => {
 })
 const outOfSample = computed((): BtMetricsSample | null => {
   const m = metrics.value
-  return m && m.outOfSample ? m.outOfSample : null
+  return m?.oosCoins !== 0 ? m?.outOfSample ?? null : null
 })
 const score = computed(() => (metrics.value ? metrics.value.score : undefined))
 
@@ -64,9 +66,6 @@ const params = computed(() => {
 
 const promoteDisabled = computed(() => props.promoteBusy || !btCanPromote(props.agg))
 
-function winRateText(v: unknown): string {
-  return isNil(v) ? '-' : Number(v).toFixed(2) + '%'
-}
 
 function pickCoin(coinId: number) {
   emit('pick', aggId.value, coinId)
@@ -91,9 +90,9 @@ function pickCoin(coinId: number) {
         <div class="kv"><span class="kv-key">净收益率</span><span class="kv-val" v-html="btPctCell(agg.netPnlPct)"></span></div>
         <div class="kv"><span class="kv-key">最大回撤</span><span class="kv-val">{{ fmtNum(agg.maxDrawdownPct) }}%</span></div>
         <div class="kv"><span class="kv-key">Sharpe</span><span class="kv-val">{{ fmtNum(agg.sharpe) }}</span></div>
-        <div class="kv"><span class="kv-key">胜率</span><span class="kv-val">{{ winRateText(agg.winRate) }}</span></div>
+        <div class="kv"><span class="kv-key">胜率</span><span class="kv-val">{{ btWinRate(agg) }}</span></div>
         <div class="kv"><span class="kv-key">交易数</span><span class="kv-val">{{ fmtInt(agg.tradeCount) }}</span></div>
-        <div class="kv"><span class="kv-key">样本外收益</span><span class="kv-val" v-html="btPctCell(agg.oosNetPnlPct)"></span></div>
+        <div class="kv"><span class="kv-key">样本外收益</span><span class="kv-val">{{ btOosRate(agg) }}</span></div>
         <div class="kv"><span class="kv-key">覆盖币数</span><span class="kv-val">{{ fmtInt(agg.coinCount) }}</span></div>
         <div class="kv"><span class="kv-key">强平次数</span><span class="kv-val">{{ fmtInt(agg.liquidationCount) }}</span></div>
       </div>
@@ -120,7 +119,7 @@ function pickCoin(coinId: number) {
         <div class="kv"><span class="kv-key">币净收益率</span><span class="kv-val" v-html="btPctCell(coin.netPnlPct)"></span></div>
         <div class="kv"><span class="kv-key">币最大回撤</span><span class="kv-val">{{ fmtNum(coin.maxDrawdownPct) }}%</span></div>
         <div class="kv"><span class="kv-key">币 Sharpe</span><span class="kv-val">{{ fmtNum(coin.sharpe) }}</span></div>
-        <div class="kv"><span class="kv-key">币胜率</span><span class="kv-val">{{ winRateText(coin.winRate) }}</span></div>
+        <div class="kv"><span class="kv-key">币胜率</span><span class="kv-val">{{ btWinRate(coin) }}</span></div>
         <div class="kv"><span class="kv-key">币交易数</span><span class="kv-val">{{ fmtInt(coin.tradeCount) }}</span></div>
       </div>
       <p v-else class="hint u-mt-5">

@@ -1,0 +1,1044 @@
+{
+ "generatedAt": "2026-12-05T03:54:52.407Z",
+ "eq": 100,
+ "fee": 0.0005,
+ "horizonMin": 120,
+ "maxRounds": 8,
+ "configs": [
+  {
+   "id": "G-A",
+   "capPct": 30,
+   "L": 3,
+   "step": 3,
+   "scale": 1.4,
+   "tp": 1.5,
+   "lev": 5,
+   "stopPct": 12
+  },
+  {
+   "id": "G-B",
+   "capPct": 30,
+   "L": 3,
+   "step": 2,
+   "scale": 1.4,
+   "tp": 1.5,
+   "lev": 5,
+   "stopPct": 12
+  },
+  {
+   "id": "G-C",
+   "capPct": 30,
+   "L": 3,
+   "step": 3,
+   "scale": 1.4,
+   "tp": 1,
+   "lev": 5,
+   "stopPct": 12
+  },
+  {
+   "id": "G-D",
+   "capPct": 45,
+   "L": 3,
+   "step": 3,
+   "scale": 1.4,
+   "tp": 1.5,
+   "lev": 5,
+   "stopPct": 12
+  },
+  {
+   "id": "G-E",
+   "capPct": 30,
+   "L": 6,
+   "step": 2,
+   "scale": 1.4,
+   "tp": 1.5,
+   "lev": 5,
+   "stopPct": 12
+  }
+ ],
+ "coins": {
+  "BTC": {
+   "bars": 43200,
+   "range": [
+    "2026-11-05T02:19:00.000Z",
+    "2026-12-05T02:18:00.000Z"
+   ],
+   "lastPx": 44349.5,
+   "absThrPct": 0.4962,
+   "volRatioThr": 13.15,
+   "rv": {
+    "p50": 0.0609,
+    "p90": 0.1441,
+    "p95": 0.1884,
+    "p99": 0.3263
+   },
+   "events": 62,
+   "groups": {
+    "event": 62,
+    "rvHigh": 1797,
+    "rvLow": 21430,
+    "any": 42879
+   },
+   "byConfig": [
+    {
+     "id": "G-A",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 443.495,
+      "minNotional": 4.43495,
+      "n1Ideal": 17.201834862385322,
+      "lots": [
+       0.03,
+       0.05,
+       0.06
+      ],
+      "notionals": [
+       13.3049,
+       22.1748,
+       26.6097
+      ],
+      "margin": 24.83576,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 62.09,
+      "effScale": [
+       1.67,
+       1.2
+      ],
+      "quantErrPct": -22.65
+     },
+     "groups": {
+      "event": {
+       "n": 62,
+       "mean": 0.1108,
+       "median": -0.0353,
+       "p05": -0.0936,
+       "p95": 0.7978,
+       "min": -0.3311,
+       "max": 2.7356,
+       "sd": 0.4671,
+       "ci95": [
+        -0.0055,
+        0.2271
+       ],
+       "lossProb": 0.7903,
+       "stopRate": 0,
+       "avgRounds": 1.71,
+       "avgMaxLayer": 1.387,
+       "peakMarginMax": 24.84,
+       "fullFillRate": 0.0968,
+       "avgFullFillMin": 16.5
+      },
+      "rvHigh": {
+       "n": 800,
+       "mean": -0.041,
+       "median": -0.0384,
+       "p05": -0.3101,
+       "p95": 0.1514,
+       "min": -0.5612,
+       "max": 0.9316,
+       "sd": 0.1457,
+       "ci95": [
+        -0.0511,
+        -0.0309
+       ],
+       "lossProb": 0.9063,
+       "stopRate": 0,
+       "avgRounds": 1.124,
+       "avgMaxLayer": 1.291,
+       "peakMarginMax": 15.08,
+       "fullFillRate": 0.0125,
+       "avgFullFillMin": 99.2
+      },
+      "rvLow": {
+       "n": 800,
+       "mean": -0.027,
+       "median": -0.0266,
+       "p05": -0.0403,
+       "p95": -0.0266,
+       "min": -0.4539,
+       "max": 0.5108,
+       "sd": 0.0396,
+       "ci95": [
+        -0.0297,
+        -0.0242
+       ],
+       "lossProb": 0.9862,
+       "stopRate": 0,
+       "avgRounds": 0.126,
+       "avgMaxLayer": 1.028,
+       "peakMarginMax": 9.76,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "any": {
+       "n": 800,
+       "mean": -0.0255,
+       "median": -0.0266,
+       "p05": -0.0417,
+       "p95": -0.0266,
+       "min": -0.5362,
+       "max": 1.5193,
+       "sd": 0.0955,
+       "ci95": [
+        -0.0322,
+        -0.0189
+       ],
+       "lossProb": 0.9712,
+       "stopRate": 0,
+       "avgRounds": 0.33,
+       "avgMaxLayer": 1.075,
+       "peakMarginMax": 19.51,
+       "fullFillRate": 0.0075,
+       "avgFullFillMin": 52.5
+      }
+     },
+     "stopDistPct": -11.648,
+     "ddAtLastLayerPctOfCap": -2.22
+    },
+    {
+     "id": "G-B",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 443.495,
+      "minNotional": 4.43495,
+      "n1Ideal": 17.201834862385322,
+      "lots": [
+       0.03,
+       0.05,
+       0.06
+      ],
+      "notionals": [
+       13.3049,
+       22.1748,
+       26.6097
+      ],
+      "margin": 24.83576,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 62.09,
+      "effScale": [
+       1.67,
+       1.2
+      ],
+      "quantErrPct": -22.65
+     },
+     "groups": {
+      "event": {
+       "n": 62,
+       "mean": 0.0149,
+       "median": -0.0266,
+       "p05": -0.2946,
+       "p95": 0.4674,
+       "min": -2.0485,
+       "max": 1.2848,
+       "sd": 0.3849,
+       "ci95": [
+        -0.0809,
+        0.1107
+       ],
+       "lossProb": 0.7097,
+       "stopRate": 0,
+       "avgRounds": 1.758,
+       "avgMaxLayer": 1.758,
+       "peakMarginMax": 24.84,
+       "fullFillRate": 0.1774,
+       "avgFullFillMin": 27.45
+      }
+     },
+     "stopDistPct": -10.231,
+     "ddAtLastLayerPctOfCap": -1.48
+    },
+    {
+     "id": "G-C",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 443.495,
+      "minNotional": 4.43495,
+      "n1Ideal": 17.201834862385322,
+      "lots": [
+       0.03,
+       0.05,
+       0.06
+      ],
+      "notionals": [
+       13.3049,
+       22.1748,
+       26.6097
+      ],
+      "margin": 24.83576,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 62.09,
+      "effScale": [
+       1.67,
+       1.2
+      ],
+      "quantErrPct": -22.65
+     },
+     "groups": {
+      "event": {
+       "n": 62,
+       "mean": 0.1646,
+       "median": -0.0401,
+       "p05": -0.1204,
+       "p95": 1.6975,
+       "min": -0.3081,
+       "max": 2.9434,
+       "sd": 0.6455,
+       "ci95": [
+        0.0039,
+        0.3252
+       ],
+       "lossProb": 0.8065,
+       "stopRate": 0,
+       "avgRounds": 3,
+       "avgMaxLayer": 1.419,
+       "peakMarginMax": 19.51,
+       "fullFillRate": 0.0968,
+       "avgFullFillMin": 20
+      },
+      "rvHigh": {
+       "n": 800,
+       "mean": -0.0452,
+       "median": -0.0403,
+       "p05": -0.3633,
+       "p95": 0.2115,
+       "min": -0.6201,
+       "max": 1.1311,
+       "sd": 0.1807,
+       "ci95": [
+        -0.0577,
+        -0.0327
+       ],
+       "lossProb": 0.8925,
+       "stopRate": 0,
+       "avgRounds": 2.147,
+       "avgMaxLayer": 1.299,
+       "peakMarginMax": 15.08,
+       "fullFillRate": 0.0037,
+       "avgFullFillMin": 92.67
+      },
+      "rvLow": {
+       "n": 800,
+       "mean": -0.0297,
+       "median": -0.0266,
+       "p05": -0.0407,
+       "p95": -0.0266,
+       "min": -0.4793,
+       "max": 0.3853,
+       "sd": 0.0388,
+       "ci95": [
+        -0.0324,
+        -0.027
+       ],
+       "lossProb": 0.9862,
+       "stopRate": 0,
+       "avgRounds": 0.323,
+       "avgMaxLayer": 1.028,
+       "peakMarginMax": 9.76,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "any": {
+       "n": 800,
+       "mean": -0.0328,
+       "median": -0.0266,
+       "p05": -0.0541,
+       "p95": -0.0266,
+       "min": -4.008,
+       "max": 2.1564,
+       "sd": 0.1919,
+       "ci95": [
+        -0.0461,
+        -0.0195
+       ],
+       "lossProb": 0.975,
+       "stopRate": 0.0013,
+       "avgRounds": 0.701,
+       "avgMaxLayer": 1.073,
+       "peakMarginMax": 19.51,
+       "fullFillRate": 0.0063,
+       "avgFullFillMin": 41.4
+      }
+     },
+     "stopDistPct": -11.648,
+     "ddAtLastLayerPctOfCap": -2.22
+    },
+    {
+     "id": "G-D",
+     "sizing": {
+      "capUsd": 45,
+      "perContract": 443.495,
+      "minNotional": 4.43495,
+      "n1Ideal": 25.802752293577985,
+      "lots": [
+       0.05,
+       0.07,
+       0.1
+      ],
+      "notionals": [
+       22.1748,
+       31.0447,
+       44.3495
+      ],
+      "margin": 39.02759999999999,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 97.57,
+      "effScale": [
+       1.4,
+       1.43
+      ],
+      "quantErrPct": -14.06
+     },
+     "groups": {
+      "event": {
+       "n": 62,
+       "mean": 0.152,
+       "median": -0.0591,
+       "p05": -0.2076,
+       "p95": 1.2276,
+       "min": -0.4794,
+       "max": 5.1369,
+       "sd": 0.7885,
+       "ci95": [
+        -0.0443,
+        0.3482
+       ],
+       "lossProb": 0.8065,
+       "stopRate": 0,
+       "avgRounds": 1.71,
+       "avgMaxLayer": 1.387,
+       "peakMarginMax": 39.03,
+       "fullFillRate": 0.0968,
+       "avgFullFillMin": 16.5
+      }
+     },
+     "stopDistPct": -11.557,
+     "ddAtLastLayerPctOfCap": -2.07
+    },
+    {
+     "id": "G-E",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 443.495,
+      "minNotional": 4.43495,
+      "n1Ideal": 4.594507174782405,
+      "lots": [
+       0.01,
+       0.02,
+       0.02,
+       0.03,
+       0.04
+      ],
+      "notionals": [
+       4.4349,
+       8.8699,
+       8.8699,
+       13.3049,
+       17.7398
+      ],
+      "margin": 21.287760000000002,
+      "filled": 5,
+      "fits": true,
+      "W": 16.32,
+      "perSideNotional": 53.22,
+      "effScale": [
+       2,
+       1,
+       1.5,
+       1.33
+      ],
+      "quantErrPct": -3.47
+     },
+     "groups": {
+      "event": {
+       "n": 62,
+       "mean": 0.1163,
+       "median": -0.0089,
+       "p05": -0.105,
+       "p95": 1.1197,
+       "min": -0.1897,
+       "max": 1.6859,
+       "sd": 0.3627,
+       "ci95": [
+        0.026,
+        0.2066
+       ],
+       "lossProb": 0.6613,
+       "stopRate": 0,
+       "avgRounds": 1.919,
+       "avgMaxLayer": 1.952,
+       "peakMarginMax": 17.74,
+       "fullFillRate": 0.0968,
+       "avgFullFillMin": 24.5
+      },
+      "rvHigh": {
+       "n": 800,
+       "mean": -0.0118,
+       "median": -0.0089,
+       "p05": -0.2034,
+       "p95": 0.1692,
+       "min": -0.4259,
+       "max": 0.415,
+       "sd": 0.1008,
+       "ci95": [
+        -0.0188,
+        -0.0048
+       ],
+       "lossProb": 0.7662,
+       "stopRate": 0,
+       "avgRounds": 1.195,
+       "avgMaxLayer": 1.736,
+       "peakMarginMax": 9.76,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "rvLow": {
+       "n": 800,
+       "mean": -0.0102,
+       "median": -0.0089,
+       "p05": -0.0135,
+       "p95": -0.0089,
+       "min": -0.3386,
+       "max": 0.1385,
+       "sd": 0.0231,
+       "ci95": [
+        -0.0118,
+        -0.0086
+       ],
+       "lossProb": 0.9788,
+       "stopRate": 0,
+       "avgRounds": 0.125,
+       "avgMaxLayer": 1.061,
+       "peakMarginMax": 7.1,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "any": {
+       "n": 800,
+       "mean": -0.0079,
+       "median": -0.0089,
+       "p05": -0.0329,
+       "p95": 0.0171,
+       "min": -0.4055,
+       "max": 1.1394,
+       "sd": 0.0682,
+       "ci95": [
+        -0.0126,
+        -0.0032
+       ],
+       "lossProb": 0.9375,
+       "stopRate": 0,
+       "avgRounds": 0.336,
+       "avgMaxLayer": 1.177,
+       "peakMarginMax": 17.74,
+       "fullFillRate": 0.0037,
+       "avgFullFillMin": 28.67
+      }
+     },
+     "stopDistPct": -12.527,
+     "ddAtLastLayerPctOfCap": -3.8
+    }
+   ]
+  },
+  "ETH": {
+   "bars": 43200,
+   "range": [
+    "2026-11-05T02:20:00.000Z",
+    "2026-12-05T02:19:00.000Z"
+   ],
+   "lastPx": 1395.47,
+   "absThrPct": 0.5061,
+   "volRatioThr": 15.06,
+   "rv": {
+    "p50": 0.0732,
+    "p90": 0.1648,
+    "p95": 0.198,
+    "p99": 0.2926
+   },
+   "events": 92,
+   "groups": {
+    "event": 92,
+    "rvHigh": 1086,
+    "rvLow": 21430,
+    "any": 42879
+   },
+   "byConfig": [
+    {
+     "id": "G-A",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 139.547,
+      "minNotional": 1.39547,
+      "n1Ideal": 17.201834862385322,
+      "lots": [
+       0.12,
+       0.17,
+       0.24
+      ],
+      "notionals": [
+       16.7456,
+       23.723,
+       33.4913
+      ],
+      "margin": 29.58396,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 73.96,
+      "effScale": [
+       1.42,
+       1.41
+      ],
+      "quantErrPct": -2.65
+     },
+     "groups": {
+      "event": {
+       "n": 92,
+       "mean": 0.1181,
+       "median": -0.0335,
+       "p05": -0.18,
+       "p95": 0.737,
+       "min": -0.7647,
+       "max": 3.72,
+       "sd": 0.651,
+       "ci95": [
+        -0.0149,
+        0.2512
+       ],
+       "lossProb": 0.7935,
+       "stopRate": 0,
+       "avgRounds": 1.554,
+       "avgMaxLayer": 1.391,
+       "peakMarginMax": 29.58,
+       "fullFillRate": 0.0761,
+       "avgFullFillMin": 21.57
+      },
+      "rvHigh": {
+       "n": 800,
+       "mean": -0.0464,
+       "median": -0.0335,
+       "p05": -0.1106,
+       "p95": -0.0335,
+       "min": -0.6149,
+       "max": 0.4616,
+       "sd": 0.0692,
+       "ci95": [
+        -0.0512,
+        -0.0416
+       ],
+       "lossProb": 0.9738,
+       "stopRate": 0,
+       "avgRounds": 0.556,
+       "avgMaxLayer": 1.113,
+       "peakMarginMax": 11.44,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "rvLow": {
+       "n": 800,
+       "mean": -0.0363,
+       "median": -0.0335,
+       "p05": -0.051,
+       "p95": -0.0335,
+       "min": -1.3909,
+       "max": 0.8072,
+       "sd": 0.0841,
+       "ci95": [
+        -0.0422,
+        -0.0305
+       ],
+       "lossProb": 0.9888,
+       "stopRate": 0,
+       "avgRounds": 0.219,
+       "avgMaxLayer": 1.039,
+       "peakMarginMax": 22.89,
+       "fullFillRate": 0.0075,
+       "avgFullFillMin": 83.83
+      },
+      "any": {
+       "n": 800,
+       "mean": -0.0335,
+       "median": -0.0335,
+       "p05": -0.0536,
+       "p95": -0.0335,
+       "min": -1.2186,
+       "max": 1.4898,
+       "sd": 0.1223,
+       "ci95": [
+        -0.042,
+        -0.0251
+       ],
+       "lossProb": 0.9688,
+       "stopRate": 0,
+       "avgRounds": 0.416,
+       "avgMaxLayer": 1.087,
+       "peakMarginMax": 29.58,
+       "fullFillRate": 0.015,
+       "avgFullFillMin": 62.75
+      }
+     },
+     "stopDistPct": -10.72,
+     "ddAtLastLayerPctOfCap": -2.37
+    },
+    {
+     "id": "G-B",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 139.547,
+      "minNotional": 1.39547,
+      "n1Ideal": 17.201834862385322,
+      "lots": [
+       0.12,
+       0.17,
+       0.24
+      ],
+      "notionals": [
+       16.7456,
+       23.723,
+       33.4913
+      ],
+      "margin": 29.58396,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 73.96,
+      "effScale": [
+       1.42,
+       1.41
+      ],
+      "quantErrPct": -2.65
+     },
+     "groups": {
+      "event": {
+       "n": 92,
+       "mean": 0.0371,
+       "median": -0.0335,
+       "p05": -0.3086,
+       "p95": 0.4601,
+       "min": -3.7986,
+       "max": 4.5329,
+       "sd": 0.7076,
+       "ci95": [
+        -0.1075,
+        0.1817
+       ],
+       "lossProb": 0.6304,
+       "stopRate": 0.0109,
+       "avgRounds": 1.543,
+       "avgMaxLayer": 1.696,
+       "peakMarginMax": 29.58,
+       "fullFillRate": 0.163,
+       "avgFullFillMin": 41.73
+      }
+     },
+     "stopDistPct": -9.25,
+     "ddAtLastLayerPctOfCap": -1.58
+    },
+    {
+     "id": "G-C",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 139.547,
+      "minNotional": 1.39547,
+      "n1Ideal": 17.201834862385322,
+      "lots": [
+       0.12,
+       0.17,
+       0.24
+      ],
+      "notionals": [
+       16.7456,
+       23.723,
+       33.4913
+      ],
+      "margin": 29.58396,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 73.96,
+      "effScale": [
+       1.42,
+       1.41
+      ],
+      "quantErrPct": -2.65
+     },
+     "groups": {
+      "event": {
+       "n": 92,
+       "mean": 0.0903,
+       "median": -0.0501,
+       "p05": -0.1071,
+       "p95": 0.9192,
+       "min": -1.3432,
+       "max": 2.8578,
+       "sd": 0.523,
+       "ci95": [
+        -0.0166,
+        0.1971
+       ],
+       "lossProb": 0.75,
+       "stopRate": 0,
+       "avgRounds": 2.696,
+       "avgMaxLayer": 1.391,
+       "peakMarginMax": 18.14,
+       "fullFillRate": 0.087,
+       "avgFullFillMin": 29.38
+      },
+      "rvHigh": {
+       "n": 800,
+       "mean": -0.0583,
+       "median": -0.05,
+       "p05": -0.1627,
+       "p95": -0.0335,
+       "min": -0.6465,
+       "max": 0.4105,
+       "sd": 0.0762,
+       "ci95": [
+        -0.0636,
+        -0.053
+       ],
+       "lossProb": 0.9725,
+       "stopRate": 0,
+       "avgRounds": 1.246,
+       "avgMaxLayer": 1.146,
+       "peakMarginMax": 11.44,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "rvLow": {
+       "n": 800,
+       "mean": -0.0425,
+       "median": -0.0335,
+       "p05": -0.0667,
+       "p95": -0.0335,
+       "min": -1.4269,
+       "max": 0.5226,
+       "sd": 0.0772,
+       "ci95": [
+        -0.0478,
+        -0.0371
+       ],
+       "lossProb": 0.9888,
+       "stopRate": 0,
+       "avgRounds": 0.507,
+       "avgMaxLayer": 1.039,
+       "peakMarginMax": 22.89,
+       "fullFillRate": 0.0075,
+       "avgFullFillMin": 83.83
+      },
+      "any": {
+       "n": 800,
+       "mean": -0.0473,
+       "median": -0.0335,
+       "p05": -0.07,
+       "p95": -0.0335,
+       "min": -4.749,
+       "max": 1.5279,
+       "sd": 0.2076,
+       "ci95": [
+        -0.0617,
+        -0.0329
+       ],
+       "lossProb": 0.97,
+       "stopRate": 0.0013,
+       "avgRounds": 0.836,
+       "avgMaxLayer": 1.091,
+       "peakMarginMax": 22.89,
+       "fullFillRate": 0.0175,
+       "avgFullFillMin": 61.86
+      }
+     },
+     "stopDistPct": -10.72,
+     "ddAtLastLayerPctOfCap": -2.37
+    },
+    {
+     "id": "G-D",
+     "sizing": {
+      "capUsd": 45,
+      "perContract": 139.547,
+      "minNotional": 1.39547,
+      "n1Ideal": 25.802752293577985,
+      "lots": [
+       0.18,
+       0.26,
+       0.36
+      ],
+      "notionals": [
+       25.1185,
+       36.2822,
+       50.2369
+      ],
+      "margin": 44.65504,
+      "filled": 3,
+      "fits": true,
+      "W": 4.36,
+      "perSideNotional": 111.64,
+      "effScale": [
+       1.44,
+       1.38
+      ],
+      "quantErrPct": -2.65
+     },
+     "groups": {
+      "event": {
+       "n": 92,
+       "mean": 0.1802,
+       "median": -0.0502,
+       "p05": -0.2732,
+       "p95": 1.1208,
+       "min": -1.1665,
+       "max": 5.6283,
+       "sd": 0.9892,
+       "ci95": [
+        -0.0219,
+        0.3824
+       ],
+       "lossProb": 0.7935,
+       "stopRate": 0,
+       "avgRounds": 1.554,
+       "avgMaxLayer": 1.391,
+       "peakMarginMax": 44.66,
+       "fullFillRate": 0.0761,
+       "avgFullFillMin": 21.57
+      }
+     },
+     "stopDistPct": -10.659,
+     "ddAtLastLayerPctOfCap": -2.42
+    },
+    {
+     "id": "G-E",
+     "sizing": {
+      "capUsd": 30,
+      "perContract": 139.547,
+      "minNotional": 1.39547,
+      "n1Ideal": 4.594507174782405,
+      "lots": [
+       0.03,
+       0.05,
+       0.06,
+       0.09,
+       0.12,
+       0.17
+      ],
+      "notionals": [
+       4.1864,
+       6.9774,
+       8.3728,
+       12.5592,
+       16.7456,
+       23.723
+      ],
+      "margin": 29.02576,
+      "filled": 6,
+      "fits": true,
+      "W": 16.32,
+      "perSideNotional": 72.56,
+      "effScale": [
+       1.67,
+       1.2,
+       1.5,
+       1.33,
+       1.42
+      ],
+      "quantErrPct": -8.88
+     },
+     "groups": {
+      "event": {
+       "n": 92,
+       "mean": 0.0803,
+       "median": -0.0084,
+       "p05": -0.0671,
+       "p95": 0.5077,
+       "min": -0.4379,
+       "max": 2.0373,
+       "sd": 0.312,
+       "ci95": [
+        0.0166,
+        0.1441
+       ],
+       "lossProb": 0.5978,
+       "stopRate": 0,
+       "avgRounds": 1.685,
+       "avgMaxLayer": 1.772,
+       "peakMarginMax": 16.75,
+       "fullFillRate": 0.0109,
+       "avgFullFillMin": 27
+      },
+      "rvHigh": {
+       "n": 800,
+       "mean": -0.0141,
+       "median": -0.0084,
+       "p05": -0.0927,
+       "p95": 0.0372,
+       "min": -0.3591,
+       "max": 0.1344,
+       "sd": 0.0416,
+       "ci95": [
+        -0.017,
+        -0.0112
+       ],
+       "lossProb": 0.8988,
+       "stopRate": 0,
+       "avgRounds": 0.563,
+       "avgMaxLayer": 1.296,
+       "peakMarginMax": 6.14,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "rvLow": {
+       "n": 800,
+       "mean": -0.0059,
+       "median": -0.0084,
+       "p05": -0.0128,
+       "p95": -0.0017,
+       "min": -0.742,
+       "max": 0.9099,
+       "sd": 0.0666,
+       "ci95": [
+        -0.0105,
+        -0.0012
+       ],
+       "lossProb": 0.9513,
+       "stopRate": 0,
+       "avgRounds": 0.223,
+       "avgMaxLayer": 1.124,
+       "peakMarginMax": 8.65,
+       "fullFillRate": 0,
+       "avgFullFillMin": null
+      },
+      "any": {
+       "n": 800,
+       "mean": -0.0018,
+       "median": -0.0084,
+       "p05": -0.0413,
+       "p95": 0.0368,
+       "min": -0.6044,
+       "max": 2.2932,
+       "sd": 0.1215,
+       "ci95": [
+        -0.0102,
+        0.0067
+       ],
+       "lossProb": 0.8975,
+       "stopRate": 0,
+       "avgRounds": 0.432,
+       "avgMaxLayer": 1.239,
+       "peakMarginMax": 16.75,
+       "fullFillRate": 0.0025,
+       "avgFullFillMin": 27.5
+      }
+     },
+     "stopDistPct": -11.964,
+     "ddAtLastLayerPctOfCap": -6.22
+    }
+   ]
+  }
+ }
+}

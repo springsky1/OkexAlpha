@@ -60,13 +60,25 @@ class PortfolioRulesTest {
     }
 
     @Test
-    @DisplayName("回撤按峰值算，且未实现盈亏为正时不下结论（防出入金误判）")
-    void drawdownAvoidsDepositNoise() {
-        RuleResult real = PortfolioRules.accountDrawdown(8_200d, 10_000d, -500d);
-        assertThat(real.level()).isEqualTo(HealthLevel.CRITICAL);
+    @DisplayName("回撤按同账本峰值算，浮盈为正也不把高回撤判成 OK")
+    void drawdownIsReportedRegardlessOfUnrealizedSign() {
+        RuleResult loss = PortfolioRules.accountDrawdown(8_200d, 10_000d, -500d, "REAL");
+        assertThat(loss.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(loss.message()).contains("实盘账户权益");
 
-        RuleResult outflow = PortfolioRules.accountDrawdown(8_200d, 10_000d, 300d);
-        assertThat(outflow.level()).isEqualTo(HealthLevel.OK);
+        RuleResult floatingProfit = PortfolioRules.accountDrawdown(8_200d, 10_000d, 300d, "REAL");
+        assertThat(floatingProfit.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(floatingProfit.message()).contains("实盘账户权益");
+
+        RuleResult shadow = PortfolioRules.accountDrawdown(8_200d, 10_000d, 300d, "SHADOW");
+        assertThat(shadow.level()).isEqualTo(HealthLevel.CRITICAL);
+        assertThat(shadow.message()).contains("影子账本权益");
+    }
+
+    @Test
+    @DisplayName("账户回撤只提示，不参与阻断下单")
+    void drawdownDoesNotBlockTrading() {
+        assertThat(HealthRules.find(HealthRules.ACCOUNT_DRAWDOWN).blocking()).isFalse();
     }
 
     @Test
@@ -87,4 +99,3 @@ class PortfolioRulesTest {
         assertThat(PortfolioRules.clusterOf(null)).isEqualTo("OTHER");
     }
 }
-

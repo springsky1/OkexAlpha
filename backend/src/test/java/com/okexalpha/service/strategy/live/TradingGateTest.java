@@ -117,7 +117,7 @@ class TradingGateTest {
     @Test
     @DisplayName("具体订单按自己的名义算保证金：探针单 6.4U 不受每币 100U 额度影响")
     void orderIntentUsesItsOwnMargin() {
-        given(realAccount.funds()).willReturn(account(1_000d, 50d, 0, NOW.toEpochMilli()));
+        given(realAccount.funds()).willReturn(account(1_000d, 500d, 0, NOW.toEpochMilli()));
         given(repository.totalOpenMargin()).willReturn(0d);
         GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d))
                 .evaluate(new TradingGate.OrderIntent("BTC-USDT-SWAP", 0.01d, 6.39d, 2.13d));
@@ -260,10 +260,9 @@ class TradingGateTest {
     }
 
     @Test
-    @DisplayName("组合保证金：已用 900U 时剩余额度只有 50U，第二笔 100U 保证金被拒")
+    @DisplayName("组合保证金：真实已用 900U 时剩余额度只有 50U，第二笔 100U 保证金被拒")
     void portfolioMarginCountsExistingShadowUsage() {
-        given(realAccount.funds()).willReturn(account(1_000d, 800d, 0, NOW.toEpochMilli()));
-        given(repository.totalOpenMargin()).willReturn(900d);
+        given(realAccount.funds()).willReturn(account(1_000d, 100d, 0, NOW.toEpochMilli()));
 
         GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
 
@@ -273,14 +272,28 @@ class TradingGateTest {
     }
 
     @Test
-    @DisplayName("组合保证金：额度刚好够用（已用 840U / 上限 950U）→ 不阻断")
+    @DisplayName("组合保证金：额度够用（真实已用 200U + 本次 100U ≤ 950U）→ 不阻断")
     void portfolioMarginAllowsWhenHeadroomFits() {
         given(realAccount.funds()).willReturn(account(1_000d, 800d, 0, NOW.toEpochMilli()));
-        given(repository.totalOpenMargin()).willReturn(840d);
 
         GateReport report = gate(trading(true, "DEMO", "k", "s", "p", 50, 500d)).evaluate();
 
         assertThat(report.blockers()).noneMatch(b -> b.startsWith("PORTFOLIO_MARGIN:"));
+    }
+
+    @Test
+    @DisplayName("影子账本模拟持仓占满不挡真实单：真实权益 828、可用 581 时，影子占用 932 仍放行小额单")
+    void shadowLedgerMarginDoesNotBlockRealOrders() {
+        given(realAccount.funds()).willReturn(account(828.63d, 581.18d, 32, NOW.toEpochMilli()));
+        given(repository.totalOpenMargin()).willReturn(932.86d);
+
+        GateReport report = gate(trading(true, "REAL", "k", "s", "p", 50, 500d))
+                .evaluate(new TradingGate.OrderIntent("ARB-USDT-SWAP", 1d, 1.2d, 0.24d));
+
+        assertThat(report.liveAllowed()).isTrue();
+        assertThat(report.blockers()).noneMatch(b -> b.startsWith("PORTFOLIO_MARGIN:"));
+        assertThat(report.checks()).anyMatch(c -> "PORTFOLIO_MARGIN".equals(c.id()) && GateCheck.PASS.equals(c.level())
+                && Double.valueOf(247.45d).equals(c.metric().get("usedMarginUsd")));
     }
 
     private TradingGate gate(OkxProperties.Strategy.Trading trading) {

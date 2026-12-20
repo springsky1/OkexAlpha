@@ -28,6 +28,7 @@ export const NAV_GROUPS: { key: string; label: string; items: NavEntry[] }[] = [
     label: '策略',
     items: [
       { route: 'strategy-backtest', label: '策略回测', title: '策略回测', desc: '马丁策略参数寻优与回测结果。' },
+      { route: 'strategy-backtest-v2', label: '策略回测 V2', title: '策略回测 V2', desc: 'OKX 合约马丁阶梯参数、校验摘要与运行状态。' },
       { route: 'screener', label: '选币筛选', title: '选币筛选', desc: '硬过滤 + 五因子分位打分选币，按 top-n 产出开单信号；采纳信号只开影子单，v1 不自动真实下单。' },
       { route: 'shadow', label: '影子订单', title: '影子订单', desc: '影子盘订单、持仓与权益曲线。' },
       { route: 'strategies', label: '马丁策略', title: '马丁策略', desc: '影子引擎里的马丁策略实例：参数、自选合约、持仓与最近订单，可停止运行中的策略。' },
@@ -41,6 +42,7 @@ export const NAV_GROUPS: { key: string; label: string; items: NavEntry[] }[] = [
     items: [
       { route: 'account', label: '账户概览', title: '账户概览', desc: 'OKX 只读账户信息：凭证脱敏展示、账户模式、余额明细与交易所持仓。本页只调用只读接口，不会下单 / 撤单 / 划转。' },
       { route: 'orders', label: '我的订单', title: '我的订单', desc: '运行中的订单（永续合约 / 永续合约马丁，含收益曲线；影子策略只在「影子交易」页）与订单中心六个 tab：当前委托 / 历史委托 / 历史仓位 / 交易账单 / 借币数据 / 资金账单。' }
+      ,{ route: 'orders-health', label: '持仓健康度', title: '持仓健康度', desc: '当前活跃永续持仓与马丁机器人的健康度：六维风险、数据可信度、快照时效、终止订单与收益曲线。' }
     ]
   }
 ]
@@ -70,12 +72,14 @@ export const MIGRATED_ROUTES: string[] = [
   'sync',
   'data',
   'strategy-backtest',
+  'strategy-backtest-v2',
   'screener',
   'shadow',
   'health',
   'live',
   'account',
   'orders',
+  'orders-health',
   'order-center',
   'strategies'
 ]

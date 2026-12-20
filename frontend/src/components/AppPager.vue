@@ -11,6 +11,7 @@ const emit = defineEmits<{ (e: 'change', offset: number): void }>()
 const info = computed(() => pagerInfo(props.offset, Math.min(props.limit, Math.max(0, props.total - props.offset))))
 const prevDisabled = computed(() => props.offset <= 0)
 const nextDisabled = computed(() => props.offset + props.limit >= props.total)
+const page = computed(() => Math.floor(props.offset / Math.max(1, props.limit)) + 1)
 
 function go(delta: number) {
   const next = props.offset + delta * props.limit
@@ -20,11 +21,11 @@ function go(delta: number) {
 </script>
 
 <template>
-  <div class="pager">
-    <span class="pager-info muted">{{ info }}</span>
+  <nav class="pager" aria-label="分页">
+    <span class="pager-info muted">{{ info }}<span v-if="total > limit" class="pager-page"> · 第 {{ page }} 页</span></span>
     <div class="btn-group">
-      <button class="btn btn-sm" type="button" :disabled="prevDisabled" @click="go(-1)">上一页</button>
-      <button class="btn btn-sm" type="button" :disabled="nextDisabled" @click="go(1)">下一页</button>
+      <button class="btn btn-sm" type="button" :disabled="prevDisabled" aria-label="上一页" @click="go(-1)">上一页</button>
+      <button class="btn btn-sm" type="button" :disabled="nextDisabled" aria-label="下一页" @click="go(1)">下一页</button>
     </div>
-  </div>
+  </nav>
 </template>

@@ -1,0 +1,461 @@
+{
+ "generatedAt": "2026-12-05T02:21:03.642Z",
+ "results": {
+  "BTC": {
+   "inst": "BTC-USDT-SWAP",
+   "bars": 43200,
+   "from": "2026-11-05T02:19:00.000Z",
+   "to": "2026-12-05T02:18:00.000Z",
+   "rv1hBaseline": {
+    "p50": 0.06,
+    "p90": 0.15,
+    "p95": 0.19,
+    "p99": 0.33
+   },
+   "proxyThreshold": {
+    "absRetPct": 0.495,
+    "volRatio": 13.53,
+    "events": 56,
+    "perDay": 1.9
+   },
+   "eventStudy": {
+    "n": 56,
+    "preRvMed": 0.11,
+    "postRvMed": 0.18,
+    "jumpRatioMed": 1.7,
+    "jumpRatioP90": 3,
+    "hitRateVolExpand": 0.393,
+    "controlJumpMed": 0.95,
+    "fwd4hMed": 0.15
+   },
+   "leadLag5m": [
+    {
+     "lag5m": -12,
+     "r": 0.201
+    },
+    {
+     "lag5m": -11,
+     "r": 0.239
+    },
+    {
+     "lag5m": -10,
+     "r": 0.222
+    },
+    {
+     "lag5m": -9,
+     "r": 0.219
+    },
+    {
+     "lag5m": -8,
+     "r": 0.199
+    },
+    {
+     "lag5m": -7,
+     "r": 0.265
+    },
+    {
+     "lag5m": -6,
+     "r": 0.302
+    },
+    {
+     "lag5m": -5,
+     "r": 0.284
+    },
+    {
+     "lag5m": -4,
+     "r": 0.27
+    },
+    {
+     "lag5m": -3,
+     "r": 0.296
+    },
+    {
+     "lag5m": -2,
+     "r": 0.363
+    },
+    {
+     "lag5m": -1,
+     "r": 0.461
+    },
+    {
+     "lag5m": 0,
+     "r": 0.631
+    },
+    {
+     "lag5m": 1,
+     "r": 0.321
+    },
+    {
+     "lag5m": 2,
+     "r": 0.242
+    },
+    {
+     "lag5m": 3,
+     "r": 0.244
+    },
+    {
+     "lag5m": 4,
+     "r": 0.24
+    },
+    {
+     "lag5m": 5,
+     "r": 0.212
+    },
+    {
+     "lag5m": 6,
+     "r": 0.165
+    },
+    {
+     "lag5m": 7,
+     "r": 0.157
+    },
+    {
+     "lag5m": 8,
+     "r": 0.13
+    },
+    {
+     "lag5m": 9,
+     "r": 0.156
+    },
+    {
+     "lag5m": 10,
+     "r": 0.143
+    },
+    {
+     "lag5m": 11,
+     "r": 0.145
+    },
+    {
+     "lag5m": 12,
+     "r": 0.15
+    }
+   ],
+   "thresholdScan": [
+    {
+     "pctl": 0.5,
+     "thresholdUsd": 7212,
+     "events": 4307,
+     "hitRate": 0.055,
+     "medianFwdRv": 0.07
+    },
+    {
+     "pctl": 0.75,
+     "thresholdUsd": 23193,
+     "events": 2147,
+     "hitRate": 0.096,
+     "medianFwdRv": 0.1
+    },
+    {
+     "pctl": 0.9,
+     "thresholdUsd": 83169,
+     "events": 851,
+     "hitRate": 0.162,
+     "medianFwdRv": 0.14
+    },
+    {
+     "pctl": 0.95,
+     "thresholdUsd": 192844,
+     "events": 425,
+     "hitRate": 0.238,
+     "medianFwdRv": 0.16
+    },
+    {
+     "pctl": 0.99,
+     "thresholdUsd": 778834,
+     "events": 86,
+     "hitRate": 0.337,
+     "medianFwdRv": 0.2
+    }
+   ],
+   "adx5m": 33.2
+  },
+  "ETH": {
+   "inst": "ETH-USDT-SWAP",
+   "bars": 43200,
+   "from": "2026-11-05T02:20:00.000Z",
+   "to": "2026-12-05T02:19:00.000Z",
+   "rv1hBaseline": {
+    "p50": 0.07,
+    "p90": 0.17,
+    "p95": 0.2,
+    "p99": 0.29
+   },
+   "proxyThreshold": {
+    "absRetPct": 0.506,
+    "volRatio": 15.69,
+    "events": 86,
+    "perDay": 2.9
+   },
+   "eventStudy": {
+    "n": 86,
+    "preRvMed": 0.12,
+    "postRvMed": 0.2,
+    "jumpRatioMed": 1.62,
+    "jumpRatioP90": 2.98,
+    "hitRateVolExpand": 0.419,
+    "controlJumpMed": 0.95,
+    "fwd4hMed": 0.15
+   },
+   "leadLag5m": [
+    {
+     "lag5m": -12,
+     "r": 0.111
+    },
+    {
+     "lag5m": -11,
+     "r": 0.127
+    },
+    {
+     "lag5m": -10,
+     "r": 0.116
+    },
+    {
+     "lag5m": -9,
+     "r": 0.107
+    },
+    {
+     "lag5m": -8,
+     "r": 0.113
+    },
+    {
+     "lag5m": -7,
+     "r": 0.174
+    },
+    {
+     "lag5m": -6,
+     "r": 0.204
+    },
+    {
+     "lag5m": -5,
+     "r": 0.198
+    },
+    {
+     "lag5m": -4,
+     "r": 0.244
+    },
+    {
+     "lag5m": -3,
+     "r": 0.181
+    },
+    {
+     "lag5m": -2,
+     "r": 0.239
+    },
+    {
+     "lag5m": -1,
+     "r": 0.313
+    },
+    {
+     "lag5m": 0,
+     "r": 0.673
+    },
+    {
+     "lag5m": 1,
+     "r": 0.202
+    },
+    {
+     "lag5m": 2,
+     "r": 0.129
+    },
+    {
+     "lag5m": 3,
+     "r": 0.124
+    },
+    {
+     "lag5m": 4,
+     "r": 0.182
+    },
+    {
+     "lag5m": 5,
+     "r": 0.12
+    },
+    {
+     "lag5m": 6,
+     "r": 0.092
+    },
+    {
+     "lag5m": 7,
+     "r": 0.068
+    },
+    {
+     "lag5m": 8,
+     "r": 0.062
+    },
+    {
+     "lag5m": 9,
+     "r": 0.066
+    },
+    {
+     "lag5m": 10,
+     "r": 0.057
+    },
+    {
+     "lag5m": 11,
+     "r": 0.058
+    },
+    {
+     "lag5m": 12,
+     "r": 0.07
+    }
+   ],
+   "thresholdScan": [
+    {
+     "pctl": 0.5,
+     "thresholdUsd": 6475,
+     "events": 4307,
+     "hitRate": 0.057,
+     "medianFwdRv": 0.09
+    },
+    {
+     "pctl": 0.75,
+     "thresholdUsd": 19825,
+     "events": 2147,
+     "hitRate": 0.091,
+     "medianFwdRv": 0.12
+    },
+    {
+     "pctl": 0.9,
+     "thresholdUsd": 63914,
+     "events": 856,
+     "hitRate": 0.151,
+     "medianFwdRv": 0.14
+    },
+    {
+     "pctl": 0.95,
+     "thresholdUsd": 152925,
+     "events": 429,
+     "hitRate": 0.212,
+     "medianFwdRv": 0.16
+    },
+    {
+     "pctl": 0.99,
+     "thresholdUsd": 720648,
+     "events": 87,
+     "hitRate": 0.345,
+     "medianFwdRv": 0.19
+    }
+   ],
+   "adx5m": 40.7
+  }
+ },
+ "live": {
+  "events": 1654,
+  "minutes": 20,
+  "window": "2026-12-05T01:59:00.000Z ~ 2026-12-05T02:20:00.000Z",
+  "totalNotionalUsd": 4514364,
+  "maxMinuteNotionalUsd": 1065224,
+  "minuteNotionalP50": 140775,
+  "minuteNotionalP90": 511590,
+  "alignedMinutes": 18,
+  "corrLiqVsAbsRet": 0.744,
+  "corrLiqVsVolUsd": 0.67,
+  "buyShare": 0.37726723095526
+ },
+ "sampleEvents": [
+  {
+   "ccy": "BTC",
+   "ts": 1793919720000,
+   "absRetPct": 0.565,
+   "volRatio": 16,
+   "fwdRv": 0.12617524492473178
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794174900000,
+   "absRetPct": 1.526,
+   "volRatio": 728,
+   "fwdRv": 0.2579139709728968
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794174960000,
+   "absRetPct": 0.546,
+   "volRatio": 126.6,
+   "fwdRv": 0.1641226349695337
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794175560000,
+   "absRetPct": 0.506,
+   "volRatio": 21.8,
+   "fwdRv": 0.1393777164067034
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794179700000,
+   "absRetPct": 0.665,
+   "volRatio": 14.6,
+   "fwdRv": 0.14087363564394248
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794411300000,
+   "absRetPct": 0.576,
+   "volRatio": 23.4,
+   "fwdRv": 0.12606072451172398
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794549300000,
+   "absRetPct": 0.574,
+   "volRatio": 18.2,
+   "fwdRv": 0.12217274597161178
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794623220000,
+   "absRetPct": 0.504,
+   "volRatio": 61.1,
+   "fwdRv": 0.1308801297497259
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794664860000,
+   "absRetPct": 0.735,
+   "volRatio": 26.6,
+   "fwdRv": 0.15608832136814285
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794689640000,
+   "absRetPct": 0.569,
+   "volRatio": 187.7,
+   "fwdRv": 0.17214455651050808
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794733140000,
+   "absRetPct": 0.649,
+   "volRatio": 20.3,
+   "fwdRv": 0.15349056908038658
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1794926100000,
+   "absRetPct": 0.539,
+   "volRatio": 18.6,
+   "fwdRv": 0.1291842194018397
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1795042080000,
+   "absRetPct": 0.533,
+   "volRatio": 29.4,
+   "fwdRv": 0.10314336074457672
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1795200420000,
+   "absRetPct": 0.509,
+   "volRatio": 52.1,
+   "fwdRv": 0.16671657417877453
+  },
+  {
+   "ccy": "BTC",
+   "ts": 1795231800000,
+   "absRetPct": 0.55,
+   "volRatio": 20.7,
+   "fwdRv": 0.3098593414517271
+  }
+ ]
+}

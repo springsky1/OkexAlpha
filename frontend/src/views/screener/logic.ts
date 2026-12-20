@@ -1,5 +1,6 @@
 /* 选币筛选页的纯逻辑：类型、原因码中文、因子拆解、TTL 文案（vitest 直接测，不碰 DOM） */
 import { badge, fmtNum, isNil } from '../../lib/format'
+import type { RealBotRow } from './realOrder'
 
 export interface ScreenRow {
   instId: string
@@ -8,6 +9,25 @@ export interface ScreenRow {
   passed: boolean
   rejectCode: string | null
   components: any
+}
+
+export function groupScreenRows(rows: ScreenRow[]) {
+  const byId = new Map<string, ScreenRow & { reasons: string[] }>()
+  for (const row of rows) {
+    if (!row.instId) continue
+    const item = byId.get(row.instId) ?? { ...row, reasons: [] as string[] }
+    if (!row.passed) {
+      const code = row.rejectCode?.trim() || '未说明'
+      if (!item.reasons.includes(code)) item.reasons.push(code)
+    }
+    byId.set(row.instId, item)
+  }
+  const contracts = [...byId.values()]
+  const counts = new Map<string, number>()
+  for (const row of contracts) {
+    for (const code of row.reasons) counts.set(code, (counts.get(code) ?? 0) + 1)
+  }
+  return { contracts, reasons: [...counts].sort((a, b) => b[1] - a[1]) }
 }
 
 export interface SnapshotMeta {
@@ -35,6 +55,7 @@ export interface SignalRow {
   status: string
   rejectReason: string | null
   shadowPositionId: number | null
+  realBot?: RealBotRow | null
 }
 
 export const SCREENER_POLL_MS = 10000
@@ -62,7 +83,7 @@ export function labelOfReject(code: unknown): string {
 }
 
 /* 状态徽章：PENDING 待采纳 / TAKEN 已采纳 / EXPIRED 过期 / REJECTED 被拒 */
-const SIGNAL_LABELS: Record<string, string> = {
+export const SIGNAL_LABELS: Record<string, string> = {
   PENDING: '待采纳',
   TAKEN: '已采纳',
   EXPIRED: '已过期',

@@ -45,6 +45,167 @@ export function apPresetLabel(key: string): string {
   return hit ? hit.label : '默认网格'
 }
 
+/* ------------------------------------------------------------------ 四维参数范围（杠杆 / 最大层数 / 层间距 / 金额倍率）
+   后端 ParamRanges 的镜像：null 维度 = 沿用内置网格；组合数口径与 ParamRanges.combos() 一致。 */
+export interface ApRange { min: number | null; max: number | null; step: number | null }
+
+export interface ApRangeSet {
+  leverage?: ApRange | null
+  maxLayers?: ApRange | null
+  layerStepPct?: ApRange | null
+  layerScale?: ApRange | null
+  takeProfitPct?: ApRange | null
+  stopLossPct?: ApRange | null
+  sides?: string[] | null
+}
+
+export const AP_RANGE_KEYS = ['leverage', 'maxLayers', 'layerStepPct', 'layerScale'] as const
+export type ApRangeKey = (typeof AP_RANGE_KEYS)[number]
+export const AP_RANGE_LABELS: Record<ApRangeKey, string> = { leverage: '杠杆', maxLayers: '最大层数', layerStepPct: '层间距', layerScale: '金额倍率' }
+/* 内置网格各维取值个数（ParamSampler.LEVERAGES/MAX_LAYERS/LAYER_STEPS/LAYER_SCALES/TAKE_PROFITS/STOP_LOSSES 的 length） */
+export const AP_RANGE_FALLBACK_COUNTS: Record<string, number> = { leverage: 3, maxLayers: 3, layerStepPct: 3, layerScale: 2, takeProfitPct: 3, stopLossPct: 2 }
+const AP_INT_MAX = 2147483647
+
+function apRangeNum(raw: unknown): number | null {
+  if (raw === '' || raw === null || raw === undefined) return null
+  const v = typeof raw === 'string' ? Number(raw) : raw
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
+function apNormalizeRange(raw: unknown): ApRange | null {
+  if (!raw || typeof raw !== 'object') return null
+  const src = raw as Record<string, unknown>
+  const min = apRangeNum(src.min); const max = apRangeNum(src.max); const step = apRangeNum(src.step)
+  if (min === null && max === null && step === null) return null
+  return { min, max, step }
+}
+
+/** 把接口返回的范围集收敛成 {六维 Range + sides}；缺维度为 null；全空返回 null。 */
+export function apNormalizeRanges(raw: unknown): ApRangeSet | null {
+  if (!raw || typeof raw !== 'object') return null
+  const src = raw as Record<string, unknown>
+  const out: ApRangeSet = {
+    leverage: apNormalizeRange(src.leverage),
+    maxLayers: apNormalizeRange(src.maxLayers),
+    layerStepPct: apNormalizeRange(src.layerStepPct),
+    layerScale: apNormalizeRange(src.layerScale),
+    takeProfitPct: apNormalizeRange(src.takeProfitPct),
+    stopLossPct: apNormalizeRange(src.stopLossPct),
+    sides: Array.isArray(src.sides) ? src.sides.map(String) : null
+  }
+  const any = AP_RANGE_KEYS.some((key) => out[key] !== null) || out.takeProfitPct != null || out.stopLossPct != null
+  return any ? out : null
+}
+
+/** 四维（页面可编辑）归一化：返回 4 个 Range，缺维度给 { min: null, max: null, step: null }。 */
+export function apFourRanges(raw: unknown): Record<ApRangeKey, ApRange> {
+  const src = apNormalizeRanges(raw) || {}
+  const result = {} as Record<ApRangeKey, ApRange>
+  for (const key of AP_RANGE_KEYS) {
+    const range = src[key]
+    result[key] = range ? { min: range.min, max: range.max, step: range.step } : { min: null, max: null, step: null }
+  }
+  return result
+}
+
+/** 四维预置值文案（页面备注用）：每维输出 min / max / step，缺失维度省略，全缺返回空串。 */
+export function apRangePresetText(ranges: ApRangeSet | null | undefined): string {
+  if (!ranges) return ''
+  const parts: string[] = []
+  for (const key of AP_RANGE_KEYS) {
+    const range = ranges[key]
+    if (!range) continue
+    const min = apRangeNum(range.min); const max = apRangeNum(range.max); const step = apRangeNum(range.step)
+    const text = min === null || max === null || step === null ? '未设置' : String(min) + ' / ' + String(max) + ' / ' + String(step)
+    parts.push(AP_RANGE_LABELS[key] + ' ' + text)
+  }
+  return parts.join(' · ')
+}
+
+/** 某一维的取值个数（后端 ParamRanges.count 口径）：Range 缺省按内置个数；给了但不合法返回 0。 */
+export function apRangeCount(range: ApRange | null | undefined, fallbackCount: number, integral: boolean): number {
+  if (!range) return fallbackCount
+  const min = apRangeNum(range.min); const max = apRangeNum(range.max); const step = apRangeNum(range.step)
+  if (min === null || max === null || step === null || !(step > 0) || max < min) return 0
+  if (integral) {
+    const span = Math.round(max) - Math.round(min)
+    const stride = Math.max(1, Math.round(step))
+    let values = Math.floor(span / stride) + 1
+    if (span % stride !== 0) values += 1
+    return Math.min(AP_INT_MAX, values)
+  }
+  const raw = (max - min) / step
+  const eps = 1e-9 * Math.max(1, Math.abs(raw))
+  const steps = Math.max(0, Math.floor(raw + eps))
+  return Math.min(AP_INT_MAX, steps + 1)
+}
+
+function apMulRanges(left: number, right: number): number {
+  if (left <= 0 || right <= 0) return 0
+  if (left > AP_INT_MAX / right) return AP_INT_MAX
+  return Math.min(AP_INT_MAX, left * right)
+}
+
+/** 参数网格组合数（与后端 ParamRanges.combos() 同口径；sides 空 = 双向 ×2）。 */
+export function apRangesCombos(ranges: ApRangeSet | null | undefined): number {
+  const src = ranges || {}
+  let total = 1
+  total = apMulRanges(total, apRangeCount(src.leverage, AP_RANGE_FALLBACK_COUNTS.leverage, true))
+  total = apMulRanges(total, apRangeCount(src.maxLayers, AP_RANGE_FALLBACK_COUNTS.maxLayers, true))
+  total = apMulRanges(total, apRangeCount(src.layerStepPct, AP_RANGE_FALLBACK_COUNTS.layerStepPct, false))
+  total = apMulRanges(total, apRangeCount(src.layerScale, AP_RANGE_FALLBACK_COUNTS.layerScale, false))
+  total = apMulRanges(total, apRangeCount(src.takeProfitPct, AP_RANGE_FALLBACK_COUNTS.takeProfitPct, false))
+  total = apMulRanges(total, apRangeCount(src.stopLossPct, AP_RANGE_FALLBACK_COUNTS.stopLossPct, false))
+  const sides = Array.isArray(src.sides) ? src.sides.length : 0
+  total = apMulRanges(total, sides > 0 ? sides : 2)
+  return total
+}
+
+/** 自定义四维 + 预设的 TP/SL/sides 合并成后端实际使用的范围（null 维度回落预设）。 */
+export function apMergeRanges(custom: ApRangeSet | Record<ApRangeKey, ApRange> | null | undefined, base: ApRangeSet | null | undefined): ApRangeSet {
+  const c = (custom || {}) as ApRangeSet
+  const b = base || {}
+  return {
+    leverage: c.leverage ?? b.leverage ?? null,
+    maxLayers: c.maxLayers ?? b.maxLayers ?? null,
+    layerStepPct: c.layerStepPct ?? b.layerStepPct ?? null,
+    layerScale: c.layerScale ?? b.layerScale ?? null,
+    takeProfitPct: b.takeProfitPct ?? null,
+    stopLossPct: b.stopLossPct ?? null,
+    sides: b.sides ?? null
+  }
+}
+
+/** 四维范围校验（止盈/止损/方向取预设，页面不暴露）。返回空串表示通过。 */
+export function apValidateRanges(ranges: ApRangeSet | null | undefined): string {
+  if (!ranges) return ''
+  const specs: Array<{ key: ApRangeKey; integral: boolean; min: number; minExclusive: boolean; max: number | null }> = [
+    { key: 'leverage', integral: true, min: 1, minExclusive: false, max: 125 },
+    { key: 'maxLayers', integral: true, min: 1, minExclusive: false, max: 50 },
+    { key: 'layerStepPct', integral: false, min: 0, minExclusive: true, max: null },
+    { key: 'layerScale', integral: false, min: 1, minExclusive: false, max: null }
+  ]
+  for (const spec of specs) {
+    const range = ranges[spec.key]
+    if (!range) continue
+    const label = AP_RANGE_LABELS[spec.key]
+    const min = apRangeNum(range.min); const max = apRangeNum(range.max); const step = apRangeNum(range.step)
+    if (min === null || max === null || step === null) return label + '范围需要同时填写 min / max / step'
+    if (min > max) return label + '范围的 min 不能大于 max'
+    if (spec.integral) {
+      if (!Number.isInteger(min) || !Number.isInteger(max)) return label + '的 min / max 必须是整数'
+      if (!Number.isInteger(step) || step < 1) return label + '的步长必须是 >=1 的整数'
+    } else if (!(step > 0)) {
+      return label + '的步长必须大于 0'
+    }
+    if (spec.minExclusive ? !(min > spec.min) : !(min >= spec.min)) {
+      return label + '的 min 必须' + (spec.minExclusive ? ' > ' : ' >= ') + spec.min
+    }
+    if (spec.max !== null && max > spec.max) return label + '的 max 不能超过 ' + spec.max
+  }
+  return ''
+}
+
 /* 开单类型：页面下拉是两个开关的唯一真源，口径与后端 AutopilotService.orderTypeFlags 一致。
    NONE = 仅回测不开单；SHADOW = 只开影子单；REAL = 只开真实单；BOTH = 影子 + 真实（双轨）。 */
 export type ApOrderType = 'NONE' | 'SHADOW' | 'REAL' | 'BOTH'
@@ -132,6 +293,8 @@ export interface AutopilotConfig {
   maxRealOrders: number
   /* 参数范围预设：决定这一轮遍历哪些范围、回测走哪种策略形态 */
   preset: ApPresetKey
+  /* 自定义四维参数范围（页面可编辑并随配置保存）；null = 沿用预设内置范围 */
+  paramRanges?: ApRangeSet | null
   updatedBy?: string | null
   updatedAt?: string | null
 }
@@ -193,6 +356,7 @@ export interface AutopilotPayload {
   maxRealOrders: number
   preset: string
   actor: string
+  paramRanges?: Record<string, ApRange | null> | null
 }
 
 export type ApPayloadResult = { ok: true; payload: AutopilotPayload } | { ok: false; error: string }
@@ -211,6 +375,7 @@ export const AP_DEFAULTS: AutopilotConfig = {
   orderType: 'SHADOW',
   maxRealOrders: 3,
   preset: 'default',
+  paramRanges: null,
   updatedBy: null,
   updatedAt: null
 }
@@ -244,6 +409,7 @@ export function apNormalizeConfig(raw: unknown): AutopilotConfig {
     orderType: apOrderTypeOf(bool(src.autoShadow, AP_DEFAULTS.autoShadow), bool(src.autoReal, AP_DEFAULTS.autoReal)),
     maxRealOrders: num(src.maxRealOrders, AP_DEFAULTS.maxRealOrders),
     preset: apPresetOf(src.preset),
+    paramRanges: apNormalizeRanges(src.paramRanges),
     updatedBy: typeof src.updatedBy === 'string' ? src.updatedBy : null,
     updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : null
   }
@@ -281,6 +447,8 @@ export function apValidate(config: AutopilotConfig, trading?: AutopilotTrading |
   if (!AP_ORDER_TYPES.some((t) => t.value === config.orderType)) {
     return 'orderType 不是支持的开单类型：' + config.orderType
   }
+  const rangesError = apValidateRanges(config.paramRanges)
+  if (rangesError) return rangesError
   if (config.orderType !== 'NONE' && !config.autoPromote) {
     return '开单类型不是「仅回测」时，必须打开 autoPromote（影子/真实单都挂在提升后的策略上）'
   }
@@ -314,7 +482,8 @@ export function apBuildPayload(config: AutopilotConfig, actor: string,
       orderType: config.orderType,
       maxRealOrders: config.maxRealOrders,
       preset: apPresetOf(config.preset),
-      actor: String(actor || '').trim() || 'web'
+      actor: String(actor || '').trim() || 'web',
+      paramRanges: config.paramRanges ? apFourRanges(config.paramRanges) : null
     }
   }
 }

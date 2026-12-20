@@ -223,7 +223,7 @@ describe('OrdersView 里的订单中心 tab', () => {
 
     /* 首屏只查运行中的订单，不碰交易所镜像 */
     expect(apiGet).toHaveBeenCalledTimes(1)
-    expect(apiGet).toHaveBeenCalledWith(EP.accountRunning, { kind: 'all', limit: 100 })
+    expect(apiGet).toHaveBeenCalledWith(EP.accountRunning, { kind: 'all', limit: 100 }, expect.any(AbortSignal))
     expect(apiPost).not.toHaveBeenCalled()
 
     await w.find('[data-tab="pending"]').trigger('click')
@@ -239,7 +239,7 @@ describe('OrdersView 里的订单中心 tab', () => {
       instType: 'SWAP',
       limit: 100,
       offset: 0
-    })
+    }, expect.any(AbortSignal))
     expect(w.findAll('#orders-tabs .tab').length).toBe(7)
     expect(w.find('[data-tab="strategy"]').exists()).toBe(false)
     expect(w.find('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
@@ -253,19 +253,19 @@ describe('OrdersView 里的订单中心 tab', () => {
 
     await w.find('[data-tab="positions"]').trigger('click')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.accountExchangePositions, { instType: 'SWAP', limit: 100, offset: 0 })
+    expect(apiGet).toHaveBeenCalledWith(EP.accountExchangePositions, { instType: 'SWAP', limit: 100, offset: 0 }, expect.any(AbortSignal))
 
     await w.find('[data-tab="fills"]').trigger('click')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.accountExchangeFills, { instType: 'SWAP', limit: 100, offset: 0 })
+    expect(apiGet).toHaveBeenCalledWith(EP.accountExchangeFills, { instType: 'SWAP', limit: 100, offset: 0 }, expect.any(AbortSignal))
 
     await w.find('[data-tab="borrow"]').trigger('click')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.accountBorrowRepay, { limit: 100 })
+    expect(apiGet).toHaveBeenCalledWith(EP.accountBorrowRepay, { limit: 100 }, expect.any(AbortSignal))
 
     await w.find('[data-tab="bills"]').trigger('click')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.accountBills, { limit: 100 })
+    expect(apiGet).toHaveBeenCalledWith(EP.accountBills, { limit: 100 }, expect.any(AbortSignal))
 
     await w.find('[data-tab="history"]').trigger('click')
     await flushPromises()
@@ -274,7 +274,7 @@ describe('OrdersView 里的订单中心 tab', () => {
       instType: 'SWAP',
       limit: 100,
       offset: 0
-    })
+    }, expect.any(AbortSignal))
 
     /* 切回已加载的 tab 不再请求 */
     await w.find('[data-tab="positions"]').trigger('click')

@@ -1,16 +1,4 @@
-/* 影子交易页纯逻辑（1:1 对应 legacy app.js 4443-4507 帮助函数与 4511-4999 页面逻辑） */
-import {
-  badge,
-  esc,
-  fmtInt,
-  fmtMoney,
-  fmtNum,
-  fmtShortTime,
-  fmtTime,
-  isNil,
-  parseServerTime
-} from '../../lib/format'
-import { CHART_FONT, COLOR_AXIS, COLOR_GRID } from '../../lib/labels'
+import { esc, fmtInt, fmtMoney, fmtNum, fmtPct, fmtShortTime, fmtTime, isNil } from '../../lib/format'
 
 export interface Col {
   title: string
@@ -19,49 +7,25 @@ export interface Col {
   render?: (row: any) => string
 }
 
+/* 兼容旧导出：新页面使用服务端分页，不再依赖这些上限 */
 export const SHADOW_POS_LIMIT = 100
 export const SHADOW_ORDER_LIMIT = 50
 export const SHADOW_PF_LIMIT = 200
 export const SHADOW_PF_SHOW = 20
 export const SHADOW_POLL_MS = 5000
 
-/* 体检/门禁 level 徽章：OK / WARN / FAIL / PASS / BLOCK 直接映射 data-status */
-export function levelBadge(level: unknown): string {
-  const s = isNil(level) ? 'UNKNOWN' : String(level).toUpperCase()
-  return '<span class="badge" data-status="' + esc(s) + '">' + esc(s) + '</span>'
-}
+export const SHADOW_TRADES_LIMIT = 20
+export const SHADOW_EXEC_LIMIT = 50
+export const SHADOW_CASH_LIMIT = 50
+export const SHADOW_CURVE_LIMIT = 300
+export const SHADOW_SNAPSHOT_SHOW = 10
 
-/* 方向单元格：long/buy 绿、short/sell 红 */
-export function sideCell(side: unknown): string {
-  const s = isNil(side) ? '' : String(side).toLowerCase()
-  const label = isNil(side) ? '-' : String(side)
-  if (s === 'long' || s === 'buy') return '<span class="val-pos">' + esc(label) + '</span>'
-  if (s === 'short' || s === 'sell') return '<span class="val-neg">' + esc(label) + '</span>'
-  return esc(label)
-}
+const COLOR_AXIS = '#94a3b8'
+const COLOR_GRID = 'rgba(148,163,184,0.22)'
+const CHART_FONT = '11px sans-serif'
 
-/* 正负金额：正绿负红，便于扫盈亏列 */
-export function signedMoney(v: unknown): string {
-  if (isNil(v)) return '-'
-  const n = Number(v)
-  if (!isFinite(n)) return esc(String(v))
-  const txt = fmtMoney(n)
-  if (n > 0) return '<span class="val-pos">+' + esc(txt) + '</span>'
-  if (n < 0) return '<span class="val-neg">' + esc(txt) + '</span>'
-  return esc(txt)
-}
+export type PnlTone = 'val-pos' | 'val-neg' | ''
 
-export type PnlTone = '' | 'val-pos' | 'val-neg'
-
-/* 账本盈亏文案：正数带 +，统一 USD 后缀；缺失 '-'、非有限值原样 */
-export function pnlUsd(v: unknown): string {
-  if (isNil(v)) return '-'
-  const n = Number(v)
-  if (!isFinite(n)) return String(v)
-  return (n > 0 ? '+' : '') + fmtMoney(n) + ' USD'
-}
-
-/* 正绿负红，0 与缺失不着色（统计卡与表格共用） */
 export function pnlTone(v: unknown): PnlTone {
   if (isNil(v)) return ''
   const n = Number(v)
@@ -69,57 +33,186 @@ export function pnlTone(v: unknown): PnlTone {
   return n > 0 ? 'val-pos' : 'val-neg'
 }
 
-/* 时间字段：毫秒数或服务端 ISO 字符串都能显示成本地时间 */
-export function timeText(value: unknown): string {
-  if (isNil(value)) return '-'
-  const raw = String(value)
-  let ms = NaN
-  if (raw.indexOf('-') < 0) {
-    const n = Number(raw)
-    if (isFinite(n)) ms = n
-  } else {
-    ms = parseServerTime(raw)
-  }
+export function pnlUsd(v: unknown): string {
+  if (isNil(v)) return '-'
+  const n = Number(v)
+  if (!isFinite(n)) return '-'
+  return (n > 0 ? '+' : '') + fmtMoney(n) + ' USD'
+}
+
+export function signedMoney(v: unknown): string {
+  if (isNil(v)) return '<span class="muted">-</span>'
+  const n = Number(v)
+  if (!isFinite(n)) return '<span class="muted">-</span>'
+  const tone = pnlTone(n)
+  const text = (n > 0 ? '+' : '') + fmtMoney(n)
+  return '<span class="mono ' + (tone || '') + '">' + esc(text) + '</span>'
+}
+
+export function timeText(v: unknown): string {
+  if (isNil(v)) return '-'
+  if (typeof v === 'number') return fmtTime(v)
+  const s = String(v)
+  if (/^\d+$/.test(s)) return fmtTime(Number(s))
+  const ms = Date.parse(s)
+  if (!isFinite(ms)) return s
   return fmtTime(ms)
 }
 
-/* prettyJson：字符串先尝试解析，失败原样；对象缩进 2 */
-export function prettyJson(value: unknown): string {
-  if (isNil(value)) return '-'
-  if (typeof value === 'string') {
+export function prettyJson(v: unknown): string {
+  if (isNil(v)) return '-'
+  if (typeof v === 'string') {
     try {
-      const parsed = JSON.parse(value)
-      return JSON.stringify(parsed, null, 2)
+      return JSON.stringify(JSON.parse(v), null, 2)
     } catch {
-      return value
+      return v
     }
   }
   try {
-    return JSON.stringify(value, null, 2)
+    return JSON.stringify(v, null, 2)
   } catch {
-    return String(value)
+    return String(v)
   }
 }
 
-/* metric 是 JSON 字符串：折叠展示；解析不出就原样给出 */
-export function metricFold(metric: unknown): string {
-  if (isNil(metric)) return '<span class="muted">-</span>'
-  return (
-    '<details class="metric-fold"><summary class="hint">metric</summary>' +
-    '<pre class="json-out">' + esc(prettyJson(metric)) + '</pre></details>'
-  )
-}
-
-/* 多接口并发时把 Error 挑出来拼成一条提示 */
-export function collectErrors(values: unknown[]): string {
-  const parts: string[] = []
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i]
-    if (v instanceof Error && v.message) parts.push(v.message)
+export function metricFold(v: unknown): string {
+  if (isNil(v) || v === '') return '<span class="muted">-</span>'
+  let pretty: string
+  try {
+    pretty = JSON.stringify(typeof v === 'string' ? JSON.parse(v) : v, null, 2)
+  } catch {
+    pretty = String(v)
   }
-  return parts.join('；')
+  return '<details class="metric-fold"><summary>指标</summary><pre>' + esc(pretty) + '</pre></details>'
 }
 
+export function collectErrors(errors: unknown[]): string {
+  return (Array.isArray(errors) ? errors : [])
+    .map(e => (e instanceof Error ? e.message : typeof e === 'string' ? e : ''))
+    .filter(Boolean)
+    .join('；')
+}
+
+export function levelBadge(level: unknown): string {
+  const v = String(level ?? '').toUpperCase()
+  if (!v) return '<span class="badge">-</span>'
+  const cls = v === 'OK' || v === 'PASS' || v === 'INFO' ? 'badge badge-ok' : v === 'WARN' ? 'badge badge-warn' : v === 'FAIL' || v === 'ERROR' ? 'badge badge-danger' : 'badge'
+  const text = v === 'OK' ? '正常' : v === 'WARN' ? '警告' : v === 'FAIL' ? '异常' : v === 'INFO' ? '信息' : v
+  return '<span class="' + cls + '">' + esc(text) + '</span>'
+}
+
+function badge(text: unknown, tone = ''): string {
+  if (isNil(text)) return '<span class="muted">-</span>'
+  return '<span class="badge ' + tone + '">' + esc(text) + '</span>'
+}
+
+export function sideLabel(side: unknown): string {
+  const s = String(side ?? '').toLowerCase()
+  if (s === 'long' || s === 'buy') return s === 'long' ? '做多' : '买入'
+  if (s === 'short' || s === 'sell') return s === 'short' ? '做空' : '卖出'
+  return s ? String(side) : '-'
+}
+
+export function sideCell(side: unknown): string {
+  const s = String(side ?? '').toLowerCase()
+  const cls = s === 'long' || s === 'buy' ? 'val-pos' : s === 'short' || s === 'sell' ? 'val-neg' : ''
+  return '<span class="mono ' + cls + '">' + esc(sideLabel(side)) + '</span>'
+}
+
+const ACTION_LABELS: Record<string, string> = {
+  OPEN: '开仓',
+  ADD: '加仓',
+  CLOSE: '平仓',
+  COPY_OPEN: '复制开仓',
+  LAYER: '逆势加仓',
+  TP: '止盈',
+  SL: '止损',
+  LIQUIDATION: '强制平仓',
+  TIMEOUT: '超时平仓',
+  MANUAL_CLOSE: '手动平仓',
+  CLOSE_ALL: '全部平仓',
+  RESET: '重置账本',
+  LEGACY: '历史回填',
+  LEGACY_DUPLICATE: '历史重复清理'
+}
+
+export function actionLabel(v: unknown): string {
+  if (isNil(v) || v === '') return '-'
+  const key = String(v).toUpperCase()
+  return ACTION_LABELS[key] || String(v)
+}
+
+export function reasonLabel(v: unknown): string {
+  return actionLabel(v)
+}
+
+export function statusLabel(v: unknown): string {
+  if (isNil(v) || v === '') return '-'
+  const key = String(v).toUpperCase()
+  const map: Record<string, string> = {
+    OPEN: '持仓中',
+    CLOSED: '已平仓',
+    FILLED: '已成交',
+    CANCELED: '已撤单',
+    CANCELLED: '已撤单',
+    REJECTED: '已拒绝',
+    PARTIAL: '部分成交'
+  }
+  return map[key] || String(v)
+}
+
+function statusBadge(v: unknown): string {
+  if (isNil(v) || v === '') return '<span class="muted">-</span>'
+  const key = String(v).toUpperCase()
+  const tone = key === 'OPEN' || key === 'FILLED' ? 'badge-ok' : key === 'CLOSED' ? '' : key === 'REJECTED' || key === 'CANCELED' || key === 'CANCELLED' ? 'badge-warn' : ''
+  return badge(statusLabel(v), tone)
+}
+
+export function entryTypeLabel(v: unknown): string {
+  if (isNil(v) || v === '') return '-'
+  const map: Record<string, string> = {
+    INITIAL: '初始资金',
+    MARGIN_LOCK: '锁定保证金',
+    MARGIN_RELEASE: '释放保证金',
+    FEE: '手续费',
+    FUNDING: '资金费',
+    REALIZED_PNL: '已实现盈亏'
+  }
+  return map[String(v).toUpperCase()] || String(v)
+}
+
+export function ownerLabel(v: unknown): string {
+  if (isNil(v) || v === '') return '手动复制'
+  const s = String(v)
+  if (s === 'manual') return '手动复制'
+  if (s.startsWith('strategy:')) return '策略 #' + s.slice('strategy:'.length)
+  return s
+}
+
+export function fmtRatioPct(v: unknown): string {
+  if (isNil(v)) return '—'
+  const n = Number(v)
+  if (!isFinite(n)) return '—'
+  return (n * 100).toFixed(1) + '%'
+}
+
+export function shadowOverviewCards(o: any): Array<{ label: string; value: string; hint: string; tone?: string }> {
+  const s = o || {}
+  const eqTone = pnlTone(s.totalPnlUsd) === 'val-pos' ? 'good' : pnlTone(s.totalPnlUsd) === 'val-neg' ? 'bad' : ''
+  const uTone = pnlTone(s.unrealizedPnlUsd) === 'val-pos' ? 'good' : pnlTone(s.unrealizedPnlUsd) === 'val-neg' ? 'bad' : ''
+  const rTone = pnlTone(s.realizedPnlUsd) === 'val-pos' ? 'good' : pnlTone(s.realizedPnlUsd) === 'val-neg' ? 'bad' : ''
+  const fee = Number(s.feesUsd || 0) + Number(s.fundingUsd || 0)
+  return [
+    { label: '账户权益', value: isNil(s.equityUsd) ? '—' : fmtMoney(s.equityUsd) + ' USD', hint: '初始 ' + fmtMoney(s.initialCapitalUsd ?? 0) + ' · 累计 ' + pnlUsd(s.totalPnlUsd), tone: eqTone },
+    { label: '可用资金', value: isNil(s.availableUsd) ? '—' : fmtMoney(s.availableUsd) + ' USD', hint: '已用保证金 ' + fmtMoney(s.marginUsedUsd ?? 0) + ' · 占用率 ' + fmtRatioPct(s.marginRatio), tone: Number(s.availableUsd) < 0 ? 'bad' : '' },
+    { label: '浮动盈亏', value: pnlUsd(s.unrealizedPnlUsd), hint: '含未扣完的开仓费 ' + fmtMoney(s.openEntryFeeUsd ?? 0), tone: uTone },
+    { label: '累计已实现', value: pnlUsd(s.realizedPnlUsd), hint: '已平仓 ' + fmtInt(s.closedPositions ?? 0) + ' 笔 · 已扣费用', tone: rTone },
+    { label: '费用合计', value: fmtMoney(fee) + ' USD', hint: '手续费 ' + fmtMoney(s.feesUsd ?? 0) + ' · 资金费 ' + fmtMoney(s.fundingUsd ?? 0), tone: fee > 0 ? 'warn' : '' },
+    { label: '名义敞口', value: isNil(s.grossNotionalUsd) ? '—' : fmtMoney(s.grossNotionalUsd) + ' USD', hint: '净敞口 ' + fmtMoney(s.netNotionalUsd ?? 0) + ' · 持仓 ' + fmtInt(s.openPositions ?? 0) + ' 笔' }
+  ]
+}
+
+/* 旧版纯函数导出保留，避免其他页面或测试引用时断裂 */
 export interface StatCard {
   label: string
   value: string
@@ -128,38 +221,19 @@ export interface StatCard {
   tone?: PnlTone
 }
 
-/* 6 张 stat-card（策略数 / 持仓 / 总盈亏 / 已实现 / 最近 tick / 最近体检） */
 export function shadowStatsCards(st: any): StatCard[] {
   const s = st || {}
   const dur = isNil(s.lastTickDurationMs) ? '-' : fmtInt(s.lastTickDurationMs) + ' ms'
   return [
     { label: '策略数', value: fmtInt(s.strategies), sub: '参与影子引擎', time: false },
     { label: '影子持仓', value: fmtInt(s.openPositions), sub: 'OPEN 状态', time: false },
-    {
-      label: '总盈亏',
-      value: pnlUsd(s.totalPnlUsd),
-      sub: '已实现 + 未实现（账本累计）',
-      time: false,
-      tone: pnlTone(s.totalPnlUsd)
-    },
-    {
-      label: '已实现盈亏',
-      value: pnlUsd(s.realizedPnlUsd),
-      sub: isNil(s.closedPositions) ? '账本累计' : '已平仓 ' + fmtInt(s.closedPositions) + ' 笔 · 账本累计',
-      time: false,
-      tone: pnlTone(s.realizedPnlUsd)
-    },
+    { label: '总盈亏', value: pnlUsd(s.totalPnlUsd), sub: '已实现 + 未实现（账本累计）', time: false, tone: pnlTone(s.totalPnlUsd) },
+    { label: '已实现盈亏', value: pnlUsd(s.realizedPnlUsd), sub: isNil(s.closedPositions) ? '账本累计' : '已平仓 ' + fmtInt(s.closedPositions) + ' 笔 · 账本累计', time: false, tone: pnlTone(s.realizedPnlUsd) },
     { label: '最近 tick', value: fmtTime(s.lastTickAtMs), sub: '耗时 ' + dur, time: true },
-    {
-      label: '最近体检',
-      value: fmtTime(s.lastHealthCheckAtMs),
-      sub: isNil(s.lastHealthSummary) ? '尚未体检' : String(s.lastHealthSummary),
-      time: true
-    }
+    { label: '最近体检', value: fmtTime(s.lastHealthCheckAtMs), sub: isNil(s.lastHealthSummary) ? '尚未体检' : String(s.lastHealthSummary), time: true }
   ]
 }
 
-/* 引擎状态卡 kv 6 项 */
 export function shadowStatusKv(st: any): Array<[string, string]> {
   const s = st || {}
   return [
@@ -172,7 +246,6 @@ export function shadowStatusKv(st: any): Array<[string, string]> {
   ]
 }
 
-/* status 里带的组合快照（接口键名是 latestPortfolio，兼容 portfolio） */
 export function statusPortfolio(st: any): any {
   const s = st || {}
   const pf = s.latestPortfolio || s.portfolio
@@ -193,101 +266,138 @@ export function shadowPortfolioKv(pf: any): Array<[string, string]> {
 }
 
 export function shadowPosInfo(n: number): string {
-  return n ? '已加载 ' + n + ' 条 OPEN 持仓（接口无 total 字段，按返回条数判断是否还有更多）' : '暂无数据'
+  return n ? '已加载 ' + n + ' 条 OPEN 持仓' : '暂无数据'
 }
 
 export function shadowOrderInfo(n: number): string {
-  return n ? '已加载 ' + n + ' 条（接口无 total 字段，按返回条数判断是否还有更多）' : '暂无数据'
+  return n ? '已加载 ' + n + ' 条' : '暂无数据'
 }
 
 export function shadowPfMeta(rows: any[]): string {
   const list = Array.isArray(rows) ? rows : []
   const latest = list.length ? list[0] : null
-  if (!latest) return 'GET /portfolio?limit=' + SHADOW_PF_LIMIT
-  return (
-    '已加载 ' + list.length + ' 条 · 最新 equity ' + fmtMoney(latest.equityUsd) +
-    ' / available ' + fmtMoney(latest.availableUsd) + ' · 表内仅列最近 ' +
-    Math.min(list.length, SHADOW_PF_SHOW) + ' 条'
-  )
+  if (!latest) return '暂无组合快照'
+  return '已加载 ' + list.length + ' 条 · 最新权益 ' + fmtMoney(latest.equityUsd) + ' / 可用 ' + fmtMoney(latest.availableUsd)
 }
 
 export function shadowHealthMeta(n: number): string {
-  return n ? '取自 status.latestHealth · ' + n + ' 条' : '取自 status.latestHealth'
+  return n ? '最近一轮体检 · ' + n + ' 条' : '暂无体检结果'
 }
 
-/* ---- 表格列 ---- */
+/* ---- 表格列（中文表头） ---- */
 
 export function shadowPositionCols(): Col[] {
   return [
-    { title: 'instId', render: (r: any) => '<span class="mono">' + esc(r.instId) + '</span>' },
-    { title: 'side', render: (r: any) => sideCell(r.side) },
-    { title: 'sz', num: true, render: (r: any) => esc(fmtNum(r.sz)) },
-    { title: '开仓价', num: true, render: (r: any) => esc(fmtNum(r.entryPx)) },
+    { title: '交易号', render: (r: any) => '<span class="mono">#' + esc(r.id) + '</span>' },
+    { title: '合约', render: (r: any) => '<span class="mono">' + esc(r.instId) + '</span>' },
+    { title: '方向', render: (r: any) => sideCell(r.side) },
+    { title: '来源', render: (r: any) => esc(ownerLabel(r.ownerKey || (r.strategyId ? 'strategy:' + r.strategyId : 'manual'))) },
+    { title: '开仓均价', num: true, render: (r: any) => esc(fmtNum(r.entryPx)) },
     { title: '标记价', num: true, render: (r: any) => esc(fmtNum(r.markPx)) },
-    { title: '未实现盈亏 USD', num: true, render: (r: any) => signedMoney(r.unrealizedPnl) },
-    { title: '杠杆', num: true, render: (r: any) => (isNil(r.leverage) ? '-' : esc(fmtNum(r.leverage)) + 'x') },
-    { title: '强平价', num: true, render: (r: any) => esc(fmtNum(r.liqPx)) },
+    { title: '张数', num: true, render: (r: any) => esc(fmtNum(r.sz)) },
+    { title: '名义 USD', num: true, render: (r: any) => esc(fmtMoney(r.notionalUsd)) },
     { title: '保证金 USD', num: true, render: (r: any) => esc(fmtMoney(r.marginUsd)) },
+    { title: '浮动盈亏 USD', num: true, render: (r: any) => signedMoney(r.unrealizedPnl) },
+    { title: '杠杆/强平', num: true, render: (r: any) => esc((isNil(r.leverage) ? '-' : fmtNum(r.leverage) + 'x') + ' / ' + fmtNum(r.liqPx)) },
+    { title: '加仓层数', num: true, render: (r: any) => esc(fmtInt(r.layersCount ?? 1)) },
     { title: '开仓时间', render: (r: any) => '<span class="mono">' + esc(timeText(r.openedAt)) + '</span>' },
-    {
-      title: '操作',
-      render: (r: any) =>
-        '<button class="btn btn-xs btn-danger" type="button" data-shadow-close="' + esc(r.id) + '">平仓</button>'
-    }
+    { title: '操作', render: (r: any) => '<button class="btn btn-xs btn-danger" type="button" data-shadow-close="' + esc(r.id) + '">平仓</button>' }
   ]
 }
 
-export function shadowOrderCols(): Col[] {
+export function shadowTradeCols(): Col[] {
   return [
-    {
-      title: '时间',
-      render: (r: any) => '<span class="mono">' + esc(timeText(r.decidedAt || r.signalTsMs)) + '</span>'
-    },
-    { title: 'instId', render: (r: any) => '<span class="mono">' + esc(r.instId) + '</span>' },
-    { title: 'side', render: (r: any) => sideCell(r.side) },
-    { title: 'reason', render: (r: any) => '<span class="mono">' + esc(isNil(r.reason) ? '-' : r.reason) + '</span>' },
-    { title: 'status', render: (r: any) => badge(r.status) },
-    { title: 'sz', num: true, render: (r: any) => esc(fmtNum(r.sz)) },
-    { title: 'px', num: true, render: (r: any) => esc(fmtNum(r.px)) },
-    { title: '名义 USD', num: true, render: (r: any) => esc(fmtMoney(r.notionalUsd)) }
+    { title: '交易号', render: (r: any) => '<span class="mono">#' + esc(r.id) + '</span>' },
+    { title: '合约', render: (r: any) => '<span class="mono">' + esc(r.instId) + '</span>' },
+    { title: '方向', render: (r: any) => sideCell(r.side) },
+    { title: '来源', render: (r: any) => esc(ownerLabel(r.ownerKey || (r.strategyId ? 'strategy:' + r.strategyId : 'manual'))) },
+    { title: '状态', render: (r: any) => statusBadge(r.status) },
+    { title: '开仓均价', num: true, render: (r: any) => esc(fmtNum(r.entryPx)) },
+    { title: '平仓价', num: true, render: (r: any) => esc(fmtNum(r.exitPx)) },
+    { title: '张数', num: true, render: (r: any) => esc(fmtNum(r.sz)) },
+    { title: '名义 USD', num: true, render: (r: any) => esc(fmtMoney(r.notionalUsd)) },
+    { title: '保证金 USD', num: true, render: (r: any) => esc(fmtMoney(r.marginUsd)) },
+    { title: '已实现盈亏 USD', num: true, render: (r: any) => signedMoney(r.realizedPnlUsd) },
+    { title: '手续费 USD', num: true, render: (r: any) => esc(fmtMoney(r.feeUsd)) },
+    { title: '资金费 USD', num: true, render: (r: any) => esc(fmtMoney(r.fundingUsd)) },
+    { title: '开仓时间', render: (r: any) => '<span class="mono">' + esc(timeText(r.openedAt)) + '</span>' },
+    { title: '平仓时间', render: (r: any) => '<span class="mono">' + esc(timeText(r.closedAt)) + '</span>' },
+    { title: '平仓原因', render: (r: any) => esc(reasonLabel(r.closeReason)) }
+  ]
+}
+
+export function shadowExecutionCols(): Col[] {
+  return [
+    { title: '订单号', render: (r: any) => '<span class="mono">#' + esc(r.id) + '</span>' },
+    { title: '交易号', render: (r: any) => '<span class="mono">' + (isNil(r.tradeId) ? '-' : '#' + esc(r.tradeId)) + '</span>' },
+    { title: '时间', render: (r: any) => '<span class="mono">' + esc(timeText(r.decidedAt || r.signalTsMs)) + '</span>' },
+    { title: '合约', render: (r: any) => '<span class="mono">' + esc(r.instId) + '</span>' },
+    { title: '动作', render: (r: any) => '<span class="badge">' + esc(actionLabel(r.action || r.reason)) + '</span>' },
+    { title: '方向', render: (r: any) => sideCell(r.side) },
+    { title: '成交价', num: true, render: (r: any) => esc(fmtNum(r.px)) },
+    { title: '张数', num: true, render: (r: any) => esc(fmtNum(r.sz)) },
+    { title: '名义 USD', num: true, render: (r: any) => esc(fmtMoney(r.notionalUsd)) },
+    { title: '手续费 USD', num: true, render: (r: any) => esc(fmtMoney(r.feeUsd)) },
+    { title: '资金费 USD', num: true, render: (r: any) => esc(fmtMoney(r.fundingUsd)) },
+    { title: '毛盈亏 USD', num: true, render: (r: any) => signedMoney(r.grossPnlUsd) },
+    { title: '净盈亏 USD', num: true, render: (r: any) => signedMoney(r.realizedPnlUsd) },
+    { title: '状态', render: (r: any) => statusBadge(r.status) },
+    { title: '触发原因', render: (r: any) => esc(reasonLabel(r.reason)) }
+  ]
+}
+
+export function shadowCashCols(): Col[] {
+  return [
+    { title: '流水号', render: (r: any) => '<span class="mono">#' + esc(r.id) + '</span>' },
+    { title: '时间', render: (r: any) => '<span class="mono">' + esc(timeText(r.tsMs || r.createdAt)) + '</span>' },
+    { title: '类型', render: (r: any) => '<span class="badge">' + esc(entryTypeLabel(r.entryType)) + '</span>' },
+    { title: '金额 USD', num: true, render: (r: any) => signedMoney(r.amountUsd) },
+    { title: '变动后余额 USD', num: true, render: (r: any) => esc(fmtMoney(r.balanceAfterUsd)) },
+    { title: '交易号', render: (r: any) => '<span class="mono">' + (isNil(r.tradeId) ? '-' : '#' + esc(r.tradeId)) + '</span>' },
+    { title: '订单号', render: (r: any) => '<span class="mono">' + (isNil(r.orderId) ? '-' : '#' + esc(r.orderId)) + '</span>' },
+    { title: '备注', render: (r: any) => esc(isNil(r.note) ? '-' : r.note) }
   ]
 }
 
 export function shadowPortfolioCols(): Col[] {
   return [
     { title: '时间', render: (r: any) => '<span class="mono">' + esc(timeText(r.tsMs)) + '</span>' },
-    { title: 'equity USD', num: true, render: (r: any) => esc(fmtMoney(r.equityUsd)) },
-    { title: 'available USD', num: true, render: (r: any) => esc(fmtMoney(r.availableUsd)) },
-    { title: '持仓数', num: true, render: (r: any) => esc(fmtInt(r.positionCount)) },
-    { title: 'gross 名义', num: true, render: (r: any) => esc(fmtMoney(r.grossNotionalUsd)) },
-    { title: 'net 名义', num: true, render: (r: any) => esc(fmtMoney(r.netNotionalUsd)) },
-    { title: '未实现盈亏 USD', num: true, render: (r: any) => signedMoney(r.unrealizedPnlUsd) }
+    { title: '权益 USD', num: true, render: (r: any) => esc(fmtMoney(r.equityUsd)) },
+    { title: '可用资金 USD', num: true, render: (r: any) => esc(fmtMoney(r.availableUsd)) },
+    { title: '现金 USD', num: true, render: (r: any) => esc(fmtMoney(r.cashUsd)) },
+    { title: '保证金 USD', num: true, render: (r: any) => esc(fmtMoney(r.marginUsedUsd)) },
+    { title: '浮动盈亏 USD', num: true, render: (r: any) => signedMoney(r.unrealizedPnlUsd) },
+    { title: '已实现 USD', num: true, render: (r: any) => signedMoney(r.realizedPnlUsd) },
+    { title: '费用 USD', num: true, render: (r: any) => esc(fmtMoney(r.feesUsd)) },
+    { title: '名义敞口 USD', num: true, render: (r: any) => esc(fmtMoney(r.grossNotionalUsd)) },
+    { title: '持仓数', num: true, render: (r: any) => esc(fmtInt(r.positionCount)) }
   ]
+}
+
+/* 旧导出保留：订单列已升级为执行明细中文列 */
+export function shadowOrderCols(): Col[] {
+  return shadowExecutionCols()
 }
 
 export function shadowHealthCols(): Col[] {
   return [
-    { title: '规则 rule', render: (r: any) => '<span class="mono">' + esc(r.rule) + '</span>' },
-    { title: 'level', render: (r: any) => levelBadge(r.level) },
-    { title: 'scope', render: (r: any) => '<span class="mono">' + esc(r.scope) + '</span>' },
-    {
-      title: 'instId',
-      render: (r: any) => '<span class="mono">' + esc(isNil(r.instId) ? '-' : r.instId) + '</span>'
-    },
-    { title: 'message', render: (r: any) => esc(isNil(r.message) ? '-' : r.message) },
-    { title: 'metric', render: (r: any) => metricFold(r.metric) }
+    { title: '规则', render: (r: any) => '<span class="mono">' + esc(r.rule) + '</span>' },
+    { title: '级别', render: (r: any) => levelBadge(r.level) },
+    { title: '范围', render: (r: any) => '<span class="mono">' + esc(r.scope) + '</span>' },
+    { title: '合约', render: (r: any) => '<span class="mono">' + esc(isNil(r.instId) ? '-' : r.instId) + '</span>' },
+    { title: '说明', render: (r: any) => esc(isNil(r.message) ? '-' : r.message) },
+    { title: '指标', render: (r: any) => metricFold(r.metric) }
   ]
 }
 
 /* ---- 组合曲线 ---- */
 
-/* 取最近 200 条并按时间正序（接口按时间倒序返回） */
+/* 兼容旧调用：把倒序快照转正序；新接口已按时间正序返回 */
 export function equityPoints(rows: any[]): any[] {
   const all = Array.isArray(rows) ? rows : []
   return all.slice(0, SHADOW_PF_LIMIT).slice().reverse()
 }
 
-/* 曲线取值区间；无有效 equityUsd 返回 null */
 export function equityExtent(pts: any[]): { min: number; max: number } | null {
   let min = Infinity
   let max = -Infinity
@@ -307,7 +417,33 @@ export function equityExtent(pts: any[]): { min: number; max: number } | null {
   return { min, max }
 }
 
-/* 组合曲线：canvas 折线（与 legacy shadowDrawEquity 逐行等价） */
+/* SVG 折线路径：视图坐标 0..width / 0..height */
+export function buildEquityPath(pts: any[], width: number, height: number, initial?: number | null): { line: string; area: string; extent: { min: number; max: number }; coords: Array<{ x: number; y: number; row: any }> } | null {
+  const valid = (Array.isArray(pts) ? pts : []).filter(p => p && isFinite(Number(p.equityUsd)))
+  if (!valid.length) return null
+  const ext = equityExtent(valid)
+  if (!ext) return null
+  let min = ext.min
+  let max = ext.max
+  if (initial !== null && initial !== undefined && isFinite(Number(initial))) {
+    const iv = Number(initial)
+    if (iv < min) min = iv
+    if (iv > max) max = iv
+  }
+  const span = max - min || 1
+  const padX = 8
+  const padY = 12
+  const plotW = Math.max(1, width - padX * 2)
+  const plotH = Math.max(1, height - padY * 2)
+  const xOf = (i: number) => valid.length <= 1 ? width / 2 : padX + (i / (valid.length - 1)) * plotW
+  const yOf = (v: number) => padY + plotH - ((v - min) / span) * plotH
+  const coords = valid.map((row, i) => ({ x: xOf(i), y: yOf(Number(row.equityUsd)), row }))
+  const line = coords.map((c, i) => (i === 0 ? 'M' : 'L') + c.x.toFixed(2) + ' ' + c.y.toFixed(2)).join(' ')
+  const area = line + ' L' + coords[coords.length - 1].x.toFixed(2) + ' ' + (height - padY).toFixed(2) + ' L' + coords[0].x.toFixed(2) + ' ' + (height - padY).toFixed(2) + ' Z'
+  return { line, area, extent: { min, max }, coords }
+}
+
+/* 旧 canvas 绘制保留给兼容调用；新页面用 SVG 以支持原生 tooltip */
 export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): void {
   if (!canvas) return
   const wrap = canvas.parentNode as HTMLElement | null
@@ -327,7 +463,6 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
   if (!ctx) return
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, w, h)
-
   const pts = equityPoints(rows)
   if (!pts.length) {
     ctx.fillStyle = COLOR_AXIS
@@ -337,14 +472,12 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
     ctx.fillText('暂无组合快照', w / 2, h / 2)
     return
   }
-
   const padL = 74
   const padR = 16
   const padT = 14
   const padB = 26
   const plotW = Math.max(20, w - padL - padR)
   const plotH = Math.max(20, h - padT - padB)
-
   const extent = equityExtent(pts)
   if (!extent) {
     ctx.fillStyle = COLOR_AXIS
@@ -357,15 +490,11 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
   const min = extent.min
   const max = extent.max
   const yOf = (v: number): number => padT + plotH - ((v - min) / (max - min)) * plotH
-  const xOf = (i: number): number =>
-    pts.length <= 1 ? padL + plotW / 2 : padL + (i / (pts.length - 1)) * plotW
-
-  /* 横向网格 + y 轴刻度 */
+  const xOf = (i: number): number => pts.length <= 1 ? padL + plotW / 2 : padL + (i / (pts.length - 1)) * plotW
   ctx.font = CHART_FONT
   ctx.lineWidth = 1
-  const gridRows = 4
-  for (let i = 0; i <= gridRows; i++) {
-    const v = min + (max - min) * (i / gridRows)
+  for (let i = 0; i <= 4; i++) {
+    const v = min + (max - min) * (i / 4)
     const y = yOf(v)
     ctx.strokeStyle = COLOR_GRID
     ctx.beginPath()
@@ -377,8 +506,6 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
     ctx.textBaseline = 'middle'
     ctx.fillText(fmtMoney(v), padL - 8, y)
   }
-
-  /* x 轴：首 / 中 / 尾三个时间刻度 */
   const marks = [0, Math.floor((pts.length - 1) / 2), pts.length - 1]
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
@@ -394,8 +521,6 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
     ctx.fillStyle = COLOR_AXIS
     ctx.fillText(fmtShortTime(Number(pts[idx].tsMs)), x, padT + plotH + 6)
   }
-
-  /* 净值折线 */
   ctx.strokeStyle = '#2f6fed'
   ctx.lineWidth = 1.6
   ctx.beginPath()
@@ -413,8 +538,6 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
     }
   }
   ctx.stroke()
-
-  /* 最新点标记 */
   const lastV = Number(pts[pts.length - 1].equityUsd)
   if (isFinite(lastV)) {
     ctx.fillStyle = '#2f6fed'
@@ -422,4 +545,11 @@ export function drawEquityChart(canvas: HTMLCanvasElement | null, rows: any[]): 
     ctx.arc(xOf(pts.length - 1), yOf(lastV), 2.6, 0, Math.PI * 2)
     ctx.fill()
   }
+}
+
+export function fmtSignedPct(v: unknown): string {
+  if (isNil(v)) return '—'
+  const n = Number(v)
+  if (!isFinite(n)) return '—'
+  return (n > 0 ? '+' : '') + fmtPct(n).replace('+', '')
 }

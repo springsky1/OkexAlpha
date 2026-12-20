@@ -2,7 +2,10 @@ package com.okexalpha.repository;
 
 import java.sql.ResultSet;
 import java.time.OffsetDateTime;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -107,6 +110,19 @@ public class HealthVerdictRepository {
                 MAPPER, objectKind, objectId, limit);
     }
 
+    /** 同类对象一次往返，各自取最近 limit 条。LATERAL 可按对象索引逐个截断，无需扫描整层流水。 */
+    public List<HealthVerdictRow> recentForObjects(String kind, Set<String> ids, int limit) {
+        return jdbcTemplate.query("""
+                SELECT v.* FROM unnest(?::text[]) AS wanted(id)
+                CROSS JOIN LATERAL (
+                    SELECT %s FROM okx_health_verdict
+                    WHERE object_kind = ? AND object_id = wanted.id
+                    ORDER BY checked_at DESC, id DESC LIMIT ?
+                ) AS v
+                ORDER BY v.object_id, v.checked_at DESC, v.id DESC
+                """.formatted(COLUMNS), MAPPER, ids.toArray(String[]::new), kind, limit);
+    }
+
     /** 按规则查最近若干条（校准阈值时按规则看误报率）。 */
     public List<HealthVerdictRow> recentByRule(String rule, int limit) {
         return jdbcTemplate.query(
@@ -127,27 +143,32 @@ public class HealthVerdictRepository {
                 MAPPER, limit);
     }
 
-    /**
-     * 某规则在窗口内的准确率：返回 [命中数, 已回填数]。
-     *
-     * <p>用来回答「这条规则到底靠不靠谱」——命中率长期低于两成的规则，要么阈值太松，要么假设错了。</p>
-     */
-    public long[] accuracy(String rule, int days) {
-        List<java.util.Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT count(*) FILTER (WHERE outcome_24h = 'HIT') AS hits, "
-                        + "count(*) FILTER (WHERE outcome_24h IS NOT NULL) AS total "
-                        + "FROM okx_health_verdict WHERE rule = ? "
-                        + "AND checked_at > now() - (? || ' days')::interval",
-                rule, days);
-        if (rows.isEmpty()) {
-            return new long[] {0L, 0L};
-        }
-        java.util.Map<String, Object> row = rows.get(0);
-        return new long[] {toLong(row.get("hits")), toLong(row.get("total"))};
+    /** total 延续旧口径：所有非空 24h 结果，包括 UNKNOWN、N/A。 */
+    public record AccuracyCounts(long hits, long total, long misses, long unknownCount,
+            long notApplicableCount, long pendingCount) {
+        public static final AccuracyCounts EMPTY = new AccuracyCounts(0, 0, 0, 0, 0, 0);
     }
 
-    private static long toLong(Object value) {
-        return value instanceof Number n ? n.longValue() : 0L;
+    /** 按判定时间取窗口，一次扫描统计全部规则；NULL 表示尚未回填 24h 结果。 */
+    public Map<String, AccuracyCounts> accuracyByRule(int days) {
+        Map<String, AccuracyCounts> counts = new HashMap<>();
+        jdbcTemplate.query("""
+                SELECT rule,
+                       count(*) FILTER (WHERE outcome_24h = 'HIT') AS hits,
+                       count(*) FILTER (WHERE outcome_24h IS NOT NULL) AS total,
+                       count(*) FILTER (WHERE outcome_24h = 'MISS') AS misses,
+                       count(*) FILTER (WHERE outcome_24h = 'UNKNOWN') AS unknown_count,
+                       count(*) FILTER (WHERE outcome_24h = 'N/A') AS not_applicable_count,
+                       count(*) FILTER (WHERE outcome_24h IS NULL) AS pending_count
+                FROM okx_health_verdict
+                WHERE checked_at > now() - ? * interval '1 day'
+                GROUP BY rule
+                """, rs -> {
+                    counts.put(rs.getString("rule"), new AccuracyCounts(rs.getLong("hits"), rs.getLong("total"),
+                            rs.getLong("misses"), rs.getLong("unknown_count"), rs.getLong("not_applicable_count"),
+                            rs.getLong("pending_count")));
+                }, days);
+        return counts;
     }
 
     /**

@@ -69,7 +69,10 @@ class MartingaleBotServiceTest {
 
     private static final String INST = "ARX-USDT-SWAP";
 
-    /** 每张名义 1.7U、最小 1 张 → 首单先按 2U 下限发出，被官方拒后抬到 2×1.7=3.4U。 */
+    /**
+     * 每张名义 1.7U、最小 1 张、杠杆 1 → 最小张数保证金 1.7U，
+     * 首单真实下限 = ceil2(1.5 × 1.7) = 2.55U（不再是历史常量 2U）。
+     */
     private static MinOrderRow minOrder() {
         return new MinOrderRow(INST, "SWAP", "USDT", 10d, "ARX", 1d, 1d, 1d, 0.0001d, 0.17d,
                 1.7d, 1.7d, 1d, true, null);
@@ -80,17 +83,15 @@ class MartingaleBotServiceTest {
     }
 
     @Test
-    @DisplayName("首单金额被官方拒绝时抬高金额重试，取被接受的金额与 algoId")
-    void retriesWithHigherInitOrdAmtWhenExchangeRejectsMinimum() {
+    @DisplayName("首单按实测公式发出：ceil2(1.5 × 最小张数保证金)，不是历史常量 2U")
+    void initOrdAmtFollowsMeasuredFloor() {
         OkxTradeClient tradeClient = Mockito.mock(OkxTradeClient.class);
         ShadowRepository shadowRepository = Mockito.mock(ShadowRepository.class);
         StrategyRepository strategyRepository = Mockito.mock(StrategyRepository.class);
         ShadowEngine shadowEngine = Mockito.mock(ShadowEngine.class);
         given(shadowRepository.findMinOrder(INST)).willReturn(minOrder());
         given(shadowEngine.defaultParams()).willReturn(params(1));
-        given(tradeClient.createDcaBot(any()))
-                .willThrow(new OkxApiException(OkxApiException.Kind.UPSTREAM_ERROR, "1", 200, "okx trade error 1: ", null))
-                .willReturn(List.of(created("4124804902344380416")));
+        given(tradeClient.createDcaBot(any())).willReturn(List.of(created("4124804902344380416")));
         MartingaleBotService service = new MartingaleBotService(tradeClient, shadowRepository, strategyRepository,
                 shadowEngine);
 
@@ -99,12 +100,35 @@ class MartingaleBotServiceTest {
         assertThat(out.get("algoId")).isEqualTo("4124804902344380416");
         @SuppressWarnings("unchecked")
         Map<String, Object> paramsMap = (Map<String, Object>) out.get("params");
-        assertThat(paramsMap.get("initOrdAmt")).isEqualTo("3.4");
+        // 1.5 × 1.7 = 2.55
+        assertThat(paramsMap.get("initOrdAmt")).isEqualTo("2.55");
 
         ArgumentCaptor<Map<String, Object>> bodies = ArgumentCaptor.forClass(Map.class);
-        Mockito.verify(tradeClient, Mockito.times(2)).createDcaBot(bodies.capture());
-        assertThat(bodies.getAllValues().get(0).get("initOrdAmt")).isEqualTo("2");
-        assertThat(bodies.getAllValues().get(1).get("initOrdAmt")).isEqualTo("3.4");
+        Mockito.verify(tradeClient, Mockito.times(1)).createDcaBot(bodies.capture());
+        assertThat(bodies.getValue().get("initOrdAmt")).isEqualTo("2.55");
+    }
+
+    @Test
+    @DisplayName("加仓金额覆盖到最后一层加仓的价格跨度")
+    void safetyOrdAmtCoversLastLayerSpan() {
+        OkxTradeClient tradeClient = Mockito.mock(OkxTradeClient.class);
+        ShadowRepository shadowRepository = Mockito.mock(ShadowRepository.class);
+        StrategyRepository strategyRepository = Mockito.mock(StrategyRepository.class);
+        ShadowEngine shadowEngine = Mockito.mock(ShadowEngine.class);
+        given(shadowRepository.findMinOrder(INST)).willReturn(minOrder());
+        given(shadowEngine.defaultParams()).willReturn(params(1));
+        given(tradeClient.createDcaBot(any())).willReturn(List.of(created("4124804902344380420")));
+        MartingaleBotService service = new MartingaleBotService(tradeClient, shadowRepository, strategyRepository,
+                shadowEngine);
+
+        Map<String, Object> out = service.create(INST, null, null);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> paramsMap = (Map<String, Object>) out.get("params");
+        // 首单 2.55 × (1 + 2 层 × 3%) = 2.703 → 2.71；layerScale 1.5 时几何放大 3.83 更大，取 3.83
+        double init = Double.parseDouble((String) paramsMap.get("initOrdAmt"));
+        double safety = Double.parseDouble((String) paramsMap.get("safetyOrdAmt"));
+        assertThat(safety).isGreaterThanOrEqualTo(init * (1d + 2 * 0.03) - 0.01d);
     }
 
     @Test
@@ -212,5 +236,53 @@ class MartingaleBotServiceTest {
         return new CoinProfile(INST, 1, java.time.OffsetDateTime.now(), null, null, sigma1hPct, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
                 30, CoinProfile.SOURCE_SELF, false, 1d, 1d, 1d, 10d, 50d, CoinProfile.QUALITY_GOOD, null);
+    }
+
+    @Test
+    @DisplayName("马丁子订单：先取周期列表，再按每个 cycleId 拉取，不再发送 algoClOrdId")
+    void subOrdersWalksEveryCycleWithCycleId() {
+        OkxTradeClient tradeClient = Mockito.mock(OkxTradeClient.class);
+        ShadowRepository shadowRepository = Mockito.mock(ShadowRepository.class);
+        StrategyRepository strategyRepository = Mockito.mock(StrategyRepository.class);
+        ShadowEngine shadowEngine = Mockito.mock(ShadowEngine.class);
+        given(tradeClient.dcaCycles("contract_dca", "4179", 100)).willReturn(List.of(
+                MAPPER.readTree("{\"cycleId\":\"3\",\"currentCycle\":true}"),
+                MAPPER.readTree("{\"cycleId\":\"2\",\"currentCycle\":false}"),
+                MAPPER.readTree("{\"cycleId\":\"\"}")));
+        given(tradeClient.dcaSubOrders("contract_dca", "4179", "3")).willReturn(List.of(
+                MAPPER.readTree("{\"cycleId\":\"3\",\"ordId\":\"31\",\"ordType\":\"safety_order\"}")));
+        given(tradeClient.dcaSubOrders("contract_dca", "4179", "2")).willReturn(List.of(
+                MAPPER.readTree("{\"cycleId\":\"2\",\"ordId\":\"21\",\"ordType\":\"tp_order\"}")));
+        MartingaleBotService service = new MartingaleBotService(tradeClient, shadowRepository, strategyRepository,
+                shadowEngine);
+
+        List<JsonNode> orders = service.subOrders("4179");
+
+        assertThat(orders).extracting(n -> n.path("ordId").asString("")).containsExactly("31", "21");
+        Mockito.verify(tradeClient).dcaSubOrders("contract_dca", "4179", "3");
+        Mockito.verify(tradeClient).dcaSubOrders("contract_dca", "4179", "2");
+        Mockito.verify(tradeClient, Mockito.never()).dcaSubOrders("contract_dca", "4179", "");
+    }
+
+    @Test
+    @DisplayName("马丁当前周期子订单：cycle-list 只取 1 条，再用其 cycleId 查订单")
+    void currentCycleSubOrdersUsesLatestCycleOnly() {
+        OkxTradeClient tradeClient = Mockito.mock(OkxTradeClient.class);
+        ShadowRepository shadowRepository = Mockito.mock(ShadowRepository.class);
+        StrategyRepository strategyRepository = Mockito.mock(StrategyRepository.class);
+        ShadowEngine shadowEngine = Mockito.mock(ShadowEngine.class);
+        given(tradeClient.dcaCycles("contract_dca", "4180", 1)).willReturn(List.of(
+                MAPPER.readTree("{\"cycleId\":\"3\",\"currentCycle\":true}")));
+        given(tradeClient.dcaSubOrders("contract_dca", "4180", "3")).willReturn(List.of(
+                MAPPER.readTree("{\"ordType\":\"safety_order\",\"avgFillPx\":\"0.00287\"}")));
+        MartingaleBotService service = new MartingaleBotService(tradeClient, shadowRepository, strategyRepository,
+                shadowEngine);
+
+        List<JsonNode> orders = service.currentCycleSubOrders("4180");
+
+        assertThat(orders).hasSize(1);
+        assertThat(orders.get(0).path("avgFillPx").asString("")).isEqualTo("0.00287");
+        Mockito.verify(tradeClient, Mockito.times(1)).dcaCycles("contract_dca", "4180", 1);
+        Mockito.verify(tradeClient, Mockito.times(1)).dcaSubOrders("contract_dca", "4180", "3");
     }
 }

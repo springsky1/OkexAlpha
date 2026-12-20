@@ -33,6 +33,10 @@ public class EntrySignalRepository {
     private static final String EXPIRE = "UPDATE okx_entry_signal SET status = 'EXPIRED'"
             + " WHERE status = 'PENDING' AND signal_ts_ms + ttl_ms <= ?";
 
+    /** 真实马丁开单成功：信号置 TAKEN，但不写影子持仓 id（真实单与影子账本互不冒充）。 */
+    private static final String MARK_TAKEN_REAL = "UPDATE okx_entry_signal SET status = 'TAKEN'"
+            + " WHERE id = ? AND status = 'PENDING'";
+
     private static final RowMapper<EntrySignalRow> MAPPER = EntrySignalRepository::map;
 
     private final JdbcTemplate jdbc;
@@ -66,6 +70,19 @@ public class EntrySignalRepository {
      */
     public int markTaken(long id, long shadowPositionId) {
         return jdbc.update(MARK_TAKEN, new Object[] { shadowPositionId, id });
+    }
+
+    /** 真实马丁开单成功后把 PENDING 信号标成 TAKEN；0 表示并发里被别人先改了。 */
+    public int markTakenReal(long id) {
+        return jdbc.update(MARK_TAKEN_REAL, new Object[] { id });
+    }
+
+    /** 指定快照的待采纳信号，按 rank 升序（批量预览/开单用）。 */
+    public List<EntrySignalRow> findPendingBySnapshot(long snapshotId, int limit) {
+        List<EntrySignalRow> rows = jdbc.query("SELECT " + COLUMNS + " FROM okx_entry_signal"
+                + " WHERE snapshot_id = ? AND status = 'PENDING' ORDER BY rank NULLS LAST, id LIMIT ?",
+                MAPPER, new Object[] { snapshotId, limit });
+        return rows == null ? List.of() : rows;
     }
 
     /** 把已超过 TTL 仍待采纳的信号置为过期，返回变更行数。 */

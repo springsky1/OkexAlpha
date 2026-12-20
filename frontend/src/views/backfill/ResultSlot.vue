@@ -17,10 +17,10 @@ withDefaults(
 <template>
   <div v-if="kind === 'loading'" class="result-box"><span class="spinner"></span> 正在提交…</div>
   <div v-else-if="kind === 'ok'" class="result-box is-ok">
-    <div><strong>{{ title }}</strong> 提交成功（HTTP 202）</div>
+    <div><strong>{{ title }}</strong> 提交成功（HTTP 202），已受理</div>
     <div>jobId：<strong>{{ jobId }}</strong></div>
     <div>taskTotal：<strong>{{ fmtInt(taskTotal) }}</strong></div>
-    <div class="muted">可到 <a href="#/jobs">作业列表</a> 查看进度。</div>
+    <div class="muted">可到 <a :href="'#/jobs?jobId=' + jobId">作业列表</a> 查看进度。</div>
   </div>
   <div v-else-if="kind === 'err'" class="result-box is-err">{{ msg }}</div>
 </template>

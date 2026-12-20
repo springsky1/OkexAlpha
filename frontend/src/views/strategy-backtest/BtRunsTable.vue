@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /* 批次列表：等价 legacy renderBtRuns（app.js 3630-3661） */
+import { btRunStatus } from './btLogic'
 import StateBlock from '../../components/StateBlock.vue'
 import { fmtInt, fmtShortTime, fmtTime, isNil, parseServerTime } from '../../lib/format'
 import { btPhaseLabel, btProgressBarClass, btProgressPct, type BtRun } from './btLogic'
@@ -21,25 +22,26 @@ function rangeText(r: BtRun): string {
 </script>
 
 <template>
-  <div class="card">
+  <div class="card tasks" role="region" aria-label="回测任务">
     <div class="card-head">
       <h2>批次列表</h2>
-      <span class="muted">GET /api/v1/strategy/backtests?limit=20 · 有批次在跑时每 2 秒刷新</span>
+      <span class="muted">最近 {{ runs.length }} 批 · 运行时每 2 秒刷新</span>
     </div>
     <StateBlock v-if="loading && !runs.length" kind="loading" text="加载批次列表…" />
-    <StateBlock v-else-if="error" kind="error" :text="error" />
-    <StateBlock v-else-if="!runs.length" kind="empty" text="暂无回测批次，先在上方创建" />
+    <StateBlock v-else-if="error && !runs.length" kind="empty" text="暂无可展示的批次" />
+    <StateBlock v-else-if="!runs.length" kind="empty" text="暂无回测批次，可在下方创建" />
     <div v-else class="table-wrap">
       <table class="table-jobs">
         <thead>
           <tr>
             <th>批次</th>
             <th>状态</th>
-            <th>bar</th>
+            <th>异常原因</th>
+            <th>周期</th>
             <th>区间</th>
             <th>币进度</th>
             <th>参数进度</th>
-            <th>phase</th>
+            <th>阶段</th>
             <th>最好结果</th>
             <th>开始时间</th>
             <th>结束时间</th>
@@ -51,11 +53,15 @@ function rangeText(r: BtRun): string {
             v-for="r in runs"
             :key="r.id"
             class="bt-run-row"
+            tabindex="0"
+            @keydown.enter.self="emit('open', r.id)"
+            @keydown.space.self.prevent="emit('open', r.id)"
             :class="selectedId === r.id ? 'is-selected' : ''"
             @click="emit('open', r.id)"
           >
             <td class="mono">#{{ r.id }}</td>
-            <td><span class="badge" :data-status="r.status">{{ r.status }}</span></td>
+            <td><span class="badge" :data-status="r.status">{{ btRunStatus(r.status) }}</span></td>
+            <td class="reason">{{ r.error || (r.status === 'FAILED' ? '未提供原因' : '—') }}</td>
             <td class="mono">{{ r.bar }}</td>
             <td class="mono">{{ rangeText(r) }}</td>
             <td>
@@ -89,3 +95,8 @@ function rangeText(r: BtRun): string {
     </div>
   </div>
 </template>
+
+<style scoped>
+.tasks .table-wrap { max-height: 310px; overflow: auto; }
+.reason { white-space: normal; max-width: 26ch; overflow-wrap: anywhere; color: var(--danger); }
+</style>

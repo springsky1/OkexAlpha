@@ -1,5 +1,8 @@
-/* 选币筛选页纯逻辑：原因码中文、因子拆解、TTL 与采纳开关（不碰 DOM，与页面共用同一份实现） */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import ScreenerView from '../src/views/ScreenerView.vue'
+import { apiGet, apiPost } from '../src/api/client'
+import { EP } from '../src/api/endpoints'
 import {
   factorRows,
   labelOfReject,
@@ -33,6 +36,68 @@ function sig(patch: Partial<SignalRow>): SignalRow {
 }
 
 const NOW = 1_700_000_000_000
+
+vi.mock('../src/api/client', () => ({ apiGet: vi.fn(), apiPost: vi.fn() }))
+
+it('本轮按快照统计，已加载原因按合约去重，点原因和合约直达因子', async () => {
+  const components = { spread: { raw: 0, pctl: 83, weight: 0.2, contribution: 16.6 } }
+  const rejected = { instId: 'SOL', passed: false, rejectCode: 'TOO_ILLIQUID', components }
+  vi.mocked(apiGet).mockImplementation(async path => path === EP.strategyScreenerLatest ? {
+    snapshot: { id: 7, universeSize: 10, passedCount: 1, rejectedCount: 3 },
+    rows: [{ instId: 'BTC', passed: true }, rejected, rejected,
+      { ...rejected, rejectCode: 'LIMIT' }, { ...rejected, instId: 'ETH', rejectCode: 'LIMIT' }]
+  } : { signals: [sig({})] })
+  const page = mount(ScreenerView)
+  try {
+    await flushPromises()
+    expect(page.findAll('button').find(b => b.text().includes('本轮已评估'))!.get('strong').text()).toBe('4')
+    expect(page.text()).toContain('25%')
+    expect(page.text()).toContain('已加载 3')
+    const reason = page.findAll('button').find(b => b.text().includes('流动性分层太差'))!
+    expect(reason.text()).toContain('1')
+    await reason.trigger('click')
+    const list = page.get('[aria-label="合约清单"]')
+    expect(list.findAll('tbody tr')).toHaveLength(1)
+    await list.findAll('button').find(b => b.text() === 'SOL')!.trigger('click')
+    const factors = page.get('[aria-label="因子详情"]')
+    expect(factors.findAll('tbody tr')).toHaveLength(5)
+    expect(factors.text()).toContain('16.6')
+    await factors.trigger('keydown.esc')
+    expect(page.find('[aria-label="因子详情"]').exists()).toBe(false)
+    expect(apiPost).not.toHaveBeenCalled()
+  } finally { page.unmount() }
+})
+
+it('最近信号独立分组，仅未过期的待处理可采纳，连续点击只写一次影子账本', async () => {
+  const signals = [sig({ signalTsMs: Date.now() }), sig({ id: 2 }), sig({ id: 3, status: 'TAKEN' })]
+  vi.mocked(apiGet).mockImplementation(async path => path === EP.strategyScreenerLatest
+    ? { snapshot: { id: 8, passedCount: 0, rejectedCount: 0 }, rows: [] } : { signals })
+  vi.mocked(apiPost).mockResolvedValue({ position: { id: 123 } })
+  const page = mount(ScreenerView)
+  try {
+    await flushPromises()
+    expect(page.text()).toContain('无样本')
+    const panel = page.get('[aria-label="最近信号"]')
+    expect(panel.text()).toContain('写入影子账本')
+    await panel.findAll('button').find(b => b.text().includes('待采纳'))!.trigger('click')
+    expect(panel.findAll('tbody tr')).toHaveLength(1)
+    expect(apiPost).not.toHaveBeenCalled()
+    const take = panel.get('tbody button')
+    await Promise.all([take.trigger('click'), take.trigger('click')])
+    await flushPromises()
+    expect(apiPost).toHaveBeenCalledTimes(1)
+    expect(apiPost).toHaveBeenCalledWith(EP.strategyScreenerTake(1))
+    // 写成功后的旧快照仍返回 PENDING，也不能再次采纳同一信号。
+    expect(panel.findAll('tbody tr')).toHaveLength(0)
+    await panel.findAll('button').find(b => b.text().includes('已采纳'))!.trigger('click')
+    expect(panel.findAll('tbody tr')).toHaveLength(2)
+    vi.mocked(apiGet).mockRejectedValue(new Error('超时'))
+    await page.findAll('button').find(b => b.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(panel.text()).toContain('上次成功')
+    expect(panel.text()).toContain('BTC-USDT-SWAP')
+  } finally { page.unmount() }
+})
 
 describe('原因码', () => {
   it('已知原因码翻成中文，未知码原样返回', () => {

@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.client.OkxApiClient;
@@ -71,6 +72,9 @@ public class ShadowEngine {
     private final OkxApiClient client;
     private final OkxProperties properties;
     private final ObjectMapper objectMapper;
+    private final ShadowLedgerService ledger;
+    private int skippedInsufficientCash;
+    private int skippedCooldown;
 
     /** 已就「张数与名义不一致」告警过的持仓 id：历史脏行每 5 秒打一条会淹掉整个日志，只留首次。 */
     private final Set<Long> inconsistentWarned = ConcurrentHashMap.newKeySet();
@@ -81,12 +85,23 @@ public class ShadowEngine {
     private volatile String lastNote = "尚未运行";
     private volatile Map<String, Double> lastPrices = Map.of();
 
+    @Autowired
+    public ShadowEngine(ShadowRepository repository, OkxApiClient client, OkxProperties properties,
+            ObjectMapper objectMapper, ShadowLedgerService ledger) {
+        this.repository = repository;
+        this.client = client;
+        this.properties = properties;
+        this.objectMapper = objectMapper;
+        this.ledger = ledger;
+    }
+
     public ShadowEngine(ShadowRepository repository, OkxApiClient client, OkxProperties properties,
             ObjectMapper objectMapper) {
         this.repository = repository;
         this.client = client;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.ledger = new ShadowLedgerService(repository);
     }
 
     /** 调度入口：固定间隔触发（默认 5s），上一轮没跑完就跳过本轮。 */
@@ -190,6 +205,8 @@ public class ShadowEngine {
         int layered = 0;
         int marked = 0;
         int skipped = 0;
+        skippedInsufficientCash = 0;
+        skippedCooldown = 0;
         try {
             List<ShadowStrategyRow> active = repository.activeShadowStrategies();
             strategies = active.size();
@@ -228,6 +245,11 @@ public class ShadowEngine {
                     }
                     ShadowPositionRow pos = byInst.get(instId);
                     if (pos == null) {
+                        if (ledger.reentryBlocked(instId)) {
+                            skippedCooldown++;
+                            skipped++;
+                            continue;
+                        }
                         if (strategyOpen >= maxPositions) {
                             skipped++;
                             continue;
@@ -276,11 +298,13 @@ public class ShadowEngine {
                     }
                 }
             }
-            snapshot(strategies);
+            snapshot(opened > 0 || closed > 0 || layered > 0);
             long duration = System.currentTimeMillis() - start;
             lastNote = "strategies=" + strategies + " opened=" + opened + " closed=" + closed + " layered=" + layered
                     + " marked=" + marked + " skipped=" + skipped
-                    + (duplicates > 0 ? " duplicateParams=" + duplicates : "");
+                    + (duplicates > 0 ? " duplicateParams=" + duplicates : "")
+                    + (skippedInsufficientCash > 0 ? " skippedInsufficientCash=" + skippedInsufficientCash : "")
+                    + (skippedCooldown > 0 ? " skippedCooldown=" + skippedCooldown : "");
             log.debug("shadow tick {}", lastNote);
             return new TickResult(strategies, opened, closed, layered, marked, skipped, duration, lastNote);
         } catch (RuntimeException ex) {
@@ -338,11 +362,18 @@ public class ShadowEngine {
         double liq = ShadowMath.liqPrice(entry, longSide, spec.leverage());
         String side = longSide ? StrategyParams.LONG : StrategyParams.SHORT;
         long now = System.currentTimeMillis();
-        long orderId = repository.insertOrder(spec.strategyId(), spec.instId(), longSide ? "buy" : "sell", "market", sz,
-                entry, notional, "FILLED", REASON_COPY_OPEN, now);
-        long positionId = repository.insertPosition(spec.strategyId(), spec.instId(), side, sz, entry, spec.px(),
-                notional, 0d, spec.leverage(), liq, margin);
-        return new ManualOpenResult(positionId, orderId, spec.instId(), side, sz, usedMinSz, entry, notional, margin,
+        double entryFee = Math.max(0d, spec.params().feeTaker()) * notional;
+        String ownerKey = spec.strategyId() == null ? "manual" : "strategy:" + spec.strategyId();
+        ShadowLedgerService.OpenResult opened;
+        try {
+            opened = ledger.open(new ShadowLedgerService.OpenCommand(spec.strategyId(), spec.instId(), side,
+                    longSide ? "buy" : "sell", sz, entry, spec.px(), notional, spec.leverage(), liq, margin,
+                    entryFee, null, ownerKey, REASON_COPY_OPEN, "OPEN", null));
+        } catch (ShadowLedgerService.InsufficientCashException ex) {
+            throw new BadRequestException(ex.getMessage());
+        }
+        ledger.recordSnapshot(true);
+        return new ManualOpenResult(opened.positionId(), opened.orderId(), spec.instId(), side, sz, usedMinSz, entry, notional, margin,
                 liq);
     }
 
@@ -366,9 +397,13 @@ public class ShadowEngine {
                     pos.id(), pos.instId(), pos.sz(), pos.notionalUsd(), contract.ctVal());
             return false;
         }
-        close(pos.strategyId(), p, pos, reason, markPx, StrategyParams.LONG.equals(pos.side()),
+        ShadowLedgerService.CloseResult settled = close(pos.strategyId(), p, pos, reason, markPx, StrategyParams.LONG.equals(pos.side()),
                 p.slippageBps() / 10000d, false, coinQty);
-        return true;
+        if (settled != null) {
+            ledger.recordSnapshot(true);
+            return true;
+        }
+        return false;
     }
 
     /** 最小下单量快照是否可用于记账（张数与每张名义都必须为正）。 */
@@ -458,11 +493,17 @@ public class ShadowEngine {
         // 影子账本只做策略跟踪复盘，不再受真实账户余额约束（见类注释「与真实账户解耦」）
         double liq = ShadowMath.liqPrice(entry, longSide, params.leverage());
         long now = System.currentTimeMillis();
-        repository.insertOrder(strategy.id(), instId, longSide ? "buy" : "sell", "market", sz, entry, notional,
-                "FILLED", REASON_OPEN, now);
         String fingerprint = ParamFingerprint.of(params);
-        repository.insertPosition(strategy.id(), instId, longSide ? StrategyParams.LONG : StrategyParams.SHORT, sz,
-                entry, px, notional, 0d, params.leverage(), liq, margin, fingerprint);
+        double entryFee = Math.max(0d, params.feeTaker()) * notional;
+        try {
+            ledger.open(new ShadowLedgerService.OpenCommand(strategy.id(), instId,
+                    longSide ? StrategyParams.LONG : StrategyParams.SHORT, longSide ? "buy" : "sell", sz, entry, px,
+                    notional, params.leverage(), liq, margin, entryFee, fingerprint, "strategy:" + strategy.id(),
+                    REASON_OPEN, "OPEN", null));
+        } catch (ShadowLedgerService.InsufficientCashException ex) {
+            skippedInsufficientCash++;
+            return false;
+        }
         if (openFingerprints != null && fingerprint != null) {
             openFingerprints.add(fingerprintKey(instId, longSide, fingerprint));
         }
@@ -596,7 +637,8 @@ public class ShadowEngine {
         // 3) 逆势加仓（马丁）：与官方「合约马丁机器人」同口径 —— 加仓间距 pxSteps 逐层递增
         //    （pxStepsMult=1 时第 k 层的触发距离是 k × layerStepPct，从首层入场价算起）。
         //    旧实现对每一层都用同一个 layerStepPct 判据，一旦跌破首层阈值，之后每个 tick 都会再加一层。
-        int layers = repository.countLayers(strategyId, pos.instId(), pos.openedAt());
+        int layers = pos.layersCount() != null && pos.layersCount() > 0 ? pos.layersCount()
+                : Math.max(1, repository.countLayers(strategyId, pos.instId(), pos.openedAt()));
         double adversePct = longSide ? (entry - px) / entry * 100d : (px - entry) / entry * 100d;
         double layerStepPct = params.layerStepPct() * (layers + 1);
         if (layers < params.maxLayers() && adversePct >= layerStepPct) {
@@ -647,14 +689,24 @@ public class ShadowEngine {
                     double newAvg = ShadowMath.mergeAverage(notional, entry, addNotional, addPx);
                     double newMargin = newNotional / leverage;
                     double newLiq = ShadowMath.liqPrice(newAvg, longSide, leverage);
-                    long now = System.currentTimeMillis();
-                    repository.insertOrder(strategyId, pos.instId(), longSide ? "buy" : "sell", "market", addSz,
-                            addPx, addNotional, "FILLED", REASON_LAYER, now);
-                    repository.updatePosition(pos.id(), newSz, newAvg, px,
-                            ShadowMath.unrealized(newAvg, px, newCoinQty, longSide), newNotional, newMargin, newLiq);
+                    double newUnrealized = ShadowMath.unrealized(newAvg, px, newCoinQty, longSide);
+                    double addFee = Math.max(0d, params.feeTaker()) * addNotional;
+                    double oldFee = pos.feeUsd() == null ? 0d : pos.feeUsd();
+                    try {
+                        ledger.add(new ShadowLedgerService.AddCommand(pos.id(), strategyId, pos.instId(),
+                                longSide ? "buy" : "sell", addSz, addPx, px, newUnrealized, newNotional, newMargin,
+                                newLiq, layers + 1, addNotional, addFee, oldFee + addFee));
+                    } catch (ShadowLedgerService.InsufficientCashException ex) {
+                        skippedInsufficientCash++;
+                        headroom = false;
+                    }
+                    if (!headroom) {
+                        // 现金不足时这一层不加，继续走止盈/超时/仅刷新标记
+                    } else {
                     warnIfInconsistent(pos.instId(), newNotional, newSz, contract.ctVal(), newAvg,
                             contract.inverse());
                     return new Outcome(false, true);
+                    }
                 }
             }
         }
@@ -675,30 +727,31 @@ public class ShadowEngine {
         return new Outcome(false, false);
     }
 
-    private void close(Long strategyId, StrategyParams params, ShadowPositionRow pos, String reason, double px,
+    private ShadowLedgerService.CloseResult close(Long strategyId, StrategyParams params, ShadowPositionRow pos, String reason, double px,
             boolean longSide, double slip, boolean liquidated, double coinQty) {
         double exit = longSide ? px * (1d - slip) : px * (1d + slip);
         double entry = pos.entryPx() == null ? exit : pos.entryPx();
         double notional = pos.notionalUsd() == null ? coinQty * entry : pos.notionalUsd();
-        double pnl;
-        if (liquidated) {
-            pnl = -Math.max(0d, pos.marginUsd() == null ? 0d : pos.marginUsd());
-        } else {
-            double gross = ShadowMath.unrealized(entry, exit, coinQty, longSide);
-            // 与 MartingaleBacktester.settle 对齐：开仓吃单 + 平仓按原因（止盈是限价=挂单）双边手续费
-            // + 按持仓时长摊的资金费。影子拿不到 bar 振幅，滑点仍按参数固定值（tick 级没有 K 线）。
-            double entryFee = Math.max(0d, params.feeTaker()) * notional;
-            double exitFee = Math.max(0d, "TP".equals(reason) ? params.feeMaker() : params.feeTaker()) * notional;
-            double fees = entryFee + exitFee;
-            double hours = pos.openedAt() == null ? 0d
-                    : Duration.between(pos.openedAt(), OffsetDateTime.now()).toMinutes() / 60d;
-            double funding = Math.max(0d, params.fundingPer8hPct()) / 100d * notional * (hours / 8d);
-            pnl = gross - fees - funding;
-        }
+        double gross = ShadowMath.unrealized(entry, exit, coinQty, longSide);
+        // 与 MartingaleBacktester.settle 对齐：开仓吃单 + 平仓按原因（止盈是限价=挂单）双边手续费
+        // + 按持仓时长摊的资金费。影子拿不到 bar 振幅，滑点仍按参数固定值（tick 级没有 K 线）。
+        double exitFee = Math.max(0d, "TP".equals(reason) ? params.feeMaker() : params.feeTaker()) * notional;
+        double hours = pos.openedAt() == null ? 0d
+                : Duration.between(pos.openedAt(), OffsetDateTime.now()).toMinutes() / 60d;
+        double funding = Math.max(0d, params.fundingPer8hPct()) / 100d * notional * (hours / 8d);
+        double margin = pos.marginUsd() == null ? 0d : pos.marginUsd();
+        double entryFeeTotal = pos.feeUsd() == null ? 0d : pos.feeUsd();
         long now = System.currentTimeMillis();
-        repository.insertOrder(strategyId, pos.instId(), longSide ? "sell" : "buy", "market", pos.sz(), exit,
-                notional, "FILLED", reason, now);
-        repository.closePosition(pos.id(), exit, pnl);
+        java.time.OffsetDateTime blockedUntil = null;
+        if (!liquidated && ("MANUAL_CLOSE".equals(reason) || "CLOSE_ALL".equals(reason))) {
+            blockedUntil = java.time.OffsetDateTime.ofInstant(
+                    java.time.Instant.ofEpochMilli(now + Math.max(0L, ledger.manualCloseCooldownMinutes()) * 60_000L),
+                    java.time.ZoneOffset.UTC);
+        }
+        ShadowLedgerService.CloseResult result = ledger.close(new ShadowLedgerService.CloseCommand(pos.id(),
+                strategyId, pos.instId(), longSide ? "sell" : "buy", pos.sz(), exit, px, notional, gross, exitFee,
+                funding, margin, entryFeeTotal, reason, liquidated, blockedUntil));
+        return result;
     }
 
     // ---------------------------------------------------------------- 行情 / 快照
@@ -725,35 +778,8 @@ public class ShadowEngine {
         return out;
     }
 
-    private void snapshot(int strategies) {
-        List<ShadowPositionRow> open = repository.openPositions();
-        double gross = 0d;
-        double net = 0d;
-        double unrealized = 0d;
-        double margin = 0d;
-        List<Map<String, Object>> detail = new ArrayList<>(open.size());
-        for (ShadowPositionRow pos : open) {
-            double notional = pos.notionalUsd() == null ? 0d : pos.notionalUsd();
-            gross += notional;
-            net += StrategyParams.LONG.equals(pos.side()) ? notional : -notional;
-            unrealized += pos.unrealizedPnl() == null ? 0d : pos.unrealizedPnl();
-            margin += pos.marginUsd() == null ? 0d : pos.marginUsd();
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("instId", pos.instId());
-            item.put("side", pos.side());
-            item.put("notionalUsd", notional);
-            detail.add(item);
-        }
-        double equity = margin + unrealized;
-        double available = Math.max(0d, margin);
-        String detailJson;
-        try {
-            detailJson = objectMapper.writeValueAsString(Map.of("strategies", strategies, "positions", detail));
-        } catch (RuntimeException ex) {
-            detailJson = "{\"strategies\":" + strategies + "}";
-        }
-        repository.insertPortfolio(System.currentTimeMillis(), equity, available, open.size(), gross, net, unrealized,
-                detailJson);
+    private void snapshot(boolean force) {
+        ledger.recordSnapshot(force);
     }
 
     // ---------------------------------------------------------------- 参数解析

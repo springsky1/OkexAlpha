@@ -282,6 +282,10 @@ public class BacktestService {
         // 机器人形态强制「首层等差加仓 + 每层只开平台最小张数」，否则回测出的层位/张数与真实机器人对不上。
         BotMode bot = BotMode.of(request.bot());
         boolean minLotOnly = Boolean.TRUE.equals(request.minLotOnly()) || bot.bot();
+        double pxStepsMult = request.pxStepsMult() == null ? 1d : request.pxStepsMult();
+        if (!Double.isFinite(pxStepsMult) || pxStepsMult <= 0d) {
+            throw new BadRequestException("pxStepsMult must be a finite number > 0");
+        }
 
         long seed = request.seed() == null ? 20261101L : request.seed();
 
@@ -332,6 +336,7 @@ public class BacktestService {
         requestMap.put("minLotOnly", minLotOnly);
         requestMap.put("bot", bot.name());
         requestMap.put("layerStepMode", bot.layerStepMode().name());
+        requestMap.put("pxStepsMult", pxStepsMult);
         if (bot.bot()) {
             requestMap.put("algoOrdType", bot.algoOrdType());
         }
@@ -342,7 +347,7 @@ public class BacktestService {
         }
 
         return new Plan(bar, startMs, endMs, cutMs, marginUsd, accountCapitalUsd, perCoinBudgetUsd, topN, coins, combos,
-                requestMap, request.label(), request.strategyId(), minLotOnly, bot);
+                requestMap, request.label(), request.strategyId(), minLotOnly, bot, pxStepsMult);
     }
 
     /** 把自定义范围转成可 JSON 化的 map（写进 requestJson，便于日后对照复现）。 */
@@ -537,7 +542,8 @@ public class BacktestService {
                     row.minSz() == null ? 0d : row.minSz(), ShadowSizing.isInverse(row.ctValCcy()));
         }
         return new CoinCtx(contract, loadFundings(instId, plan.startMs(), plan.endMs()), loadTiers(instId),
-                row == null ? null : row.minNotionalUsd(), plan.perCoinBudgetUsd(), plan.minLotOnly(), plan.bot());
+                row == null ? null : row.minNotionalUsd(), plan.perCoinBudgetUsd(), plan.minLotOnly(), plan.bot(),
+                plan.pxStepsMult());
     }
 
     /**
@@ -1060,7 +1066,8 @@ public class BacktestService {
 
     private record Plan(String bar, long startMs, long endMs, long cutMs, double marginUsd, double accountCapitalUsd,
             double perCoinBudgetUsd, int topN, List<String> coins, List<StrategyParams> combos,
-            Map<String, Object> request, String label, Long strategyId, boolean minLotOnly, BotMode bot) {
+            Map<String, Object> request, String label, Long strategyId, boolean minLotOnly, BotMode bot,
+            double pxStepsMult) {
     }
 
     /**
@@ -1068,7 +1075,7 @@ public class BacktestService {
      * 该币分到的权益预算。
      */
     private record CoinCtx(ContractSpec contract, List<FundingPoint> fundings, List<MarginTier> tiers,
-            Double minNotionalUsd, double budgetUsd, boolean minLotOnly, BotMode bot) {
+            Double minNotionalUsd, double budgetUsd, boolean minLotOnly, BotMode bot, double pxStepsMult) {
 
         /**
          * 该币的回放配置。机器人形态（{@link BotMode#CONTRACT_DCA}）走
@@ -1077,7 +1084,8 @@ public class BacktestService {
         EngineConfig config() {
             EngineConfig cfg = EngineConfig.standard().withContract(contract).withFundings(fundings)
                     .withMinLotOnly(minLotOnly)
-                    .withLayerStepMode(bot.layerStepMode());
+                    .withLayerStepMode(bot.layerStepMode())
+                    .withPxStepsMult(pxStepsMult);
             return tiers.isEmpty() ? cfg : cfg.withMarginTiers(tiers);
         }
 

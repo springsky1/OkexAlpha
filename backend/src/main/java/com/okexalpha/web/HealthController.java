@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.okexalpha.service.strategy.health.HealthQueryService;
 import com.okexalpha.service.strategy.health.HealthRunService;
 import com.okexalpha.service.strategy.health.PositionDisposalService;
+import com.okexalpha.service.strategy.health.RunningHealthService;
 import com.okexalpha.web.dto.ApiResponse;
 
 /**
@@ -47,10 +49,19 @@ public class HealthController {
 
     private final HealthQueryService queryService;
     private final PositionDisposalService disposalService;
+    private final RunningHealthService runningHealthService;
 
+    /** 测试与旧调用方保留的两参构造器；生产由 Spring 注入三参。 */
     public HealthController(HealthQueryService queryService, PositionDisposalService disposalService) {
+        this(queryService, disposalService, null);
+    }
+
+    @Autowired
+    public HealthController(HealthQueryService queryService, PositionDisposalService disposalService,
+            RunningHealthService runningHealthService) {
         this.queryService = queryService;
         this.disposalService = disposalService;
+        this.runningHealthService = runningHealthService;
     }
 
     @GetMapping("/rules")
@@ -59,8 +70,13 @@ public class HealthController {
     }
 
     @GetMapping("/coins")
+    public ApiResponse<List<HealthQueryService.ObjectView>> coins(@RequestParam(defaultValue = "all") String scope) {
+        return ApiResponse.ok(queryService.coins(scope));
+    }
+
+    /** 旧调用方无参入口，等价于 scope=all。 */
     public ApiResponse<List<HealthQueryService.ObjectView>> coins() {
-        return ApiResponse.ok(queryService.coins());
+        return coins("all");
     }
 
     @GetMapping("/coins/{instId}")
@@ -150,6 +166,18 @@ public class HealthController {
      *
      * <p>和平铺的健康度页面不同，这里只列「有仓位」的币——没有仓位的币谈不上处置。</p>
      */
+    @GetMapping("/running")
+    public ApiResponse<Map<String, Object>> running(@RequestParam(defaultValue = "all") String kind,
+            @RequestParam(defaultValue = "100") int limit) {
+        return ApiResponse.ok(runningHealthService.running(kind, limit));
+    }
+
+    /** 单个运行项的健康详情 + 完整规则视图 + 收益曲线。 */
+    @GetMapping("/running/detail")
+    public ApiResponse<Map<String, Object>> runningDetail(@RequestParam String kind, @RequestParam String key) {
+        return ApiResponse.ok(runningHealthService.detail(kind, key));
+    }
+
     @GetMapping("/positions")
     public ApiResponse<List<PositionDisposalService.Suggestion>> positions() {
         return ApiResponse.ok(disposalService.suggestions());

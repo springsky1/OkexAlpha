@@ -274,9 +274,129 @@ describe('OrdersView 合并页', () => {
     const w = mountView()
     await flushPromises()
     expect(apiGet).toHaveBeenCalledTimes(1)
-    expect(apiGet).toHaveBeenCalledWith(EP.accountRunning, { kind: 'all', limit: 100 })
+    expect(apiGet).toHaveBeenCalledWith(EP.accountRunning, { kind: 'all', limit: 100 }, expect.any(AbortSignal))
     expect(apiPost).not.toHaveBeenCalled()
     expect(w.find('#orders-running-meta').text()).toBe('运行中 2 项')
+    w.unmount()
+  })
+
+  it('已加载摘要可分开查看永续持仓与官方马丁，不额外请求', async () => {
+    const w = mountView()
+    await flushPromises()
+    const summary = w.get('[aria-label=运行项摘要]')
+    expect(summary.text()).toContain('已加载')
+    expect(summary.text()).toContain('永续持仓')
+    const bots = summary.findAll('button').find(b => b.text().includes('官方马丁机器人'))!
+    expect(bots.text()).toContain('1')
+    await bots.trigger('click')
+    expect(w.findAll('#orders-running-table tbody tr')).toHaveLength(1)
+    expect(w.get('#orders-running-table').text()).toContain('ETH-USDT-SWAP')
+    expect(w.get('#orders-running-summary-pnl').text()).toBe('-10.00')
+    expect(apiGet).toHaveBeenCalledTimes(1)
+    expect(apiPost).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('快速换行只显示最后对象的采样时段，支持键盘选择并清空不可见曲线', async () => {
+    let finish!: (data: unknown) => void
+    const first = new Promise(resolve => { finish = resolve })
+    mocked.mockImplementation((path, q) => {
+      if (path === EP.accountRunning) return Promise.resolve(runningPayload)
+      if ((q as { kind: string }).kind === 'perp') return first
+      return Promise.resolve({ ok: true, kind: 'martingale', key: 'algo-1001', points: [equityPayload.points[0]] })
+    })
+    const w = mountView()
+    await flushPromises()
+    const rows = w.findAll('#orders-running-table tbody tr')
+    await rows[0].trigger('click')
+    await rows[1].trigger('click')
+    await flushPromises()
+    finish(equityPayload)
+    await flushPromises()
+    const chart = w.get('#orders-equity')
+    expect(chart.text()).toContain('曲线 1 点')
+    expect(chart.text()).toContain('ETH-USDT-SWAP')
+    expect(chart.text()).toMatch(/采样时段.*2023-11-/)
+    await rows[0].trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(chart.text()).toContain('BTC-USDT-SWAP')
+    expect(chart.text()).toMatch(/2023-11-.*至.*2023-11-/)
+    await rows[0].trigger('keydown', { key: 'Escape' })
+    expect(chart.text()).toContain('在上方选中')
+    await rows[0].trigger('click')
+    await w.get('[data-filter=martingale]').trigger('click')
+    expect(chart.text()).toContain('在上方选中')
+    expect(apiPost).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('三个同步入口可独立发起，连点不重复，后发同步清空旧曲线后不被先发结果覆盖', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.get('#orders-running-table tbody tr').trigger('click')
+    await flushPromises()
+    await w.get('[data-tab=pending]').trigger('click')
+    await flushPromises()
+    await w.get('#orders-pending-wrap tbody input').setValue(true)
+    await w.get('[data-tab=running]').trigger('click')
+    const pending: Array<(data: unknown) => void> = []
+    vi.mocked(apiPost).mockImplementation(() => new Promise(resolve => pending.push(resolve)))
+    try {
+      for (const entry of ['#orders-running-sync', '#orders-equity-sync', '#oc-selection-sync']) {
+        if (entry === '#oc-selection-sync') await w.get('[data-tab=pending]').trigger('click')
+        await w.get(entry).trigger('click')
+        await w.get(entry).trigger('click')
+      }
+      expect(pending).toHaveLength(3)
+      pending[2](syncPayload)
+      await flushPromises()
+      await w.get('[data-tab=running]').trigger('click')
+      pending[1]({ ...runningPayload, total: 0, items: [] })
+      await flushPromises()
+      pending[0](runningPayload)
+      await flushPromises()
+      expect(w.findAll('#orders-running-table tbody tr')).toHaveLength(0)
+      expect(w.get('#orders-equity').text()).toContain('在上方选中')
+    } finally {
+      mockedPost.mockResolvedValue(syncPayload)
+      w.unmount()
+    }
+  })
+
+  it('同一运行列表刷新超时保留上次成功结果和时间，可重试', async () => {
+    const w = mountView()
+    await flushPromises()
+    const stamp = w.get('#orders-updated').text()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      mocked.mockImplementation(() => new Promise(() => {}))
+      await w.get('#orders-refresh').trigger('click')
+      expect(apiGet).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(30001)
+      await flushPromises()
+      expect((mocked.mock.calls[1][2] as AbortSignal).aborted).toBe(true)
+      expect(w.get('#orders-running-wrap').text()).toContain('超时')
+      expect(w.get('#orders-running-wrap').text()).toContain('BTC-USDT-SWAP')
+      expect(w.get('#orders-updated').text()).toContain(stamp)
+      mockAll()
+      await w.get('#orders-refresh').trigger('click')
+      await flushPromises()
+      expect(w.get('#orders-running-wrap').text()).not.toContain('超时')
+    } finally {
+      vi.useRealTimers()
+      w.unmount()
+    }
+  })
+
+  it('单一数据源失败时摘要显示不可用而非零，已加载类别仍可查看', async () => {
+    mocked.mockImplementation(() => Promise.resolve({
+      ok: true, total: 1, items: [runningPayload.items[0]],
+      issues: [{ kind: 'martingale', message: '限流' }]
+    }))
+    const w = mountView()
+    await flushPromises()
+    expect(w.get('[aria-label=运行项摘要]').text()).toMatch(/官方马丁机器人.*不可用/)
+    expect(w.get('#orders-running-table').text()).toContain('BTC-USDT-SWAP')
     w.unmount()
   })
 
@@ -331,7 +451,7 @@ describe('OrdersView 合并页', () => {
       kind: 'perp',
       key: 'BTC-USDT-SWAP|long',
       limit: 500
-    })
+    }, expect.any(AbortSignal))
     expect(w.find('#orders-equity').exists()).toBe(true)
     expect(w.find('#orders-equity-meta').text()).toContain('曲线 3 点')
     w.unmount()
@@ -360,7 +480,7 @@ describe('OrdersView 合并页', () => {
       instType: 'SWAP',
       limit: 100,
       offset: 0
-    })
+    }, expect.any(AbortSignal))
     expect(w.find('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
 
     await w.find('[data-tab="positions"]').trigger('click')

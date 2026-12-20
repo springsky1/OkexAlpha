@@ -25,7 +25,7 @@ class AccountBudgetTest {
     }
 
     @Test
-    @DisplayName("真实账户可用 → 用真实权益，并且记下来源")
+    @DisplayName("真实账户可用 → 用真实权益与真实已用保证金（权益−可用），不读影子占用")
     void prefersRealAccountEquity() {
         given(realAccount.funds()).willReturn(new RealAccountSource.Funds(true, 942.34d, 126.22d, 26, 1L, "ok"));
         given(repository.totalOpenMargin()).willReturn(400.64d);
@@ -34,7 +34,7 @@ class AccountBudgetTest {
 
         assertThat(b.fromRealAccount()).isTrue();
         assertThat(b.equityUsd()).isEqualTo(942.34d);
-        assertThat(b.usedMarginUsd()).isEqualTo(400.64d);
+        assertThat(b.usedMarginUsd()).isCloseTo(816.12d, org.assertj.core.data.Offset.offset(1e-9));
         assertThat(b.source()).isEqualTo(AccountBudget.SOURCE_REAL);
         assertThat(b.gateUsd()).isCloseTo(942.34d * 0.95d, org.assertj.core.data.Offset.offset(1e-9));
     }
@@ -78,24 +78,22 @@ class AccountBudgetTest {
     }
 
     @Test
-    @DisplayName("跨币共享：已用 860U 时，剩 100U 的层开不出来（权益 1000U → 上限 950U）")
+    @DisplayName("真实已用 860U 时，剩 100U 的层开不出来（权益 1000U → 上限 950U）")
     void sharedBudgetBlocksWhenPortfolioIsFull() {
-        given(realAccount.funds()).willReturn(new RealAccountSource.Funds(true, 1_000d, 900d, 0, 1L, "ok"));
-        given(repository.totalOpenMargin()).willReturn(860d);
+        given(realAccount.funds()).willReturn(new RealAccountSource.Funds(true, 1_000d, 140d, 0, 1L, "ok"));
 
         assertThat(budget.allows(100d)).isFalse();   // 860 + 100 = 960 > 950
         assertThat(budget.allows(90d)).isTrue();     // 860 + 90 = 950 = 上限
     }
 
     @Test
-    @DisplayName("单币各自够用不够：两个币各 100U 在 150U 权益下只能开一个")
+    @DisplayName("单币各自够用不够：真实已用 100U 后，150U 权益下第二个 100U 开不出来")
     void coinLevelChecksDoNotAddUp() {
         given(realAccount.funds()).willReturn(new RealAccountSource.Funds(true, 150d, 150d, 0, 1L, "ok"));
-        given(repository.totalOpenMargin()).willReturn(0d);
         assertThat(budget.allows(100d)).isTrue();
 
-        // 第一个币占住 100U 后，第二个币的 100U 超出 142.5U 上限
-        given(repository.totalOpenMargin()).willReturn(100d);
+        // 真实账户已用 100U（权益 150 − 可用 50）后，第二个币的 100U 超出 142.5U 上限
+        given(realAccount.funds()).willReturn(new RealAccountSource.Funds(true, 150d, 50d, 0, 1L, "ok"));
         assertThat(budget.allows(100d)).isFalse();
     }
 }

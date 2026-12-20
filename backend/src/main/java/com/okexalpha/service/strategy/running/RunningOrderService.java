@@ -10,6 +10,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,6 +75,13 @@ public class RunningOrderService {
     private static final int DEFAULT_EQUITY_LIMIT = 500;
     /** 已平仓历史单页上限（OKX positions-history 上限 100）：永续「已实现」只在这个窗口内归集。 */
     private static final int CLOSED_HISTORY_LIMIT = 100;
+    /** 停滞时间口径：只取最近一页成交找每仓最近一次成交；取不到时回退持仓 uTime。 */
+    private static final int ACTIVITY_FILLS_LIMIT = 100;
+    /** 每个马丁机器人要 2 次上游调用（cycle-list + 当前周期 orders），交易组 10 次/2s：15 台约 6s 才能拉完。 */
+    private static final int BOT_ACTIVITY_CONCURRENCY = 8;
+    private static final long BOT_ACTIVITY_TIMEOUT_MS = 9000L;
+    private static final long BOT_ACTIVITY_TTL_MS = 60_000L;
+    private static final long BOT_ACTIVITY_FAIL_TTL_MS = 15_000L;
     private static final int MAX_EQUITY_LIMIT = 2000;
 
     private final AccountService accountService;
@@ -75,6 +90,8 @@ public class RunningOrderService {
     private final RunningEquityRepository runningEquityRepository;
     /** 健康度跨轮状态：运行项那一行显示的风险快照就取这里，不重复跑规则、也不依赖体检是否刚跑过。 */
     private final HealthStateRepository healthStateRepository;
+    /** 马丁子订单活动时间缓存：避免每次列表刷新都对每台机器人重复打上游。 */
+    private final Map<String, CachedBotActivity> botActivityCache = new ConcurrentHashMap<>();
 
     public RunningOrderService(AccountService accountService, DcaBotRepository dcaBotRepository,
             MartingaleBotService martingaleBotService, RunningEquityRepository runningEquityRepository,
@@ -102,13 +119,30 @@ public class RunningOrderService {
         String resolved = resolveKind(kind, true);
         int size = clamp(limit, DEFAULT_LIMIT, MAX_LIMIT);
 
+        boolean needPerp = KIND_ALL.equals(resolved) || KIND_PERP.equals(resolved);
+        boolean needMartingale = KIND_ALL.equals(resolved) || KIND_MARTINGALE.equals(resolved);
+
         List<Map<String, Object>> items = new ArrayList<>();
         List<Map<String, Object>> issues = new ArrayList<>();
-        if (KIND_ALL.equals(resolved) || KIND_PERP.equals(resolved)) {
-            collectPerp(items, issues, size);
-        }
-        if (KIND_ALL.equals(resolved) || KIND_MARTINGALE.equals(resolved)) {
-            collectMartingale(items, issues, size);
+        if (needPerp || needMartingale) {
+            // 两类数据源互不依赖，并行取；否则 PERP 的两次上游调用加上马丁 ongoing 会串成一条长链。
+            ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
+            try {
+                Future<Part> perpFuture = needPerp ? io.submit(() -> collectPart(true, size)) : null;
+                Future<Part> martingaleFuture = needMartingale ? io.submit(() -> collectPart(false, size)) : null;
+                if (perpFuture != null) {
+                    Part part = await(perpFuture);
+                    items.addAll(part.items());
+                    issues.addAll(part.issues());
+                }
+                if (martingaleFuture != null) {
+                    Part part = await(martingaleFuture);
+                    items.addAll(part.items());
+                    issues.addAll(part.issues());
+                }
+            } finally {
+                io.shutdownNow();
+            }
         }
         List<Map<String, Object>> page = items.size() > size ? new ArrayList<>(items.subList(0, size)) : items;
 
@@ -118,6 +152,39 @@ public class RunningOrderService {
         out.put("items", page);
         out.put("issues", issues);
         return out;
+    }
+
+    /** 单类数据源的聚合结果；两类分开收、最后按 PERP 在前合并，避免并发写同一个列表。 */
+    private record Part(List<Map<String, Object>> items, List<Map<String, Object>> issues) {}
+
+    private record Activity(long atMs, String type, String source) {}
+
+    private record CachedBotActivity(Activity activity, long expiresAtMs) {}
+
+    private Part collectPart(boolean perp, int limit) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        List<Map<String, Object>> issues = new ArrayList<>();
+        if (perp) {
+            collectPerp(items, issues, limit);
+        } else {
+            collectMartingale(items, issues, limit);
+        }
+        return new Part(items, issues);
+    }
+
+    private static <T> T await(Future<T> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while aggregating running orders", ex);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException("running order aggregation failed", cause);
+        }
     }
 
     /** 采样器用的窄入口：只要卡片列表，不要 envelope。 */
@@ -146,25 +213,35 @@ public class RunningOrderService {
      * 这里只需要把降级原因翻成一条 issue。</p>
      */
     private void collectPerp(List<Map<String, Object>> items, List<Map<String, Object>> issues, int limit) {
+        ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
         try {
-            Map<String, Object> out = accountService.positions("SWAP");
-            if (Boolean.FALSE.equals(out.get("configured"))) {
-                issues.add(issue(KIND_PERP, text(out.get("notice"), "未配置完整凭证，交易所持仓不可用。")));
-                return;
-            }
-            if (Boolean.FALSE.equals(out.get("ok"))) {
-                issues.add(issue(KIND_PERP, errorMessage(out.get("error"), "交易所持仓查询失败。")));
-                return;
-            }
-            List<Map<String, Object>> rows = asList(out.get("items"));
-            // 实时持仓不带「已实现」（OKX /account/positions 本身就不给），要另外去已平仓历史里按 instId 归集。
-            // 只在真的有持仓时才多打一次接口；拿不到就整列留 null，不影响其它列。
-            List<Map<String, Object>> closed = rows.isEmpty() ? List.of() : closedPositions();
-            for (Map<String, Object> row : rows) {
-                if (items.size() >= limit) {
+            // 实时持仓与已平仓历史互不依赖，同时发起；历史取不到时 closedPositions() 自己返回空表。
+            Future<Map<String, Object>> positionsFuture = io.submit(() -> accountService.positions("SWAP"));
+            Future<List<Map<String, Object>>> closedFuture = io.submit(this::closedPositions);
+            Future<Map<String, Activity>> fillsFuture = io.submit(this::perpFillActivities);
+            try {
+                Map<String, Object> out = await(positionsFuture);
+                if (Boolean.FALSE.equals(out.get("configured"))) {
+                    issues.add(issue(KIND_PERP, text(out.get("notice"), "未配置完整凭证，交易所持仓不可用。")));
                     return;
                 }
-                items.add(perpItem(row, closed));
+                if (Boolean.FALSE.equals(out.get("ok"))) {
+                    issues.add(issue(KIND_PERP, errorMessage(out.get("error"), "交易所持仓查询失败。")));
+                    return;
+                }
+                List<Map<String, Object>> rows = asList(out.get("items"));
+                // 实时持仓不带「已实现」（OKX /account/positions 本身就不给），要另外去已平仓历史里按 instId 归集。
+                // 拿不到就整列留 null，不影响其它列。
+                List<Map<String, Object>> closed = rows.isEmpty() ? List.of() : await(closedFuture);
+                Map<String, Activity> fillActivities = rows.isEmpty() ? Map.of() : await(fillsFuture);
+                for (Map<String, Object> row : rows) {
+                    if (items.size() >= limit) {
+                        return;
+                    }
+                    items.add(perpItem(row, closed, fillActivities));
+                }
+            } finally {
+                io.shutdownNow();
             }
         } catch (RuntimeException ex) {
             log.warn("running perp aggregation failed", ex);
@@ -172,7 +249,8 @@ public class RunningOrderService {
         }
     }
 
-    private Map<String, Object> perpItem(Map<String, Object> row, List<Map<String, Object>> closed) {
+    private Map<String, Object> perpItem(Map<String, Object> row, List<Map<String, Object>> closed,
+            Map<String, Activity> fillActivities) {
         String instId = text(row.get("instId"), "");
         String posSide = text(row.get("posSide"), "net");
         String mgnMode = text(row.get("mgnMode"), "");
@@ -193,6 +271,25 @@ public class RunningOrderService {
         extra.put("sz", row.get("pos"));
         extra.put("notionalUsd", row.get("notionalUsd"));
         extra.put("uplRatio", row.get("uplRatio"));
+        Long openedAtMs = epochMs(row.get("cTime"));
+        extra.put("openedAtMs", openedAtMs);
+        long nowMs = System.currentTimeMillis();
+        Activity activity = fillActivities == null ? null : fillActivities.get(instId + "|" + posSide);
+        if (activity != null && !validActivityAt(activity.atMs(), nowMs)) {
+            activity = null;
+        }
+        if (activity == null) {
+            Long updatedAtMs = epochMs(row.get("uTime"));
+            if (updatedAtMs != null && validActivityAt(updatedAtMs, nowMs)) {
+                activity = new Activity(updatedAtMs, "持仓变动", "positionUpdate");
+            }
+        }
+        Long lastActivityAtMs = activity == null ? null : activity.atMs();
+        String lastActivityType = activity == null ? null : activity.type();
+        String lastActivitySource = activity == null ? null : activity.source();
+        extra.put("lastActivityAtMs", lastActivityAtMs);
+        extra.put("lastActivityType", lastActivityType);
+        extra.put("lastActivitySource", lastActivitySource);
 
         Map<String, Object> item = baseItem(KIND_PERP, instId + "|" + posSide);
         item.put("title", instId);
@@ -208,6 +305,10 @@ public class RunningOrderService {
         item.put("totalPnlUsd", total);
         item.put("equityUsd", equity(margin, total));
         item.put("returnPct", returnPct(margin, total));
+        item.put("openedAtMs", openedAtMs);
+        item.put("lastActivityAtMs", lastActivityAtMs);
+        item.put("lastActivityType", lastActivityType);
+        item.put("lastActivitySource", lastActivitySource);
         item.put("extra", extra);
         item.put("health", healthOf(HealthObjectKind.COIN, instId));
         return item;
@@ -254,6 +355,8 @@ public class RunningOrderService {
         for (DcaBotRow bot : locals) {
             localById.put(bot.algoId(), bot);
         }
+        Map<String, Activity> botActivities = fetchBotActivities(
+                official.keySet().stream().limit(Math.max(limit, 0)).toList());
         for (Map.Entry<String, JsonNode> entry : official.entrySet()) {
             if (items.size() >= limit) {
                 return;
@@ -266,7 +369,8 @@ public class RunningOrderService {
                     local != null ? local.side() : text(node, "direction"),
                     local != null ? local.state() : text(node, "state"),
                     local == null ? null : local.investmentUsd(),
-                    node));
+                    local == null ? null : local.createdAtMs(),
+                    node, botActivities.get(entry.getKey())));
         }
         // 本地有、官方没有（机器人刚被停 / 接口抖动）照样出卡片，只是那一行的收益未知。
         for (DcaBotRow bot : locals) {
@@ -277,27 +381,45 @@ public class RunningOrderService {
                 continue;
             }
             items.add(martingaleItem(bot.algoId(), bot.instId(), bot.side(), bot.state(), bot.investmentUsd(),
-                    null));
+                    bot.createdAtMs(), null, null));
         }
     }
 
     private Map<String, Object> martingaleItem(String algoId, String instId, String side, String state,
-            Double localInvestmentUsd, JsonNode official) {
+            Double localInvestmentUsd, Long localCreatedAtMs, JsonNode official, Activity subOrderActivity) {
         // 官方 investmentAmt 是「机器人总投入保证金」，本地没登记时用它兜底。
         Double officialInvestment = official == null ? null : num(official, "investmentAmt");
         Double investedUsd = localInvestmentUsd != null ? localInvestmentUsd : officialInvestment;
         // 官方 ongoing 的字段叫 totalPnl（历史上这里错读成 pnl，导致马丁每一行的收益恒为 null）。
         Double totalPnlUsd = official == null ? null : totalPnlOf(official);
-        // 已实现拆不出来就用「合计 - 未实现」反推；官方持仓取不到时两列都留 null，绝不用 0 冒充。
-        Double unrealizedPnlUsd = official == null ? null : unrealizedOf(algoId);
-        Double realizedPnlUsd = totalPnlUsd == null || unrealizedPnlUsd == null
-                ? null
-                : totalPnlUsd - unrealizedPnlUsd;
+        // 列表接口不逐台再查官方持仓：那是 N+1 外部调用，上游一慢整页就会超时。
+        // 未实现/已实现两列保持 null（界面显示未知），绝不用 0 冒充；合计收益仍来自 ongoing。
+        Double unrealizedPnlUsd = null;
+        Double realizedPnlUsd = null;
 
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("instId", instId);
         extra.put("algoOrdType", official == null ? null : text(official, "algoOrdType"));
         extra.put("createdTime", official == null ? null : joinNonBlank(text(official, "cTime"), text(official, "createdTime")));
+        Long openedAtMs = official == null ? null : epochMs(text(official, "cTime"));
+        if (openedAtMs == null && official != null) {
+            openedAtMs = epochMs(text(official, "createTime"));
+        }
+        if (openedAtMs == null) {
+            openedAtMs = localCreatedAtMs;
+        }
+        extra.put("openedAtMs", openedAtMs);
+        long nowMs = System.currentTimeMillis();
+        Activity activity = subOrderActivity;
+        if (activity != null && !validActivityAt(activity.atMs(), nowMs)) {
+            activity = null;
+        }
+        Long lastActivityAtMs = activity == null ? null : activity.atMs();
+        String lastActivityType = activity == null ? null : activity.type();
+        String lastActivitySource = activity == null ? null : activity.source();
+        extra.put("lastActivityAtMs", lastActivityAtMs);
+        extra.put("lastActivityType", lastActivityType);
+        extra.put("lastActivitySource", lastActivitySource);
         extra.put("pnlRatio", official == null ? null : text(official, "pnlRatio"));
         extra.put("totalFundingFee", official == null ? null : text(official, "totalFundingFee"));
         extra.put("official", official == null ? Boolean.FALSE : Boolean.TRUE);
@@ -315,6 +437,10 @@ public class RunningOrderService {
         item.put("totalPnlUsd", totalPnlUsd);
         item.put("equityUsd", equity(investedUsd, totalPnlUsd));
         item.put("returnPct", returnPct(investedUsd, totalPnlUsd));
+        item.put("openedAtMs", openedAtMs);
+        item.put("lastActivityAtMs", lastActivityAtMs);
+        item.put("lastActivityType", lastActivityType);
+        item.put("lastActivitySource", lastActivitySource);
         item.put("extra", extra);
         item.put("health", healthOf(HealthObjectKind.BOT, algoId));
         return item;
@@ -332,34 +458,6 @@ public class RunningOrderService {
         Double ratio = num(node, "pnlRatio");
         Double invested = num(node, "investmentAmt");
         return ratio == null || invested == null ? null : ratio * invested;
-    }
-
-    /**
-     * 官方合约马丁某一台机器人当前的未实现盈亏：持仓接口里各条腿的 {@code upl} 求和。
-     *
-     * <p>尽力而为：取不到就 null（界面显示未知），绝不因为一次持仓查询失败把整行收益带空 ——
-     * 合计收益那一列是独立字段，不依赖它。</p>
-     */
-    private Double unrealizedOf(String algoId) {
-        try {
-            List<JsonNode> legs = martingaleBotService.positions(algoId);
-            if (legs == null || legs.isEmpty()) {
-                return null;
-            }
-            double sum = 0d;
-            boolean any = false;
-            for (JsonNode leg : legs) {
-                Double upl = num(leg, "upl");
-                if (upl != null) {
-                    sum += upl;
-                    any = true;
-                }
-            }
-            return any ? sum : null;
-        } catch (RuntimeException ex) {
-            log.debug("official dca positions unavailable for {}: {}", algoId, ex.getMessage());
-            return null;
-        }
     }
 
 // ------------------------------------------------------------------ 健康度
@@ -399,7 +497,14 @@ public class RunningOrderService {
         health.put("worstRule", worstRule(states, level));
         health.put("tags", tagsOf(states));
         health.put("rules", ruleViews(states));
-        health.put("lastSeenAt", lastSeenAt(states));
+        OffsetDateTime last = lastSeenAt(states);
+        long nowMs = System.currentTimeMillis();
+        Long ageMs = last == null ? null : Math.max(0L, nowMs - last.toInstant().toEpochMilli());
+        health.put("lastSeenAt", last);
+        health.put("asOf", last);
+        health.put("ageMs", ageMs);
+        health.put("stale", !covered || ageMs == null || ageMs > 10L * 60_000L);
+        health.put("fingerprint", fingerprint(states));
         return health;
     }
 
@@ -430,7 +535,7 @@ public class RunningOrderService {
 
     /** 决定这个级别的那条规则（悬停时显示，回答「为什么是 WARN」）。 */
     private static String worstRule(List<HealthStateRow> states, String level) {
-        if (states == null || states.isEmpty() || level == null) {
+        if (states == null || states.isEmpty() || level == null || HealthLevel.OK.equals(level)) {
             return null;
         }
         for (HealthStateRow state : states) {
@@ -439,6 +544,19 @@ public class RunningOrderService {
             }
         }
         return null;
+    }
+
+    /** 快照指纹：规则、级别、文案任一变化都会变，供前端判断是否需要重绘。 */
+    private static String fingerprint(List<HealthStateRow> states) {
+        if (states == null || states.isEmpty()) {
+            return null;
+        }
+        List<String> parts = new ArrayList<>();
+        for (HealthStateRow state : states) {
+            parts.add(state.rule() + "|" + state.level() + "|" + state.metricJson());
+        }
+        java.util.Collections.sort(parts);
+        return Integer.toHexString(String.join(";", parts).hashCode());
     }
 
     /** 行动级（WARN 及以上）规则的风险维度标签，去重保序。 */
@@ -721,7 +839,218 @@ public class RunningOrderService {
         return ids.isEmpty() ? null : ids.get(0);
     }
 
+    /** 永续最近一次成交：一次批量成交列表按 instId|posSide 取最新 fillTime；失败返回空映射。 */
+    private Map<String, Activity> perpFillActivities() {
+        Map<String, Activity> out = new LinkedHashMap<>();
+        try {
+            Map<String, Object> res = accountService.fills("SWAP", ACTIVITY_FILLS_LIMIT);
+            if (res == null) {
+                return out;
+            }
+            long nowMs = System.currentTimeMillis();
+            for (Map<String, Object> row : asList(res.get("items"))) {
+                Long ts = epochMs(row.get("fillTime"));
+                if (ts == null || !validActivityAt(ts, nowMs)) {
+                    continue;
+                }
+                String instId = text(row.get("instId"), "");
+                if (instId.isBlank()) {
+                    continue;
+                }
+                String posSide = text(row.get("posSide"), "net");
+                String side = text(row.get("side"), "");
+                String type = "sell".equalsIgnoreCase(side) ? "卖出成交"
+                        : "buy".equalsIgnoreCase(side) ? "买入成交" : "成交";
+                putLatest(out, instId + "|" + posSide, new Activity(ts, type, "fill"));
+            }
+        } catch (RuntimeException ex) {
+            log.debug("running perp fills unavailable: {}", ex.getMessage());
+        }
+        return out;
+    }
+
+    /** 马丁子订单活动：命中缓存直接返回，未命中的按限并发 + 总超时拉取；失败只影响对应机器人。 */
+    private Map<String, Activity> fetchBotActivities(List<String> algoIds) {
+        Map<String, Activity> out = new LinkedHashMap<>();
+        if (algoIds == null || algoIds.isEmpty()) {
+            return out;
+        }
+        long nowMs = System.currentTimeMillis();
+        List<String> pending = new ArrayList<>();
+        for (String id : algoIds) {
+            CachedBotActivity cached = botActivityCache.get(id);
+            if (cached != null && cached.expiresAtMs() > nowMs) {
+                out.put(id, cached.activity());
+            } else {
+                pending.add(id);
+            }
+        }
+        if (pending.isEmpty()) {
+            return out;
+        }
+        Semaphore permits = new Semaphore(BOT_ACTIVITY_CONCURRENCY);
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        Map<String, Future<Activity>> futures = new LinkedHashMap<>();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(BOT_ACTIVITY_TIMEOUT_MS);
+        try {
+            for (String id : pending) {
+                futures.put(id, pool.submit(() -> {
+                    permits.acquire();
+                    try {
+                        return loadBotActivity(id);
+                    } finally {
+                        permits.release();
+                    }
+                }));
+            }
+            for (Map.Entry<String, Future<Activity>> entry : futures.entrySet()) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    entry.getValue().cancel(true);
+                    cacheBotActivity(entry.getKey(), null, BOT_ACTIVITY_FAIL_TTL_MS);
+                    out.put(entry.getKey(), null);
+                    continue;
+                }
+                try {
+                    out.put(entry.getKey(), entry.getValue().get(remaining, TimeUnit.NANOSECONDS));
+                } catch (TimeoutException ex) {
+                    entry.getValue().cancel(true);
+                    cacheBotActivity(entry.getKey(), null, BOT_ACTIVITY_FAIL_TTL_MS);
+                    out.put(entry.getKey(), null);
+                } catch (ExecutionException ex) {
+                    log.debug("bot sub-orders unavailable for {}: {}", entry.getKey(), ex.getMessage());
+                    out.put(entry.getKey(), null);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    out.put(entry.getKey(), null);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return out;
+    }
+
+    private Activity loadBotActivity(String algoId) {
+        try {
+            List<JsonNode> orders = martingaleBotService.currentCycleSubOrders(algoId);
+            Activity activity = latestSubOrderActivity(orders, System.currentTimeMillis());
+            cacheBotActivity(algoId, activity, BOT_ACTIVITY_TTL_MS);
+            return activity;
+        } catch (RuntimeException ex) {
+            log.debug("bot {} sub-orders unavailable: {}", algoId, ex.getMessage());
+            cacheBotActivity(algoId, null, BOT_ACTIVITY_FAIL_TTL_MS);
+            return null;
+        }
+    }
+
+    private void cacheBotActivity(String algoId, Activity activity, long ttlMs) {
+        botActivityCache.put(algoId, new CachedBotActivity(activity, System.currentTimeMillis() + ttlMs));
+    }
+
+    /** 子订单里取最新一笔真实成交；等待成交的挂单（filledSz=0 或 state=live）不算活动。 */
+    private static Activity latestSubOrderActivity(List<JsonNode> orders, long nowMs) {
+        if (orders == null || orders.isEmpty()) {
+            return null;
+        }
+        Activity best = null;
+        for (JsonNode node : orders) {
+            if (node == null) {
+                continue;
+            }
+            if (!subOrderHasFill(node)) {
+                continue;
+            }
+            Long ts = epochMs(text(node, "fillTime"));
+            if (ts == null) {
+                ts = epochMs(text(node, "uTime"));
+            }
+            if (ts == null) {
+                ts = epochMs(text(node, "cTime"));
+            }
+            if (ts == null || !validActivityAt(ts, nowMs)) {
+                continue;
+            }
+            if (best == null || ts > best.atMs()) {
+                best = new Activity(ts, subOrderActivityType(text(node, "side"), text(node, "ordType")), "subOrder");
+            }
+        }
+        return best;
+    }
+
+    /** 是否已有真实成交：优先看已成交数量 filledSz，其次看 state / fillTime。 */
+    private static boolean subOrderHasFill(JsonNode node) {
+        String state = text(node, "state");
+        String s = state == null ? "" : state.trim().toLowerCase(Locale.ROOT);
+        Double filled = num(node, "filledSz");
+        if (filled != null) {
+            return filled > 0d;
+        }
+        if (s.contains("live") || s.contains("pending") || s.contains("cancel") || s.contains("fail")) {
+            return false;
+        }
+        if (s.contains("filled") || s.contains("partial")) {
+            return true;
+        }
+        return epochMs(text(node, "fillTime")) != null;
+    }
+
+    private static String subOrderActivityType(String side, String ordType) {
+        String s = side == null ? "" : side.trim().toLowerCase(Locale.ROOT);
+        String o = ordType == null ? "" : ordType.trim().toLowerCase(Locale.ROOT);
+        if (s.contains("sell") || o.contains("sell") || o.contains("take_profit") || o.contains("takeprofit")
+                || o.contains("tp")) {
+            return "止盈卖出";
+        }
+        if (s.contains("buy") || o.contains("buy")) {
+            return "加仓买入";
+        }
+        return "子订单成交";
+    }
+
+    private static void putLatest(Map<String, Activity> out, String key, Activity activity) {
+        Activity previous = out.get(key);
+        if (previous == null || activity.atMs() > previous.atMs()) {
+            out.put(key, activity);
+        }
+    }
+
+    private static boolean validActivityAt(long atMs, long nowMs) {
+        return atMs > 0L && atMs <= nowMs;
+    }
+
     /** 账户域的数字是字符串（OKX 原样返回），统一在这里转 double。 */
+    /** 开仓/创建时间统一转 epoch 毫秒；支持数字、数字字符串与 ISO 时间，无法解析时返回 null。 */
+    static Long epochMs(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number number) {
+            long v = number.longValue();
+            return v > 0L ? v : null;
+        }
+        String s = String.valueOf(value).trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        try {
+            long v = Long.parseLong(s);
+            return v > 0L ? v : null;
+        } catch (NumberFormatException ignored) {
+            // 非纯数字，继续按 ISO 时间尝试
+        }
+        try {
+            return java.time.Instant.parse(s).toEpochMilli();
+        } catch (RuntimeException ignored) {
+            // 再试带偏移量的 ISO 时间
+        }
+        try {
+            return java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     static Double num(Object value) {
         if (value == null) {
             return null;

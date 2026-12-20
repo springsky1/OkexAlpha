@@ -134,13 +134,17 @@ describe('HealthView 组件', () => {
     } as never)
   })
 
-  it('默认落在按币 tab，规则元数据来自后端而不是前端硬编码', async () => {
+  it('默认风险总览并行加载，延迟规则分析和原始明细', async () => {
     const w = mount(HealthView, { global: { plugins: [createPinia()] } })
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthRules)
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthCoins)
+    expect(w.get('.tab.is-active').text()).toBe('风险总览')
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthBots, undefined, expect.any(AbortSignal))
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthSystem, undefined, expect.any(AbortSignal))
+    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthAccuracy, expect.anything(), expect.any(AbortSignal))
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthRules, undefined, expect.any(AbortSignal))
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthCoins, { scope: 'active' }, expect.any(AbortSignal))
     /* 默认 tab 不拉旧口径明细：一次拉全部会白打接口 */
-    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthLatest)
+    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthLatest, undefined, expect.any(AbortSignal))
     const text = w.text()
     expect(text).toContain('健康度')
     expect(text).toContain('按币')
@@ -162,8 +166,8 @@ describe('HealthView 组件', () => {
     expect(checksTab).toBeTruthy()
     await checksTab!.trigger('click')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthLatest)
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthChecks, { limit: 100, offset: 0 })
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthLatest, undefined, expect.any(AbortSignal))
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthChecks, { limit: 100, offset: 0 }, expect.any(AbortSignal))
     const text = w.text()
     expect(text).toContain('共 4 条检查')
     expect(text).toContain('SHADOW_SCHEDULER')
@@ -186,29 +190,179 @@ describe('HealthView 组件', () => {
     await flushPromises()
     await w.find('select#health-level').setValue('WARN')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthChecks, { limit: 100, offset: 0, level: 'WARN' })
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthChecks, { limit: 100, offset: 0, level: 'WARN' }, expect.any(AbortSignal))
     const pagerInfo = w.find('.pager-info')
     expect(pagerInfo.exists()).toBe(true)
     expect(pagerInfo.text()).toBe('第 1–4 条')
     w.unmount()
   })
 
-  it('规则准确率 tab：命中率与样本不足分开表达', async () => {
+  it('区分原始最高未知、规则缺口和本地关闭记录，筛选与详情同源', async () => {
+    const now = Date.now()
+    const check = (rule: string, level: string, age = 0) => ({ rule, level, lastSeenAt: new Date(now - age).toISOString(), metric: { spreadBps: 12, warnBps: 10 } })
+    const coins = Array.from({ length: 115 }, (_, i) => ({
+      objectKind: 'COIN', objectId: 'C' + i, worstLevel: i < 62 ? 'UNKNOWN' : 'WARN', profile: {}, tags: [],
+      rules: [check('POS_PRICE_STALE', i < 114 ? 'UNKNOWN' : 'OK'), check('SPREAD', i < 62 ? 'OK' : 'WARN')]
+    }))
+    const bots = Array.from({ length: 45 }, (_, i) => ({
+      objectKind: 'BOT', objectId: 'B' + i, worstLevel: i < 17 ? 'OK' : 'WARN', tags: [],
+      bot: { closedAt: i < 17 ? null : new Date(now).toISOString(), state: 'stopped', holdsPosition: true },
+      rules: [check('STATE', i < 17 ? 'OK' : 'WARN')]
+    }))
+    mockGet([], [...coins, coins[0]], bots)
+    const get = vi.mocked(apiGet).getMockImplementation()!
+    vi.mocked(apiGet).mockImplementation((path, params) => path === EP.strategyHealthSystem
+      ? Promise.resolve({ serverTimeMs: now, intervalMs: 60000, lastRunAtMs: now,
+        portfolio: { objectKind: 'PORTFOLIO', objectId: 'ACCOUNT', worstLevel: 'OK', rules: [check('TOTAL', 'OK')] },
+        system: { objectKind: 'SYSTEM', objectId: 'SYSTEM', worstLevel: 'CRITICAL', rules: [check('API', 'CRITICAL', 180001)] } } as never)
+      : get(path, params))
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    const dash = w.get('.health-overview')
+    expect(dash.text()).toContain('原始最高未知 62')
+    expect(dash.get('[data-scope=coins]').text()).toContain('53 / 115')
+    expect(dash.get('[data-scope=bots]').text()).toContain('0 / 17')
+    expect(dash.get('[data-scope=history]').text()).toContain('28')
+    expect(dash.text()).toContain('过期严重')
+    const reason = dash.get('[data-reason=POS_PRICE_STALE]')
+    expect(reason.text()).toContain('114')
+    await reason.trigger('click')
+    expect(dash.get('.result-count').text()).toContain('114')
+    await dash.get('.risk-row').trigger('click')
+    expect(dash.get('dialog').text()).toContain('12 bp')
+    expect(dash.get('dialog').text()).toContain('10 bp')
+    w.unmount()
+  })
+
+  it('仅传 object 时落到币种明细', async () => {
+    const prev = window.location.hash
+    window.location.hash = '#/health?object=C2'
+    mockGet([], ['C1', 'C2'].map(objectId => ({ objectId, objectKind: 'COIN', rules: [], tags: [] })))
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(w.get('.tab.is-active').text()).toBe('按币')
+    expect((w.get('.health-detail select').element as HTMLSelectElement).value).toBe('C2')
+    w.unmount()
+    window.location.hash = prev
+  })
+
+  it('24 小时命中率区分旧接口和零样本，不使用旧分母', async () => {
     mockGet([
+      { rule: 'A', hits: 2, misses: 1, validTotal: 3, validHitRate: 0.667, unknownCount: 1, notApplicableCount: 1, pendingCount: 1 },
+      { rule: 'B', hits: 0, misses: 0, validTotal: 0, validHitRate: null, unknownCount: 1, notApplicableCount: 0, pendingCount: 1 },
       { rule: 'POS_LIQ_PROXIMITY', title: '强平距离', tag: 'MARGIN', hits: 8, total: 10, accuracy: 0.8 },
       { rule: 'DCA_SURVIVAL', title: '生存推演', tag: 'MARGIN', hits: 0, total: 0, accuracy: null }
     ])
     const w = mount(HealthView, { global: { plugins: [createPinia()] } })
     await flushPromises()
-    const tab = w.findAll('button.tab').find((b) => b.text().includes('规则准确率'))
+    const tab = w.findAll('button.tab').find((b) => b.text().includes('规则分析'))
     expect(tab).toBeTruthy()
     await tab!.trigger('click')
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthAccuracy, { days: 30 })
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthAccuracy, { days: 30 }, expect.any(AbortSignal))
     const text = w.text()
-    expect(text).toContain('80%')
-    /* 分母为 0 显示「样本不足」而不是 0%：0% 会被误读成「这条规则总是错」 */
-    expect(text).toContain('样本不足')
+    expect(text).not.toContain('80%')
+    expect(text).toContain('新口径不可用')
+    expect(text).toContain('暂无有效样本')
+    expect(text).toContain('66.7%')
+    await w.get('#accuracy-days').setValue('7')
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthAccuracy, { days: 7 }, expect.any(AbortSignal))
+    w.unmount()
+  })
+
+  it('单区超时保留上次结果，重试与刷新不重入，目录失败使用编号', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const get = vi.mocked(apiGet).getMockImplementation()!
+    let calls = 0
+    vi.mocked(apiGet).mockImplementation(async (path, params) => {
+      if (path === EP.strategyHealthRules) throw Error('目录失败')
+      if (path !== EP.strategyHealthCoins) return get(path, params)
+      if (++calls === 2) return new Promise<never>(() => {})
+      return [{ objectId: 'BTC', objectKind: 'COIN', tags: [], rules: [], profile: {} }] as never
+    })
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    try {
+      await flushPromises()
+      await w.get('.page-actions input').setValue(false)
+      await w.get('.page-actions button').trigger('click')
+      await w.get('.tab.is-active').trigger('click')
+      expect(calls).toBe(2)
+      await vi.advanceTimersByTimeAsync(16000)
+      await flushPromises()
+      expect(w.get('[data-error=coins]').text()).toContain('上次成功')
+      expect(w.get('[data-error=coins]').text()).toContain('超时')
+      expect(w.get('.health-overview').text()).toContain('BTC')
+      await w.get('[data-error=coins] button').trigger('click')
+      await flushPromises()
+      expect(w.find('[data-error=coins]').exists()).toBe(false)
+      expect(calls).toBe(3)
+    } finally { w.unmount(); vi.useRealTimers() }
+  })
+
+  it('快速切换统计窗口，迟到的 30 天请求不覆盖 7 天结果', async () => {
+    const get = vi.mocked(apiGet).getMockImplementation()!
+    let reply!: (rows: any) => void
+    vi.mocked(apiGet).mockImplementation((path, params) => {
+      if (path !== EP.strategyHealthAccuracy) return get(path, params)
+      if (params?.days === 30) return new Promise(resolve => { reply = resolve })
+      return Promise.resolve([{ rule: 'NEW_WEEK' }] as never)
+    })
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await w.findAll('button.tab').find(b => b.text().includes('规则分析'))!.trigger('click')
+    await w.get('#accuracy-days').setValue('7')
+    reply([{ rule: 'OLD_MONTH' }])
+    await flushPromises()
+    expect(w.text()).toContain('NEW_WEEK')
+    expect(w.text()).not.toContain('OLD_MONTH')
+    w.unmount()
+  })
+
+  it('系统详情列出全部实际对象，目录失败仍可筛查，首次失败不报零风险', async () => {
+    const get = vi.mocked(apiGet).getMockImplementation()!
+    vi.mocked(apiGet).mockImplementation(async (path, params) => {
+      if (path === EP.strategyHealthCoins || path === EP.strategyHealthRules) throw Error('请求失败')
+      if (path === EP.strategyHealthSystem) return { objects: [{ objectKind: 'SYSTEM', objectId: 'MARKET',
+        worstLevel: 'WARN', tags: [], rules: [{ rule: 'MARKET_FRESH', level: 'WARN' }] }] } as never
+      return get(path, params)
+    })
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(w.get('[data-scope=coins]').text()).toContain('不可用')
+    expect(w.get('.risk-row').text()).toContain('MARKET_FRESH')
+    await w.findAll('button.tab').find(b => b.text().includes('组合与系统'))!.trigger('click')
+    await flushPromises()
+    expect(w.get('.system-detail').text()).toContain('MARKET_FRESH')
+    w.unmount()
+  })
+
+  it('停止轮询时按服务端时钟继续老化，过期告警退出当前风险且保留时间', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    const now = Date.now() - 3600000
+    mockGet([], [{ objectId: 'SOL', objectKind: 'COIN', profile: {}, worstLevel: 'WARN', tags: [],
+      rules: [{ rule: 'SPREAD', level: 'WARN', lastSeenAt: new Date(now).toISOString() }] }])
+    const get = vi.mocked(apiGet).getMockImplementation()!
+    vi.mocked(apiGet).mockImplementation((path, params) => path === EP.strategyHealthSystem
+      ? Promise.resolve({ serverTimeMs: now, lastRunAtMs: now, intervalMs: 1000 } as never) : get(path, params))
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    try {
+      await flushPromises()
+      await w.get('.page-actions input').setValue(false)
+      expect(w.get('[data-scope=coins]').text()).toContain('1 / 1')
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(w.get('[data-scope=coins]').text()).toContain('0 / 1')
+      expect(w.get('.overdue').text()).toContain('过期警告')
+      expect(w.get('.page-actions').text()).toContain('过期')
+    } finally { w.unmount(); vi.useRealTimers() }
+  })
+
+  it('服务端省略空命中率字段时仍以有效样本数零为准', async () => {
+    mockGet([{ rule: 'NO_VALID', hits: 0, validTotal: 0, misses: 0, unknownCount: 1, pendingCount: 1, notApplicableCount: 1 }])
+    const w = mount(HealthView, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await w.findAll('button.tab').find(b => b.text().includes('规则分析'))!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('暂无有效样本')
     w.unmount()
   })
 
@@ -262,8 +416,8 @@ describe('HealthView 组件', () => {
     const w = mount(HealthView, { global: { plugins: [createPinia()] } })
     await flushPromises()
     /* tab 已经切到「按机器人」：只拉机器人视图，不拉币视图 */
-    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthBots)
-    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthCoins)
+    expect(apiGet).toHaveBeenCalledWith(EP.strategyHealthBots, undefined, expect.any(AbortSignal))
+    expect(apiGet).not.toHaveBeenCalledWith(EP.strategyHealthCoins, undefined, expect.any(AbortSignal))
     /* 详情头里的下拉已经选中 B2（v-model=v1 默认选第一项，没生效就会是 B1） */
     const botCard = w.findAll('.card').find((c) => c.text().includes('按机器人'))
     expect(botCard).toBeTruthy()

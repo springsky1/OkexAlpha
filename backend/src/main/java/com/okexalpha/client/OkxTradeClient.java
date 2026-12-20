@@ -41,6 +41,7 @@ public class OkxTradeClient {
     public static final String PATH_BALANCE = "/api/v5/account/balance";
     public static final String PATH_POSITIONS = "/api/v5/account/positions";
     public static final String PATH_PENDING_ORDERS = "/api/v5/trade/orders-pending";
+    public static final String PATH_ALGO_PENDING = "/api/v5/trade/orders-algo-pending";
     public static final String PATH_ORDERS_HISTORY = "/api/v5/trade/orders-history";
     public static final String PATH_ORDERS_HISTORY_ARCHIVE = "/api/v5/trade/orders-history-archive";
     public static final String PATH_ORDER = "/api/v5/trade/order";
@@ -59,8 +60,8 @@ public class OkxTradeClient {
     public static final String PATH_DCA_ONGOING = "/api/v5/tradingBot/dca/ongoing-list";
     public static final String PATH_DCA_HISTORY = "/api/v5/tradingBot/dca/history-list";
     public static final String PATH_DCA_ORDERS = "/api/v5/tradingBot/dca/orders";
+    public static final String PATH_DCA_CYCLE_LIST = "/api/v5/tradingBot/dca/cycle-list";
     public static final String PATH_DCA_POSITION_DETAILS = "/api/v5/tradingBot/dca/position-details";
-    public static final String PATH_DCA_SUB_ORDERS = "/api/v5/tradingBot/dca/sub-orders";
 
     private final OkxProperties properties;
     /** 凭证来源：环境变量 > 数据库密文 > 未配置（见 OkxCredentials）。 */
@@ -105,6 +106,17 @@ public class OkxTradeClient {
             query.put("instType", instType);
         }
         return call("GET", PATH_PENDING_ORDERS, query.isEmpty() ? null : encode(query), null);
+    }
+
+    /**
+     * 策略委托挂单（条件单/止盈止损单）。OKX 的普通 orders-pending 看不到这类委托，
+     * 止损保护核实必须同时查这里；ordType 必填：conditional / oco / trigger 等。
+     */
+    public List<JsonNode> pendingAlgoOrders(String instType, String ordType) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("instType", instType == null || instType.isBlank() ? "SWAP" : instType.trim().toUpperCase(Locale.ROOT));
+        query.put("ordType", ordType == null || ordType.isBlank() ? "conditional" : ordType.trim().toLowerCase(Locale.ROOT));
+        return call("GET", PATH_ALGO_PENDING, encode(query), null);
     }
 
     /**
@@ -258,13 +270,22 @@ public class OkxTradeClient {
         return call("GET", PATH_DCA_POSITION_DETAILS, encode(query), null);
     }
 
-    /** 马丁策略的子订单（每笔加仓/止盈的成交明细）。 */
-    public List<JsonNode> dcaSubOrders(String algoOrdType, String algoId, String algoClOrdId) {
+    /** 马丁策略的周期列表（每轮建仓+加仓+止盈为一个 cycle）。 */
+    public List<JsonNode> dcaCycles(String algoOrdType, String algoId, Integer limit) {
         Map<String, String> query = new LinkedHashMap<>();
         query.put("algoOrdType", algoOrdType);
         query.put("algoId", algoId);
-        query.put("algoClOrdId", algoClOrdId);
-        return call("GET", PATH_DCA_SUB_ORDERS, encode(query), null);
+        query.put("limit", limit == null ? null : String.valueOf(limit));
+        return call("GET", PATH_DCA_CYCLE_LIST, encode(query), null);
+    }
+
+    /** 马丁策略某个周期内的子订单（首单/加仓/止盈）；contract_dca 必须带 cycleId。 */
+    public List<JsonNode> dcaSubOrders(String algoOrdType, String algoId, String cycleId) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("algoOrdType", algoOrdType);
+        query.put("algoId", algoId);
+        query.put("cycleId", cycleId);
+        return call("GET", PATH_DCA_ORDERS, encode(query), null);
     }
 
     // ------------------------------------------------------------------ 内部

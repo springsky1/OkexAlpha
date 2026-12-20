@@ -36,6 +36,14 @@ export const EP = {
     '/api/v1/strategy/backtests/' + encodeURIComponent(runId) + '/results/' + encodeURIComponent(resultId) + '/equity',
   strategyBacktestTrades: (runId: string) => '/api/v1/strategy/backtests/' + encodeURIComponent(runId) + '/trades',
 
+  /* 策略回测 V2：参数化 OKX 合约马丁阶梯与运行态 */
+  strategyBacktestV2Presets: '/api/v1/strategy/backtest-v2/presets',
+  strategyBacktestV2Preview: '/api/v1/strategy/backtest-v2/preview',
+  strategyBacktestV2Runs: '/api/v1/strategy/backtest-v2/runs',
+  strategyBacktestV2Run: (runId: string) =>
+    '/api/v1/strategy/backtest-v2/runs/' + encodeURIComponent(runId),
+  strategyBacktestV2Reconciliation: '/api/v1/strategy/backtest-v2/reconciliation',
+
   /* 自动寻优：策略回测页的「每天/每 N 天自动回测 → 影子 →（可选）真实单」开关 */
   strategyAutopilot: '/api/v1/strategy/autopilot',
   strategyAutopilotConfig: '/api/v1/strategy/autopilot/config',
@@ -52,6 +60,12 @@ export const EP = {
   strategyHealthVerdicts: '/api/v1/strategy/health/verdicts',
   strategyHealthAccuracy: '/api/v1/strategy/health/accuracy',
   strategyHealthRun: '/api/v1/strategy/health/run',
+  strategyHealthRunning: '/api/v1/strategy/health/running',
+  strategyHealthRunningDetail: '/api/v1/strategy/health/running/detail',
+  strategyHealthDispose: (instId: string) =>
+    '/api/v1/strategy/health/positions/' + encodeURIComponent(instId) + '/dispose',
+  strategyHealthStopBot: (algoId: string) =>
+    '/api/v1/strategy/health/bots/' + encodeURIComponent(algoId) + '/stop',
   strategyHealthPin: '/api/v1/strategy/health/pin',
   strategyHealthUnpin: '/api/v1/strategy/health/unpin',
 
@@ -72,7 +86,14 @@ export const EP = {
   strategyShadowTick: '/api/v1/strategy/shadow/tick',
   strategyShadowClose: (id: string) =>
     '/api/v1/strategy/shadow/positions/' + encodeURIComponent(id) + '/close',
-
+  strategyShadowCloseAll: '/api/v1/strategy/shadow/positions/close-all',
+  strategyShadowResetLedger: '/api/v1/strategy/shadow/ledger/reset',
+  strategyShadowOverview: '/api/v1/strategy/shadow/overview',
+  strategyShadowTrades: '/api/v1/strategy/shadow/trades',
+  strategyShadowExecutions: '/api/v1/strategy/shadow/executions',
+  strategyShadowCashLedger: '/api/v1/strategy/shadow/cash-ledger',
+  strategyShadowEquityCurve: '/api/v1/strategy/shadow/equity-curve',
+  strategyShadowReentryResume: '/api/v1/strategy/shadow/reentry/resume',
   /* 选币筛选 → 开单信号：手动跑一轮、看明细、采纳开影子单 */
   strategyScreenerLatest: '/api/v1/strategy/screener/latest',
   strategyScreenerRows: '/api/v1/strategy/screener/rows',
@@ -80,6 +101,16 @@ export const EP = {
   strategyScreenerSignals: '/api/v1/strategy/screener/signals',
   strategyScreenerTake: (id: number) =>
     '/api/v1/strategy/screener/signals/' + encodeURIComponent(id) + '/take',
+  /* 选币筛选 → 真实 OKX 合约马丁（contract_dca） */
+  strategyScreenerRealStatus: '/api/v1/strategy/screener/real/status',
+  strategyScreenerRealEnabled: '/api/v1/strategy/screener/real/enabled',
+  strategyScreenerRealOrders: '/api/v1/strategy/screener/real/orders',
+  strategyScreenerRealPreview: (id: number) =>
+    '/api/v1/strategy/screener/signals/' + encodeURIComponent(id) + '/real-preview',
+  strategyScreenerRealPreviewBatch: '/api/v1/strategy/screener/signals/real-preview',
+  strategyScreenerRealTake: (id: number) =>
+    '/api/v1/strategy/screener/signals/' + encodeURIComponent(id) + '/real-take',
+  strategyScreenerRealBatch: '/api/v1/strategy/screener/signals/real-batch',
 
   strategyStrategies: '/api/v1/strategy/strategies',
   strategyStrategy: (id: string) => '/api/v1/strategy/strategies/' + encodeURIComponent(id),
@@ -110,6 +141,8 @@ export const EP = {
   accountRunningEquity: '/api/v1/account/running/equity',
   /* 手动同步：补一个曲线采样点后重取运行中列表（纯本地，不打交易所） */
   accountRunningSync: '/api/v1/account/running/sync',
+  /* 合约马丁子订单（成交明细），按 algoId 查询 */
+  strategyBotSubOrders: '/api/v1/strategy/bot/sub-orders',
 
   /* 回测参数范围预设 */
   strategyBacktestPresets: '/api/v1/strategy/backtests/presets',

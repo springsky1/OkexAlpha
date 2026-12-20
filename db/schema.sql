@@ -368,6 +368,32 @@ CREATE TABLE IF NOT EXISTS okx_backtest_equity (
 );
 
 -- 20. 影子单（SHADOW 模式下的决策记录，不触达交易所）
+CREATE TABLE IF NOT EXISTS okx_shadow_account (
+    id                  smallint PRIMARY KEY,
+    epoch               bigint NOT NULL DEFAULT 0,
+    initial_capital_usd double precision NOT NULL DEFAULT 1000,
+    cash_usd            double precision NOT NULL DEFAULT 1000,
+    realized_pnl_usd    double precision NOT NULL DEFAULT 0,
+    fees_usd            double precision NOT NULL DEFAULT 0,
+    funding_usd         double precision NOT NULL DEFAULT 0,
+    started_at          timestamptz NOT NULL DEFAULT now(),
+    updated_at          timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS okx_shadow_cash_ledger (
+    id                bigserial PRIMARY KEY,
+    ts_ms             bigint NOT NULL,
+    entry_type        text NOT NULL,
+    amount_usd        double precision NOT NULL,
+    balance_after_usd double precision NOT NULL,
+    trade_id          bigint,
+    order_id          bigint,
+    note              text,
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT ck_okx_shadow_cash_type CHECK (entry_type IN ('INITIAL','MARGIN_LOCK','MARGIN_RELEASE','FEE','FUNDING','REALIZED_PNL'))
+);
+CREATE INDEX IF NOT EXISTS idx_okx_shadow_cash_time ON okx_shadow_cash_ledger (ts_ms DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS okx_shadow_order (
     id            bigserial PRIMARY KEY,
     strategy_id   bigint,
@@ -381,6 +407,14 @@ CREATE TABLE IF NOT EXISTS okx_shadow_order (
     reason        text,
     signal_ts_ms  bigint,
     decided_at    timestamptz NOT NULL DEFAULT now(),
+    trade_id      bigint,
+    action        text,
+    source        text DEFAULT 'SHADOW',
+    fee_usd       double precision,
+    funding_usd   double precision,
+    gross_pnl_usd double precision,
+    realized_pnl_usd double precision,
+    client_order_id text,
     CONSTRAINT ck_okx_shadow_order_status CHECK (status IN ('NEW', 'FILLED', 'REJECTED', 'CANCELED'))
 );
 CREATE INDEX IF NOT EXISTS idx_okx_shadow_order_time ON okx_shadow_order (decided_at DESC);
@@ -405,6 +439,15 @@ CREATE TABLE IF NOT EXISTS okx_shadow_position (
     updated_at     timestamptz NOT NULL DEFAULT now(),
     closed_at      timestamptz,
     param_fingerprint text,
+    owner_key      text,
+    exit_px        double precision,
+    realized_pnl_usd double precision,
+    gross_pnl_usd  double precision,
+    fee_usd        double precision,
+    funding_usd    double precision,
+    close_reason   text,
+    layers_count   integer,
+    reentry_blocked_until timestamptz,
     CONSTRAINT ck_okx_shadow_pos_status CHECK (status IN ('OPEN', 'CLOSED'))
 );
 CREATE INDEX IF NOT EXISTS idx_okx_shadow_pos_status ON okx_shadow_position (status, inst_id);
@@ -487,8 +530,25 @@ CREATE TABLE IF NOT EXISTS okx_portfolio_snapshot (
     unrealized_pnl_usd double precision,
     detail             jsonb,
     created_at         timestamptz NOT NULL DEFAULT now(),
+    initial_capital_usd double precision,
+    cash_usd           double precision,
+    margin_used_usd    double precision,
+    realized_pnl_usd   double precision,
+    fees_usd           double precision,
+    funding_usd        double precision,
+    open_entry_fee_usd double precision,
     CONSTRAINT uq_okx_portfolio_ts UNIQUE (ts_ms)
 );
+
+-- 23b. 实盘账户权益快照（回撤判据专用，与影子账本 okx_portfolio_snapshot 分开，避免两本账混算）
+CREATE TABLE IF NOT EXISTS okx_account_equity_snapshot (
+    ts_ms          bigint PRIMARY KEY,
+    equity_usd     double precision NOT NULL,
+    available_usd  double precision,
+    position_count integer,
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_okx_account_equity_snapshot_ts ON okx_account_equity_snapshot (ts_ms DESC);
 
 -- 24. 凭证保险库（OKX API Key/Secret/Passphrase 只以 AES-256-GCM 密文入库，单行 id=1）
 -- 与 db/migrations/009_credential_vault.sql 等价：全新库建表在这里，老库靠迁移补齐。
@@ -883,3 +943,41 @@ COMMENT ON COLUMN okx_entry_signal.snapshot_id IS
     '派生它的筛选快照；快照被清理时置空而不是级联删除——信号本身仍是已发生的事实';
 COMMENT ON COLUMN okx_entry_signal.status IS
     'PENDING 待采纳 / TAKEN 已开单 / EXPIRED 已过期 / REJECTED 被门禁或风控拒绝';
+
+
+
+CREATE TABLE IF NOT EXISTS okx_screen_real_bot (
+    id                bigserial PRIMARY KEY,
+    signal_id         bigint NOT NULL REFERENCES okx_entry_signal(id),
+    snapshot_id       bigint,
+    inst_id           text NOT NULL,
+    side              text NOT NULL,
+    status            text NOT NULL,
+    algo_id           text,
+    strategy_id       bigint,
+    init_ord_amt      double precision,
+    safety_ord_amt    double precision,
+    investment_usd    double precision,
+    notional_usd      double precision,
+    params_json       jsonb,
+    body_json         jsonb,
+    gate_json         jsonb,
+    error             text,
+    created_at_ms     bigint NOT NULL,
+    updated_at_ms     bigint NOT NULL,
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT ck_okx_screen_real_bot_status CHECK (status IN ('CLAIMED', 'CREATED', 'FAILED')),
+    CONSTRAINT ck_okx_screen_real_bot_side CHECK (side IN ('LONG', 'SHORT'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_okx_screen_real_bot_signal_active
+    ON okx_screen_real_bot (signal_id) WHERE status IN ('CLAIMED', 'CREATED');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_okx_screen_real_bot_inst_claim
+    ON okx_screen_real_bot (inst_id) WHERE status = 'CLAIMED';
+CREATE INDEX IF NOT EXISTS idx_okx_screen_real_bot_inst_created
+    ON okx_screen_real_bot (inst_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_okx_screen_real_bot_status_created
+    ON okx_screen_real_bot (status, created_at_ms);
+
+COMMENT ON TABLE okx_screen_real_bot IS
+    '选币筛选信号触发的真实马丁机器人开单尝试：CLAIMED 占位中 / CREATED 已创建 / FAILED 失败（信号保持 PENDING 可重试）';

@@ -275,6 +275,7 @@ public class AutopilotService {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("config", configMap(config));
+        out.put("presetRanges", presetRangesMap());
         Map<String, Object> schedule = new LinkedHashMap<>();
         schedule.put("dueAt", Instant.ofEpochMilli(dueAt).atZone(ZONE).toString());
         schedule.put("dueAtMs", dueAt);
@@ -311,7 +312,8 @@ public class AutopilotService {
         String actor = update.actor() == null || update.actor().isBlank() ? "web" : update.actor().trim();
         repository.saveConfig(new AutopilotRepository.Config(merged.enabled(), merged.intervalDays(),
                 merged.runAt(), merged.bar(), merged.coinLimit(), merged.combos(), merged.autoPromote(),
-                merged.autoShadow(), merged.autoReal(), merged.maxRealOrders(), merged.preset(), actor, null));
+                merged.autoShadow(), merged.autoReal(), merged.maxRealOrders(), merged.preset(), actor, null,
+                merged.paramRanges()));
         log.info("自动寻优配置更新（{}）：{}", actor, repository.findConfig());
         return status();
     }
@@ -333,7 +335,15 @@ public class AutopilotService {
     /** 页面提交的部分配置（null = 保持原值）。 */
     public record ConfigUpdate(Boolean enabled, Integer intervalDays, String runAt, String bar, Integer coinLimit,
             Integer combos, Boolean autoPromote, Boolean autoShadow, Boolean autoReal, Integer maxRealOrders,
-            String preset, String actor) {
+            String preset, String actor, ParamRanges paramRanges) {
+
+        /** 旧 12 参构造（等价 paramRanges = null，保持原值），单测与旧调用方沿用。 */
+        public ConfigUpdate(Boolean enabled, Integer intervalDays, String runAt, String bar, Integer coinLimit,
+                Integer combos, Boolean autoPromote, Boolean autoShadow, Boolean autoReal, Integer maxRealOrders,
+                String preset, String actor) {
+            this(enabled, intervalDays, runAt, bar, coinLimit, combos, autoPromote, autoShadow, autoReal,
+                    maxRealOrders, preset, actor, null);
+        }
     }
 
     /**
@@ -375,6 +385,54 @@ public class AutopilotService {
             throw new BadRequestException("未知的参数范围预设：" + key + "（可选：" + String.join("/", presetKeys()) + "）");
         }
         return hit.ranges();
+    }
+
+    /**
+     * 预设内置范围 + 自定义四维范围（杠杆 / 最大层数 / 层间距 / 金额倍率）。
+     *
+     * <p>只覆盖四维：止盈/止损/方向始终沿用预设（页面只暴露四维，组合数 = 四维取值数 × 预设 TP/SL/方向）。
+     * custom 里某一维为 null 时该维沿用预设。</p>
+     */
+    public static ParamRanges rangesOfPreset(String preset, ParamRanges custom) {
+        ParamRanges base = rangesOfPreset(preset);
+        if (custom == null) {
+            return base;
+        }
+        return new ParamRanges(
+                custom.leverage() != null ? custom.leverage() : base.leverage(),
+                custom.maxLayers() != null ? custom.maxLayers() : base.maxLayers(),
+                custom.layerStepPct() != null ? custom.layerStepPct() : base.layerStepPct(),
+                custom.layerScale() != null ? custom.layerScale() : base.layerScale(),
+                base.takeProfitPct(), base.stopLossPct(), base.sides());
+    }
+
+    /**
+     * 归一化并校验自定义四维范围：只保留四维（TP/SL/sides 置 null，运行时从预设取）；
+     * 四维全空、与预设内置四维完全相同、或 preset=all（逐一遍历各预设内置范围）时返回 null（等价无自定义）。
+     */
+    static ParamRanges normalizeCustomRanges(String preset, ParamRanges custom) {
+        if (custom == null || "all".equalsIgnoreCase(preset)) {
+            return null;
+        }
+        ParamRanges four = new ParamRanges(custom.leverage(), custom.maxLayers(), custom.layerStepPct(),
+                custom.layerScale(), null, null, null);
+        if (four.leverage() == null && four.maxLayers() == null && four.layerStepPct() == null
+                && four.layerScale() == null) {
+            return null;
+        }
+        try {
+            four.validate();
+        } catch (IllegalArgumentException ex) {
+            throw new BadRequestException(ex.getMessage());
+        }
+        ParamRanges base = rangesOfPreset(preset);
+        if (java.util.Objects.equals(four.leverage(), base.leverage())
+                && java.util.Objects.equals(four.maxLayers(), base.maxLayers())
+                && java.util.Objects.equals(four.layerStepPct(), base.layerStepPct())
+                && java.util.Objects.equals(four.layerScale(), base.layerScale())) {
+            return null;
+        }
+        return four;
     }
 
     /** 预设 key → 该批回测的策略形态（okx_dca 走官方合约马丁机器人口径，其余按本地回放）。 */
@@ -491,8 +549,10 @@ public class AutopilotService {
         if (!presetKeys().contains(preset)) {
             throw new BadRequestException("preset 必须是 " + String.join("/", presetKeys()) + "，收到：" + preset);
         }
+        ParamRanges paramRanges = normalizeCustomRanges(preset,
+                update.paramRanges() != null ? update.paramRanges() : current.paramRanges());
         return new AutopilotRepository.Config(enabled, intervalDays, runAt, bar, coinLimit, combos, autoPromote,
-                autoShadow, autoReal, maxRealOrders, preset, current.updatedBy(), current.updatedAt());
+                autoShadow, autoReal, maxRealOrders, preset, current.updatedBy(), current.updatedAt(), paramRanges);
     }
 
     // ------------------------------------------------------------ 执行
@@ -587,7 +647,7 @@ public class AutopilotService {
         for (String preset : presets) {
             ParamRanges ranges;
             try {
-                ranges = rangesOfPreset(preset);
+                ranges = rangesOfPreset(preset, config.paramRanges());
             } catch (BadRequestException ex) {
                 Map<String, Object> bad = new LinkedHashMap<>();
                 bad.put("preset", preset);
@@ -602,6 +662,7 @@ public class AutopilotService {
             Map<String, Object> batch = new LinkedHashMap<>();
             batch.put("preset", preset);
             batch.put("bot", bot.name());
+            batch.put("paramRanges", ranges);
             batch.put("backtestRunId", btRunId);
             batches.add(batch);
             // 执行记录只有一个 backtest_run_id 列：先挂第一个批次，选出冠军后再改挂冠军批次
@@ -972,6 +1033,17 @@ public class AutopilotService {
         }
     }
 
+    /** 每个可运行预设（不含 all）的完整参数范围：页面用来预填四维范围并计算组合数。 */
+    static Map<String, ParamRanges> presetRangesMap() {
+        Map<String, ParamRanges> out = new LinkedHashMap<>();
+        for (String key : presetKeys()) {
+            if (!"all".equals(key)) {
+                out.put(key, rangesOfPreset(key));
+            }
+        }
+        return out;
+    }
+
     static Map<String, Object> configMap(AutopilotRepository.Config config) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("enabled", config.enabled());
@@ -986,6 +1058,7 @@ public class AutopilotService {
         out.put("orderType", orderTypeOf(config.autoShadow(), config.autoReal()));
         out.put("maxRealOrders", config.maxRealOrders());
         out.put("preset", config.preset());
+        out.put("paramRanges", config.paramRanges());
         out.put("presetOptions", presetKeys());
         out.put("updatedBy", config.updatedBy());
         out.put("updatedAt", config.updatedAt() == null ? null : config.updatedAt().toString());

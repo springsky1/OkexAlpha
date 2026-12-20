@@ -1,0 +1,723 @@
+{
+ "generatedAt": "2026-12-05T03:57:15.735Z",
+ "eq": 100,
+ "cfg": {
+  "id": "G-A",
+  "capPct": 30,
+  "L": 3,
+  "step": 3,
+  "scale": 1.4,
+  "tp": 1.5,
+  "lev": 5,
+  "stopPct": 12
+ },
+ "horizons": [
+  360,
+  1440,
+  2880
+ ],
+ "coins": {
+  "BTC": {
+   "lastPx": 44349.5,
+   "absThrPct": 0.4962,
+   "vrThr": 13.15,
+   "erPct": {
+    "p30": 0.085,
+    "p50": 0.149,
+    "p70": 0.23
+   },
+   "rvP90": 0.1441,
+   "events": 46,
+   "rows": [
+    {
+     "horizon": 360,
+     "gate": "none",
+     "n": 46,
+     "mean": -0.0554,
+     "median": -0.0388,
+     "p05": -0.4507,
+     "min": -0.5195,
+     "max": 0.4547,
+     "ci": [
+      -0.112,
+      0.0012
+     ],
+     "sig": "ns",
+     "lossProb": 0.8043,
+     "stopRate": 0,
+     "rounds": 1.761,
+     "layer": 1.413,
+     "peakM": 15.08,
+     "stuckRate": 0.0217,
+     "pnlPerRound": -0.0314
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P30",
+     "n": 2,
+     "mean": -0.0337,
+     "median": -0.0266,
+     "p05": -0.0408,
+     "min": -0.0408,
+     "max": -0.0266,
+     "ci": [
+      -0.0436,
+      -0.0239
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 0.5,
+     "layer": 1,
+     "peakM": 5.32,
+     "stuckRate": 0,
+     "pnlPerRound": -0.0674
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P50",
+     "n": 5,
+     "mean": -0.1905,
+     "median": -0.0408,
+     "p05": -0.4414,
+     "min": -0.4414,
+     "max": -0.0266,
+     "ci": [
+      -0.3615,
+      -0.0194
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 1.4,
+     "layer": 1.4,
+     "peakM": 9.76,
+     "stuckRate": 0,
+     "pnlPerRound": -0.136
+    },
+    {
+     "horizon": 360,
+     "gate": "er>P70",
+     "n": 39,
+     "mean": -0.0398,
+     "median": -0.0388,
+     "p05": -0.4507,
+     "min": -0.5195,
+     "max": 0.4547,
+     "ci": [
+      -0.1007,
+      0.0211
+     ],
+     "sig": "ns",
+     "lossProb": 0.7949,
+     "stopRate": 0,
+     "rounds": 1.718,
+     "layer": 1.41,
+     "peakM": 15.08,
+     "stuckRate": 0.0256,
+     "pnlPerRound": -0.0232
+    },
+    {
+     "horizon": 360,
+     "gate": "rv>=P90",
+     "n": 18,
+     "mean": -0.1314,
+     "median": -0.0401,
+     "p05": -0.4846,
+     "min": -0.5195,
+     "max": 0.279,
+     "ci": [
+      -0.2432,
+      -0.0197
+     ],
+     "sig": "NEG",
+     "lossProb": 0.7778,
+     "stopRate": 0,
+     "rounds": 2.444,
+     "layer": 1.667,
+     "peakM": 15.08,
+     "stuckRate": 0.0556,
+     "pnlPerRound": -0.0538
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P50&rv>=P90",
+     "n": 1,
+     "mean": -0.4414,
+     "median": -0.4414,
+     "p05": -0.4414,
+     "min": -0.4414,
+     "max": -0.4414,
+     "ci": [
+      -0.4414,
+      -0.4414
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 3,
+     "layer": 2,
+     "peakM": 9.76,
+     "stuckRate": 0,
+     "pnlPerRound": -0.1471
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P30&rv>=P90"
+    },
+    {
+     "horizon": 1440,
+     "gate": "none",
+     "n": 46,
+     "mean": -0.2297,
+     "median": -0.0413,
+     "p05": -1.1393,
+     "min": -1.4122,
+     "max": 1.145,
+     "ci": [
+      -0.3802,
+      -0.0792
+     ],
+     "sig": "NEG",
+     "lossProb": 0.7826,
+     "stopRate": 0,
+     "rounds": 3.37,
+     "layer": 2.109,
+     "peakM": 19.51,
+     "stuckRate": 0.413,
+     "pnlPerRound": -0.0682
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P30",
+     "n": 2,
+     "mean": -0.0973,
+     "median": -0.038,
+     "p05": -0.1566,
+     "min": -0.1566,
+     "max": -0.038,
+     "ci": [
+      -0.1795,
+      -0.0152
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 1.5,
+     "layer": 1.5,
+     "peakM": 9.76,
+     "stuckRate": 0,
+     "pnlPerRound": -0.0649
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P50",
+     "n": 5,
+     "mean": -0.3272,
+     "median": -0.1566,
+     "p05": -0.8455,
+     "min": -0.8455,
+     "max": -0.0266,
+     "ci": [
+      -0.6127,
+      -0.0418
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 2.6,
+     "layer": 2,
+     "peakM": 19.51,
+     "stuckRate": 0.4,
+     "pnlPerRound": -0.1258
+    },
+    {
+     "horizon": 1440,
+     "gate": "er>P70",
+     "n": 39,
+     "mean": -0.222,
+     "median": -0.0413,
+     "p05": -1.1393,
+     "min": -1.4122,
+     "max": 1.145,
+     "ci": [
+      -0.3897,
+      -0.0544
+     ],
+     "sig": "NEG",
+     "lossProb": 0.7692,
+     "stopRate": 0,
+     "rounds": 3.436,
+     "layer": 2.103,
+     "peakM": 19.51,
+     "stuckRate": 0.4103,
+     "pnlPerRound": -0.0646
+    },
+    {
+     "horizon": 1440,
+     "gate": "rv>=P90",
+     "n": 18,
+     "mean": -0.4926,
+     "median": -0.4927,
+     "p05": -1.1393,
+     "min": -1.2764,
+     "max": 0.0886,
+     "ci": [
+      -0.6937,
+      -0.2914
+     ],
+     "sig": "NEG",
+     "lossProb": 0.8889,
+     "stopRate": 0,
+     "rounds": 3.778,
+     "layer": 2.333,
+     "peakM": 19.51,
+     "stuckRate": 0.6111,
+     "pnlPerRound": -0.1304
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P50&rv>=P90",
+     "n": 1,
+     "mean": -0.8455,
+     "median": -0.8455,
+     "p05": -0.8455,
+     "min": -0.8455,
+     "max": -0.8455,
+     "ci": [
+      -0.8455,
+      -0.8455
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 6,
+     "layer": 3,
+     "peakM": 19.51,
+     "stuckRate": 1,
+     "pnlPerRound": -0.1409
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P30&rv>=P90"
+    },
+    {
+     "horizon": 2880,
+     "gate": "none",
+     "n": 46,
+     "mean": -0.8979,
+     "median": -0.1418,
+     "p05": -2.8071,
+     "min": -3.9845,
+     "max": 1.0853,
+     "ci": [
+      -1.2887,
+      -0.5072
+     ],
+     "sig": "NEG",
+     "lossProb": 0.6957,
+     "stopRate": 0.0435,
+     "rounds": 5.261,
+     "layer": 2.522,
+     "peakM": 19.51,
+     "stuckRate": 0.6087,
+     "pnlPerRound": -0.1707
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P30",
+     "n": 2,
+     "mean": -0.0041,
+     "median": -0.0014,
+     "p05": -0.0069,
+     "min": -0.0069,
+     "max": -0.0014,
+     "ci": [
+      -0.008,
+      -0.0003
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 5,
+     "layer": 3,
+     "peakM": 15.08,
+     "stuckRate": 1,
+     "pnlPerRound": -0.0008
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P50",
+     "n": 5,
+     "mean": -0.7241,
+     "median": -0.0266,
+     "p05": -2.5207,
+     "min": -2.5207,
+     "max": -0.0014,
+     "ci": [
+      -1.5888,
+      0.1407
+     ],
+     "sig": "ns",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 4.6,
+     "layer": 2.6,
+     "peakM": 19.51,
+     "stuckRate": 0.8,
+     "pnlPerRound": -0.1574
+    },
+    {
+     "horizon": 2880,
+     "gate": "er>P70",
+     "n": 39,
+     "mean": -0.9262,
+     "median": -0.429,
+     "p05": -2.8071,
+     "min": -3.9845,
+     "max": 1.0853,
+     "ci": [
+      -1.3612,
+      -0.4912
+     ],
+     "sig": "NEG",
+     "lossProb": 0.6667,
+     "stopRate": 0.0513,
+     "rounds": 5.308,
+     "layer": 2.513,
+     "peakM": 19.51,
+     "stuckRate": 0.5897,
+     "pnlPerRound": -0.1745
+    },
+    {
+     "horizon": 2880,
+     "gate": "rv>=P90",
+     "n": 18,
+     "mean": -1.4501,
+     "median": -1.993,
+     "p05": -2.7923,
+     "min": -2.8071,
+     "max": 0.2134,
+     "ci": [
+      -2,
+      -0.9001
+     ],
+     "sig": "NEG",
+     "lossProb": 0.8889,
+     "stopRate": 0,
+     "rounds": 5,
+     "layer": 2.444,
+     "peakM": 19.51,
+     "stuckRate": 0.6111,
+     "pnlPerRound": -0.29
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P50&rv>=P90",
+     "n": 1,
+     "mean": -2.5207,
+     "median": -2.5207,
+     "p05": -2.5207,
+     "min": -2.5207,
+     "max": -2.5207,
+     "ci": [
+      -2.5207,
+      -2.5207
+     ],
+     "sig": "NEG",
+     "lossProb": 1,
+     "stopRate": 0,
+     "rounds": 8,
+     "layer": 3,
+     "peakM": 19.51,
+     "stuckRate": 1,
+     "pnlPerRound": -0.3151
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P30&rv>=P90"
+    }
+   ],
+   "sizing": {
+    "n1": 13.3,
+    "margin": 24.84,
+    "filled": 3,
+    "ns": [
+     13.3,
+     22.17,
+     26.61
+    ]
+   }
+  },
+  "ETH": {
+   "lastPx": 1395.47,
+   "absThrPct": 0.5061,
+   "vrThr": 15.06,
+   "erPct": {
+    "p30": 0.081,
+    "p50": 0.142,
+    "p70": 0.218
+   },
+   "rvP90": 0.1648,
+   "events": 75,
+   "rows": [
+    {
+     "horizon": 360,
+     "gate": "none",
+     "n": 75,
+     "mean": -0.0307,
+     "median": -0.0477,
+     "p05": -0.6042,
+     "min": -0.906,
+     "max": 1.3452,
+     "ci": [
+      -0.1069,
+      0.0454
+     ],
+     "sig": "ns",
+     "lossProb": 0.7867,
+     "stopRate": 0,
+     "rounds": 1.827,
+     "layer": 1.587,
+     "peakM": 18.14,
+     "stuckRate": 0.1733,
+     "pnlPerRound": -0.0168
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P30"
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P50"
+    },
+    {
+     "horizon": 360,
+     "gate": "er>P70",
+     "n": 71,
+     "mean": -0.0315,
+     "median": -0.0477,
+     "p05": -0.6042,
+     "min": -0.906,
+     "max": 1.3452,
+     "ci": [
+      -0.1089,
+      0.0459
+     ],
+     "sig": "ns",
+     "lossProb": 0.7887,
+     "stopRate": 0,
+     "rounds": 1.845,
+     "layer": 1.606,
+     "peakM": 18.14,
+     "stuckRate": 0.1831,
+     "pnlPerRound": -0.0171
+    },
+    {
+     "horizon": 360,
+     "gate": "rv>=P90",
+     "n": 34,
+     "mean": -0.1062,
+     "median": -0.0506,
+     "p05": -0.638,
+     "min": -0.906,
+     "max": 0.6932,
+     "ci": [
+      -0.2303,
+      0.0179
+     ],
+     "sig": "ns",
+     "lossProb": 0.7647,
+     "stopRate": 0,
+     "rounds": 2.412,
+     "layer": 1.882,
+     "peakM": 18.14,
+     "stuckRate": 0.2941,
+     "pnlPerRound": -0.044
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P50&rv>=P90"
+    },
+    {
+     "horizon": 360,
+     "gate": "er<P30&rv>=P90"
+    },
+    {
+     "horizon": 1440,
+     "gate": "none",
+     "n": 75,
+     "mean": -0.161,
+     "median": -0.0335,
+     "p05": -1.8468,
+     "min": -2.1174,
+     "max": 1.3666,
+     "ci": [
+      -0.3609,
+      0.039
+     ],
+     "sig": "ns",
+     "lossProb": 0.52,
+     "stopRate": 0,
+     "rounds": 4.04,
+     "layer": 2.28,
+     "peakM": 22.89,
+     "stuckRate": 0.4133,
+     "pnlPerRound": -0.0398
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P30"
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P50"
+    },
+    {
+     "horizon": 1440,
+     "gate": "er>P70",
+     "n": 71,
+     "mean": -0.173,
+     "median": -0.0468,
+     "p05": -1.8468,
+     "min": -2.1174,
+     "max": 1.3666,
+     "ci": [
+      -0.3816,
+      0.0357
+     ],
+     "sig": "ns",
+     "lossProb": 0.507,
+     "stopRate": 0,
+     "rounds": 4.127,
+     "layer": 2.296,
+     "peakM": 22.89,
+     "stuckRate": 0.4225,
+     "pnlPerRound": -0.0419
+    },
+    {
+     "horizon": 1440,
+     "gate": "rv>=P90",
+     "n": 34,
+     "mean": -0.2567,
+     "median": 0.0821,
+     "p05": -1.8468,
+     "min": -2.1174,
+     "max": 1.3265,
+     "ci": [
+      -0.5941,
+      0.0806
+     ],
+     "sig": "ns",
+     "lossProb": 0.4706,
+     "stopRate": 0,
+     "rounds": 4.618,
+     "layer": 2.441,
+     "peakM": 22.89,
+     "stuckRate": 0.5294,
+     "pnlPerRound": -0.0556
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P50&rv>=P90"
+    },
+    {
+     "horizon": 1440,
+     "gate": "er<P30&rv>=P90"
+    },
+    {
+     "horizon": 2880,
+     "gate": "none",
+     "n": 75,
+     "mean": -0.8233,
+     "median": -0.1281,
+     "p05": -3.8913,
+     "min": -4.1636,
+     "max": 1.9792,
+     "ci": [
+      -1.2569,
+      -0.3898
+     ],
+     "sig": "NEG",
+     "lossProb": 0.5333,
+     "stopRate": 0.1733,
+     "rounds": 6.347,
+     "layer": 2.733,
+     "peakM": 29.58,
+     "stuckRate": 0.7467,
+     "pnlPerRound": -0.1297
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P30"
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P50"
+    },
+    {
+     "horizon": 2880,
+     "gate": "er>P70",
+     "n": 71,
+     "mean": -0.8727,
+     "median": -0.164,
+     "p05": -3.8913,
+     "min": -4.1636,
+     "max": 1.9792,
+     "ci": [
+      -1.3254,
+      -0.4201
+     ],
+     "sig": "NEG",
+     "lossProb": 0.5352,
+     "stopRate": 0.1831,
+     "rounds": 6.493,
+     "layer": 2.761,
+     "peakM": 29.58,
+     "stuckRate": 0.7606,
+     "pnlPerRound": -0.1344
+    },
+    {
+     "horizon": 2880,
+     "gate": "rv>=P90",
+     "n": 34,
+     "mean": -0.9744,
+     "median": 0.0638,
+     "p05": -3.8418,
+     "min": -4.1636,
+     "max": 1.9792,
+     "ci": [
+      -1.6607,
+      -0.2882
+     ],
+     "sig": "NEG",
+     "lossProb": 0.5,
+     "stopRate": 0.2059,
+     "rounds": 6.441,
+     "layer": 2.824,
+     "peakM": 22.89,
+     "stuckRate": 0.8235,
+     "pnlPerRound": -0.1513
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P50&rv>=P90"
+    },
+    {
+     "horizon": 2880,
+     "gate": "er<P30&rv>=P90"
+    }
+   ],
+   "sizing": {
+    "n1": 16.75,
+    "margin": 29.58,
+    "filled": 3,
+    "ns": [
+     16.75,
+     23.72,
+     33.49
+    ]
+   }
+  }
+ }
+}

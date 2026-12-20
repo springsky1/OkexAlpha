@@ -93,6 +93,29 @@ describe('FundingView（组件）', () => {
     api.mockResolvedValue([row])
   })
 
+  it('降序明细保留顺序，分别展示两组百分比摘要及零线，排除未结算和缺失值', async () => {
+    api.mockResolvedValue([
+      { ...row, fundingTimeMs: row.fundingTimeMs + 3000, settled: false, realizedRate: 0, fundingRate: 0.0002 },
+      { ...row, fundingTimeMs: row.fundingTimeMs + 2000, realizedRate: null, fundingRate: 0 },
+      { ...row, fundingTimeMs: row.fundingTimeMs + 1000, realizedRate: 0, fundingRate: -0.0001 },
+      row
+    ])
+    const { w } = mountView()
+    await w.get('#funding-limit').setValue('4')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    const charts = w.findAll('figure')
+    expect(charts).toHaveLength(2)
+    expect(charts[0].text()).toMatch(/资金费率.*最新\s*0.02%.*均值\s*0.005%.*最高\s*0.02%.*最低\s*-0.01%/)
+    expect(charts[1].text()).toMatch(/实际费率.*最新\s*0%.*均值\s*0.006%.*最高\s*0.012%.*最低\s*0%/)
+    for (const chart of charts) expect(chart.find('svg line[aria-label="零线"]').exists()).toBe(true)
+    expect(w.findAll('tbody tr').map(tr => tr.findAll('td').slice(2, 4).map(td => td.text()))).toEqual([
+      ['0.02%', '未结算'], ['0%', '-'], ['-0.01%', '0%'], ['0.01%', '0.012%']
+    ])
+    expect(w.text()).toContain('可能不完整')
+    w.unmount()
+  })
+
   it('挂载不发请求，结果区是「尚未查询」', () => {
     const { w } = mountView()
     expect(api.mock.calls.length).toBe(0)

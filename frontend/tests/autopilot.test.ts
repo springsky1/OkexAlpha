@@ -20,8 +20,13 @@ import {
   apOrderTypeOf,
   AP_PRESET_KEYS,
   AP_PRESETS,
+  apFourRanges,
+  apMergeRanges,
   apPresetLabel,
   apPresetOf,
+  apRangePresetText,
+  apRangesCombos,
+  apValidateRanges,
   apRealGate,
   apRunStatusClass,
   apRunStatusLabel,
@@ -208,12 +213,65 @@ describe('autopilotLogic 配置收敛与校验', () => {
         orderType: 'SHADOW',
         maxRealOrders: 3,
         preset: 'default',
-        actor: 'web'
+        actor: 'web',
+        paramRanges: null
       })
     }
     const bad = apBuildPayload({ ...AP_DEFAULTS, combos: 0 }, 'tester')
     expect(bad.ok).toBe(false)
     if (!bad.ok) expect(bad.error).toContain('combos')
+  })
+})
+
+describe('四维参数范围与组合数', () => {
+  it('apRangesCombos 与后端 ParamRanges.combos() 同口径（默认网格 5040 组）', () => {
+    const ranges = {
+      leverage: { min: 1, max: 3, step: 1 },
+      maxLayers: { min: 2, max: 3, step: 1 },
+      layerStepPct: { min: 3, max: 8, step: 1 },
+      layerScale: { min: 1, max: 1.5, step: 0.5 },
+      takeProfitPct: { min: 2, max: 6, step: 1 },
+      stopLossPct: { min: 8, max: 20, step: 2 },
+      sides: null
+    }
+    // 3 × 2 × 6 × 2 × 5 × 7 × 2
+    expect(apRangesCombos(ranges)).toBe(5040)
+    // 改杠杆上限 1..5 → 5 × 2 × 6 × 2 × 5 × 7 × 2
+    expect(apRangesCombos({ ...ranges, leverage: { min: 1, max: 5, step: 1 } })).toBe(8400)
+  })
+
+  it('范围不完整时组合数归零并给出校验错误', () => {
+    const incomplete = { leverage: { min: 1, max: null, step: 1 }, maxLayers: { min: 2, max: 3, step: 1 }, layerStepPct: { min: 3, max: 8, step: 1 }, layerScale: { min: 1, max: 1.5, step: 0.5 } }
+    expect(apRangesCombos(incomplete)).toBe(0)
+    expect(apValidateRanges(incomplete)).toContain('杠杆')
+    expect(apValidateRanges({ leverage: { min: 1, max: 5, step: 1 }, maxLayers: { min: 2, max: 6, step: 1 }, layerStepPct: { min: 1, max: 3, step: 0.5 }, layerScale: { min: 1, max: 1.5, step: 0.5 } })).toBe('')
+    expect(apValidateRanges({ leverage: { min: 1, max: 5, step: 0.5 } })).toContain('步长')
+    expect(apValidateRanges({ leverage: { min: 126, max: 130, step: 1 } })).toContain('125')
+    expect(apValidateRanges({ leverage: { min: 9, max: 3, step: 1 } })).toContain('min')
+  })
+
+  it('apFourRanges 只取四维，apMergeRanges 保留预设止盈止损方向', () => {
+    const base = { leverage: { min: 1, max: 3, step: 1 }, maxLayers: { min: 2, max: 3, step: 1 }, layerStepPct: { min: 3, max: 8, step: 1 }, layerScale: { min: 1, max: 1.5, step: 0.5 }, takeProfitPct: { min: 2, max: 6, step: 1 }, stopLossPct: { min: 8, max: 20, step: 2 }, sides: ['long'] }
+    const custom = { leverage: { min: 1, max: 5, step: 1 }, maxLayers: { min: 2, max: 6, step: 1 }, layerStepPct: { min: 1, max: 3, step: 0.5 }, layerScale: { min: 1, max: 1.2, step: 0.1 } }
+    expect(Object.keys(apFourRanges(custom)).sort()).toEqual(['layerScale', 'layerStepPct', 'leverage', 'maxLayers'])
+    const merged = apMergeRanges(custom, base)
+    expect(merged.leverage).toEqual(custom.leverage)
+    expect(merged.takeProfitPct).toEqual(base.takeProfitPct)
+    expect(merged.sides).toEqual(['long'])
+    expect(apRangesCombos(merged)).toBe(5 * 5 * 5 * 3 * 5 * 7 * 1)
+  })
+
+  it('apRangePresetText 输出当前预设四维预置值', () => {
+    const preset = { leverage: { min: 3, max: 10, step: 1 }, maxLayers: { min: 2, max: 9, step: 1 }, layerStepPct: { min: 1, max: 5, step: 1 }, layerScale: { min: 1, max: 1.5, step: 0.5 } }
+    expect(apRangePresetText(preset)).toBe('杠杆 3 / 10 / 1 · 最大层数 2 / 9 / 1 · 层间距 1 / 5 / 1 · 金额倍率 1 / 1.5 / 0.5')
+    expect(apRangePresetText({ ...preset, leverage: { min: 1, max: null, step: 1 } })).toContain('杠杆 未设置')
+    expect(apRangePresetText(null)).toBe('')
+  })
+
+  it('apNormalizeConfig 保留 paramRanges，缺失回落 null', () => {
+    const saved = apNormalizeConfig({ ...config, paramRanges: { leverage: { min: 1, max: 5, step: 1 }, maxLayers: { min: 2, max: 6, step: 1 }, layerStepPct: { min: 1, max: 3, step: 0.5 }, layerScale: { min: 1, max: 1.2, step: 0.1 } } })
+    expect(saved.paramRanges?.leverage).toEqual({ min: 1, max: 5, step: 1 })
+    expect(apNormalizeConfig(config).paramRanges).toBeNull()
   })
 })
 

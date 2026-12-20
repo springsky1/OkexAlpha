@@ -1,0 +1,61 @@
+{
+ "generatedAt": "2026-12-05T02:27:44.801Z",
+ "out": {
+  "BTC-USDT": {
+   "details": 22959,
+   "covStartUtc": "2026-12-04T02:28:00.000Z",
+   "covEndUtc": "2026-12-05T02:18:00.000Z",
+   "covMin": 1430,
+   "totalNotionalUsd": 188172109,
+   "perMinMedianUsd": 57,
+   "perMinP90": 278904,
+   "perMinP95": 536715,
+   "perMinP99": 1616378,
+   "perMinMax": 11210210,
+   "perOrderMedian": 906,
+   "perOrderP90": 11016,
+   "perOrderMax": 6524331,
+   "longLiqShare": 0.734,
+   "corr_liq_absRet": 0.573,
+   "corr_liq_rv1h": 0.155,
+   "corr_logliq_rv1h": 0.273,
+   "activeMinutes": 730,
+   "totalMinutes": 1431,
+   "liq5Quantiles": [
+    0,
+    0,
+    0,
+    0,
+    413143
+   ]
+  },
+  "ETH-USDT": {
+   "details": 11475,
+   "covStartUtc": "2026-12-04T02:29:00.000Z",
+   "covEndUtc": "2026-12-05T02:19:00.000Z",
+   "covMin": 1430,
+   "totalNotionalUsd": 77390141,
+   "perMinMedianUsd": 0,
+   "perMinP90": 83152,
+   "perMinP95": 235515,
+   "perMinP99": 1041553,
+   "perMinMax": 3767786,
+   "perOrderMedian": 813,
+   "perOrderP90": 10265,
+   "perOrderMax": 2346045,
+   "longLiqShare": 0.729,
+   "corr_liq_absRet": 0.616,
+   "corr_liq_rv1h": 0.229,
+   "corr_logliq_rv1h": 0.299,
+   "activeMinutes": 576,
+   "totalMinutes": 1431,
+   "liq5Quantiles": [
+    0,
+    0,
+    0,
+    0,
+    116864
+   ]
+  }
+ }
+}

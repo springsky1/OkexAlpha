@@ -2,6 +2,8 @@
 /* 运行中的订单表：两类混排 + 顶部筛选；行可点选（选中项决定下方收益曲线画谁）。
    不复用 DataTable 是因为这张表需要「点击整行选中」，而 DataTable 只发勾选事件。 */
 import { computed } from 'vue'
+import MetricStrip from '../../components/MetricStrip.vue'
+
 import StateBlock from '../../components/StateBlock.vue'
 import {
   RUNNING_COLS,
@@ -13,6 +15,7 @@ import {
   runningKey,
   summarizeRunning,
   summaryNote,
+  type RunningIssue,
   type RunningItem
 } from './running'
 import { accMoney, accPct, accPnl } from '../account/acc'
@@ -20,6 +23,7 @@ import { accMoney, accPct, accPnl } from '../account/acc'
 const props = withDefaults(
   defineProps<{
     rows: RunningItem[]
+    issues: RunningIssue[]
     /* 当前筛选：all | perp | martingale（shadow 只在历史数据里出现，不进筛选） */
     filter: string
     /* 当前选中行的 key（空串表示没选中） */
@@ -31,9 +35,19 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'filter', value: string): void
   (e: 'select', row: RunningItem, index: number): void
+  (e: 'close'): void
 }>()
 
 const counts = computed<Record<string, number>>(() => kindCounts(props.rows))
+function countFor(kind: string): string | number {
+  if (props.issues.some(issue => issue.kind === kind)) return '不可用'
+  return counts.value[kind] ?? 0
+}
+const metrics = computed(() => [
+  { label: '已加载运行项', value: counts.value.all, hint: props.issues.length ? '部分来源异常' : '查看全部', action: 'all' },
+  { label: '永续持仓', value: countFor('perp'), hint: '查看持仓', action: 'perp' },
+  { label: '官方马丁机器人', value: countFor('martingale'), hint: '查看机器人', action: 'martingale' }
+])
 
 const visible = computed<RunningItem[]>(() => filterByKind(props.rows, props.filter))
 
@@ -58,6 +72,9 @@ function cell(col: { render?: (row: RunningItem) => string; key?: string }, row:
 </script>
 
 <template>
+  <section aria-label="运行项摘要">
+    <MetricStrip :items="metrics" @select="emit('filter', $event)" />
+  </section>
   <div class="running-filter" id="orders-running-filter">
     <button
       v-for="f in RUNNING_FILTERS"
@@ -69,7 +86,7 @@ function cell(col: { render?: (row: RunningItem) => string; key?: string }, row:
       @click="emit('filter', f.value)"
     >
       {{ f.label }}
-      <span class="muted">{{ counts[f.value] || 0 }}</span>
+      <span class="muted">{{ countFor(f.value) }}</span>
     </button>
   </div>
 
@@ -103,8 +120,10 @@ function cell(col: { render?: (row: RunningItem) => string; key?: string }, row:
     <span v-if="summaryNote(summary)" class="running-sum-note" id="orders-running-summary-note">{{ summaryNote(summary) }}</span>
   </div>
 
-  <StateBlock v-if="!visible.length" kind="empty" :text="rows.length ? '该分类下暂无运行中的订单' : RUNNING_EMPTY" />
-  <table v-else id="orders-running-table">
+  <StateBlock v-if="countFor(filter) === '不可用'" kind="error" text="当前分类数据暂不可用" />
+  <StateBlock v-else-if="!visible.length" kind="empty" :text="rows.length ? '该分类下暂无运行中的订单' : RUNNING_EMPTY" />
+  <div v-else class="table-wrap">
+  <table id="orders-running-table">
     <thead>
       <tr>
         <th v-for="(c, i) in RUNNING_COLS" :key="i" :class="c.num ? 'num' : ''">{{ c.title }}</th>
@@ -116,10 +135,24 @@ function cell(col: { render?: (row: RunningItem) => string; key?: string }, row:
         :key="keyOfTable(row, r)"
         :class="{ 'is-selected': isSelected(row, r) }"
         :data-key="keyOfTable(row, r)"
-        @click="emit('select', row, r)"
+        tabindex="0"
+        aria-controls="orders-equity"
+        :aria-selected="isSelected(row, r)"
+        @keydown.enter.self.prevent="emit('select', row, r)"
+        @keydown.space.self.prevent="emit('select', row, r)"
+        @keydown.esc="emit('close')"
+        @click="!($event.target as Element).closest('a') && emit('select', row, r)"
       >
         <td v-for="(c, i) in RUNNING_COLS" :key="i" :class="c.num ? 'num' : ''" v-html="cell(c as any, row)"></td>
       </tr>
     </tbody>
   </table>
+  </div>
 </template>
+
+<style scoped>
+.running-filter { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-block: var(--space-5); }
+.running-filter .is-active { color: var(--brand); border-color: currentColor; }
+tr:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.table-wrap { max-height: 440px; overflow: auto; }
+</style>

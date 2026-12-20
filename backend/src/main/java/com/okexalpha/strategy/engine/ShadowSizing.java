@@ -24,14 +24,70 @@ public final class ShadowSizing {
     }
 
     /**
-     * 官方合约马丁机器人（{@code contract_dca}）的首单保证金下限。
+     * 历史遗留常量：回测与 autopilot 的「每币首层保证金」预算口径（不是平台下限）。
      *
-     * <p>实测 initOrdAmt=1 直接被拒（sCode=1 且 sMsg 为空串，极易误判成参数结构错），=2 起才能建仓；
-     * 这与 minSz 无关，所以「平台允许的最低金额」在机器人口径下就是 2 USDT 保证金。回测、影子账本、
-     * 真实机器人必须共用这个下限：否则同一个币上真实机器人开 2U 保证金，而影子只开 1 张合约
-     * （APE-USDT-SWAP 那种 ctVal=0.1、价格 0.4 的币名义只有 0.04U），两边规模差几十倍。</p>
+     * <p>2026-12-05 实测推翻了这个值曾代表的「平台最小首单」结论：官方对 initOrdAmt 没有全局门槛，
+     * TRUMP-USDT-SWAP 用 0.04U 就能建仓。真实建仓的下限见 {@link #dcaInitMarginUsd}。
+     * 这里保留常量只是因为回测/预算推导需要「每币至少分到多少保证金」这个经济假设，
+     * 与 {@code contract_dca} 的下单校验无关。</p>
      */
     public static final double MIN_DCA_INIT_MARGIN_USD = 2d;
+
+    /**
+     * 官方合约马丁首单保证金相对「一张最小张数保证金」的倍数。
+     *
+     * <p>2026-12-05 用 {@code create-raw} 逐档二分实测（每笔真实建仓后立即 stop）：
+     * ASTS lev3 最小保证金 0.0922U，0.13 被拒 / 0.14 通过；BILL 0.1122U，0.12 拒 / 0.17 通；
+     * ARX 0.4987U，0.50 拒 / 0.75 通；TRUMP 0.0243U，0.04 通。全部落在
+     * {@code ceil2(1.5 × 最小保证金)} 上（1.5 是下限，向上取整到分才是实际门槛）。</p>
+     */
+    public static final double DCA_INIT_MARGIN_MULTIPLE = 1.5d;
+
+    /** 向上取整到 0.01，避免 0.1383 被四舍五入成 0.14 之外的值。 */
+    private static double ceil2(double value) {
+        return Math.ceil(value * 100d - 1e-9) / 100d;
+    }
+
+    /**
+     * 官方合约马丁的**真实**首单保证金下限。
+     *
+     * <p>公式：{@code ceil2(1.5 × minSz × 每张名义 / 杠杆)}。杠杆越高金额越低
+     * （同一 ASTS：lev3 需 0.14U、lev5 需 0.09U、lev10 需 0.05U），这也反过来证明
+     * 它不是固定门槛，而是由「最小张数 ÷ 杠杆」推出来的。</p>
+     *
+     * @param perContractUsd 一张合约的美元名义（线性 = ctVal × px）
+     * @param minSz          最小张数
+     * @param leverage       杠杆
+     * @return 首单保证金（USDT），入参不可用时返回 0（调用方跳过）
+     */
+    public static double dcaInitMarginUsd(double perContractUsd, double minSz, int leverage) {
+        if (!(perContractUsd > 0d) || !(minSz > 0d) || !Double.isFinite(perContractUsd)) {
+            return 0d;
+        }
+        double minMargin = perContractUsd * minSz / Math.max(1, leverage);
+        double floor = ceil2(DCA_INIT_MARGIN_MULTIPLE * minMargin);
+        return Math.max(0.01d, floor);
+    }
+
+    /**
+     * 官方合约马丁的**真实**加仓单保证金下限。
+     *
+     * <p>公式：{@code ceil2(首单 × (1 + 加仓层数 × 层距))}。加仓单必须覆盖到最后一层加仓的价格跨度，
+     * 否则官方直接拒（sCode=1 且 sMsg 为空串）。实测 ASTS 层距 3.17%、5 层：
+     * 0.14 × 1.1585 = 0.162 → 0.17 通过、0.16 被拒；层距改成 10% 时 0.21 通过、0.19 被拒。</p>
+     *
+     * @param initMarginUsd 首单保证金（USDT）
+     * @param maxSafetyOrds 最大加仓次数
+     * @param pxSteps       层距（价格百分比的小数，0.0317 = 3.17%）
+     * @return 加仓单保证金（USDT），入参不可用时返回 0
+     */
+    public static double dcaSafetyMarginUsd(double initMarginUsd, int maxSafetyOrds, double pxSteps) {
+        if (!(initMarginUsd > 0d) || !Double.isFinite(initMarginUsd)) {
+            return 0d;
+        }
+        double span = Math.max(0, maxSafetyOrds) * Math.max(0d, pxSteps);
+        return Math.max(0.01d, ceil2(initMarginUsd * (1d + span)));
+    }
 
     /** 反向（币本位）合约：{@code ctValCcy="USD"}，ctVal 本身就是美元名义。 */
     public static boolean isInverse(String ctValCcy) {

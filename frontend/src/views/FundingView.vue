@@ -2,12 +2,15 @@
 import { reactive, ref } from 'vue'
 import { apiGet } from '../api/client'
 import { EP } from '../api/endpoints'
-import { esc, fmtNum, fmtTime, isNil, toLocalInput } from '../lib/format'
+import { esc, fmtTime, isNil, toLocalInput } from '../lib/format'
+import { rateText, type Metric } from '../utils/series'
+import TrendChart from '../components/TrendChart.vue'
 import { useUiStore } from '../stores/ui'
 import DataTable, { type TableCol } from '../components/DataTable.vue'
 import StateBlock from '../components/StateBlock.vue'
 import InstPicker from '../components/InstPicker.vue'
 import { buildFundingParams, fundingSummary } from './funding/fundingQuery'
+import { bindFormQuery } from '../composables/useRouteQuery'
 
 const ui = useUiStore()
 
@@ -19,6 +22,13 @@ const form = reactive({
   limit: '500',
   order: 'desc'
 })
+bindFormQuery(form, {
+  instId: { key: 'instId', defaultValue: 'BTC-USDT-SWAP' },
+  start: { key: 'start' },
+  end: { key: 'end' },
+  limit: { key: 'limit', defaultValue: '500' },
+  order: { key: 'order', defaultValue: 'desc' }
+})
 
 /* ---------- 结果区状态：idle -> loading -> ok/empty/error ---------- */
 type Phase = 'idle' | 'loading' | 'ok' | 'empty' | 'error'
@@ -29,14 +39,19 @@ const fail = ref('')
 const error = ref('')
 const busy = ref(false)
 
-/* ---------- 列定义（与 legacy FUNDING_COLS 逐列一致） ---------- */
+const sampleLimit = ref(500)
+const metrics: Metric[] = [
+  { title: '资金费率', field: 'fundingRate' },
+  { title: '实际费率（已结算）', field: 'realizedRate', read: r => r.settled === true ? r.realizedRate : null }
+]
+
 const cols: TableCol[] = [
   { title: '资金费率时间', render: (r: any) => '<span class="mono">' + esc(fmtTime(r.fundingTimeMs)) + '</span>' },
   { title: 'instId', render: (r: any) => esc(isNil(r.instId) ? '-' : r.instId) },
-  { title: '资金费率', num: true, render: (r: any) => fmtNum(r.fundingRate) },
-  { title: '实际费率', num: true, render: (r: any) => fmtNum(r.realizedRate) },
-  { title: '溢价 premium', num: true, render: (r: any) => fmtNum(r.premium) },
-  { title: '利率 interestRate', num: true, render: (r: any) => fmtNum(r.interestRate) },
+  { title: '资金费率', num: true, render: (r: any) => rateText(r.fundingRate) },
+  { title: '实际费率', num: true, render: (r: any) => r.settled === false ? '未结算' : r.settled === true ? rateText(r.realizedRate) : '-' },
+  { title: '溢价 premium', num: true, render: (r: any) => rateText(r.premium) },
+  { title: '利率 interestRate', num: true, render: (r: any) => rateText(r.interestRate) },
   { title: '下次结算', render: (r: any) => '<span class="mono">' + esc(fmtTime(r.nextFundingTimeMs)) + '</span>' },
   { title: 'settled', num: true, render: (r: any) => esc(isNil(r.settled) ? '-' : r.settled ? '是' : '否') },
   { title: 'method', render: (r: any) => esc(isNil(r.method) ? '-' : r.method) },
@@ -77,6 +92,7 @@ async function submit() {
     const data = await apiGet<any[]>(EP.fundingRates, built.params)
     const list = Array.isArray(data) ? data : []
     rows.value = list
+    sampleLimit.value = Number(built.params.limit ?? 500)
     phase.value = list.length ? 'ok' : 'empty'
     summary.value = fundingSummary(list.length, String(form.instId || '').trim())
     ui.touchRefresh()
@@ -148,9 +164,11 @@ async function submit() {
     <div class="card">
       <div class="card-head"><h2>查询结果</h2><span class="muted">{{ summary }}</span></div>
       <StateBlock v-if="phase === 'loading'" kind="loading" text="查询中…" />
-      <StateBlock v-else-if="phase === 'error'" kind="error" :text="'查询失败：' + fail" />
+      <StateBlock v-else-if="phase === 'error'" kind="error" :text="'查询失败：' + fail" retry-text="重试" @retry="submit" />
       <StateBlock v-else-if="phase === 'idle'" kind="empty" text="尚未查询" />
       <template v-else>
+        <p v-if="rows.length >= sampleLimit" class="alert warn">已达 {{ sampleLimit }} 条上限，本次样本可能不完整。</p>
+        <TrendChart v-if="rows.length" :rows="rows" :metrics="metrics" time-field="fundingTimeMs" />
         <div class="table-wrap">
           <DataTable :cols="cols" :rows="rows" empty-text="暂无数据" />
         </div>

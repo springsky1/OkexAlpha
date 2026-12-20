@@ -142,6 +142,7 @@ export interface BtMetricsSample {
 
 /* 聚合行（ALL）是一层指标；COIN 行多包了一层 {"metrics":{...}} */
 export interface BtMetricsJson {
+  oosCoins?: number
   score?: number
   coinWinRatePct?: number
   coins?: number
@@ -259,6 +260,26 @@ export function btVerdictBadge(verdict: unknown): string {
 }
 
 /* 百分比单元格：正绿负红 */
+export function btRunStatus(status: string): string {
+  const labels: Record<string, string> = { PENDING: '等待中', RUNNING: '运行中', DONE: '已完成', FAILED: '失败', CANCELLED: '已取消' }
+  return labels[status] || status
+}
+
+export function btRate(value?: number): string {
+  return value != null && Number.isFinite(value) ? value.toFixed(2) + '%' : '缺数据'
+}
+
+export function btWinRate(row: BtResult): string {
+  return row.tradeCount === 0 ? '无交易' : btRate(row.winRate)
+}
+
+export function btOosRate(row: BtResult): string {
+  const metrics = btMetrics(row)
+  // oosCoins 为零时，接口仍会返回 0% 占位。旧快照可能只有独立收益字段。
+  const value = metrics?.outOfSample?.returnPct ?? row.oosNetPnlPct
+  return metrics?.oosCoins === 0 || value == null ? '无独立样本外' : btRate(value)
+}
+
 export function btPctCell(v: unknown): string {
   if (isNil(v)) return '-'
   const n = Number(v)

@@ -82,22 +82,36 @@ public final class MartingaleBacktester {
      *
      * <ul>
      *   <li>RECURSIVE（本地策略默认，docs/MARTINGALE-STRATEGY-SPEC.md §2.1）：上一层成交价 × (1 ∓ step)。</li>
-     *   <li>BOT_LADDER（OKX 合约马丁机器人 contract_dca，pxStepsMult=1）：首层入场价 × (1 ∓ 新层序号 × step)。
-     *       与 {@code ShadowEngine#manage} 的 {@code params.layerStepPct() * (layers + 1)} 同式
-     *       （已成交层数 + 1 = 新层序号），因此回测的层位与影子单、真实机器人挂单价位一致。</li>
+      *   <li>BOT_LADDER（OKX 合约马丁机器人 contract_dca，pxStepsMult=1）：首层入场价 × (1 ∓ 安全单序号 × step)。
+      *       首仓成交后 {@code layers=1}，第一张安全单使用 1 × step，因此回测的层位与影子单、真实机器人挂单价位一致。</li>
      * </ul>
      *
      * @param layers 已成交层数（首层成交后为 1）
      */
     public static double layerTriggerPrice(StrategyParams params, boolean isLong, LayerStepMode mode,
             double firstEntryPx, double lastLayerPx, int layers) {
+        return layerTriggerPrice(params, isLong, mode, firstEntryPx, lastLayerPx, layers, 1d);
+    }
+
+    /** 下一层触发价，支持 OKX {@code pxStepsMult} 的等比层距累计。 */
+    public static double layerTriggerPrice(StrategyParams params, boolean isLong, LayerStepMode mode,
+            double firstEntryPx, double lastLayerPx, int layers, double pxStepsMult) {
         double step = params.layerStepPct() / 100d;
         if (mode == LayerStepMode.BOT_LADDER) {
             double base = firstEntryPx > 0d ? firstEntryPx : lastLayerPx;
-            double distance = step * (layers + 1);
+            double multiplier = pxStepsMult > 0d && Double.isFinite(pxStepsMult) ? pxStepsMult : 1d;
+            // layers 是已成交层数，首层成交后为 1；下一张安全单的距离只包含第 1 个 step。
+            // 这与 OKX pxSteps / pxStepsMult 和 StressEngine.layers 的 1-based safety index 一致。
+            double distance = step * geometricSum(multiplier, layers);
             return isLong ? base * (1d - distance) : base * (1d + distance);
         }
         return isLong ? lastLayerPx * (1d - step) : lastLayerPx * (1d + step);
+    }
+
+    private static double geometricSum(double multiplier, int terms) {
+        if (terms <= 0) return 0d;
+        if (Math.abs(multiplier - 1d) < 1e-12) return terms;
+        return (Math.pow(multiplier, terms) - 1d) / (multiplier - 1d);
     }
 
     /** 止损触发价：亏掉「已用保证金 × stopLossPct%」时的价格。 */
@@ -379,13 +393,13 @@ public final class MartingaleBacktester {
          *
          * <ul>
          *   <li>RECURSIVE（本地策略默认，docs/MARTINGALE-STRATEGY-SPEC.md §2.1）：上一层成交价 × (1 ∓ step)。</li>
-         *   <li>BOT_LADDER（OKX 合约马丁机器人 contract_dca，pxStepsMult=1）：首层入场价 × (1 ∓ 新层序号 × step)，
-         *       与 {@code ShadowEngine#manage} 的 {@code params.layerStepPct() * (layers + 1)} 同式
-         *       （已成交层数 + 1 = 新层序号），回测层位与影子、真实机器人挂单价位一致。</li>
+          *   <li>BOT_LADDER（OKX 合约马丁机器人 contract_dca，pxStepsMult=1）：首层入场价 × (1 ∓ 安全单序号 × step)，
+          *       首仓成交后 {@code layers=1}，第一张安全单使用 1 × step，回测层位与影子、真实机器人挂单价位一致。</li>
          * </ul>
          */
         private double triggerPx() {
-            return layerTriggerPrice(p, isLong, cfg.layerStepMode(), firstEntryPx, lastLayerPx, layers);
+            return layerTriggerPrice(p, isLong, cfg.layerStepMode(), firstEntryPx, lastLayerPx, layers,
+                    cfg.pxStepsMult());
         }
 
         /** 币数量 → 张数（档位表按张数查 MMR）；反向合约的张数 = 币数量 × 价格 ÷ ctVal。 */

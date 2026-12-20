@@ -6,21 +6,23 @@
    订单中心六个 tab：前 4 个读本地镜像库（okx_exchange_order / position / fill），
    进入镜像 tab 首次自动同步一轮，「刷新」再同步一次；借币与资金账单直连既有接口。
    4 个镜像 tab 支持勾选多行，汇总笔数 / 盈亏 / 手续费 / 资金费 / 净收益 / 胜率。 */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useSectionRead } from '../composables/useSectionRead'
 import { apiGet, apiPost } from '../api/client'
 import { EP } from '../api/endpoints'
 import { fmtTime } from '../lib/format'
 import DataTable from '../components/DataTable.vue'
 import StateBlock from '../components/StateBlock.vue'
 import { useUiStore } from '../stores/ui'
+import { useQueryString } from '../composables/useRouteQuery'
 import {
   ACC_NA,
   ORDER_EX_COLS,
-  accInt,
-  accPnl,
+
+
   accIssueText,
   accNoticeText,
-  type KvPair,
+
   type Row
 } from './account/acc'
 import {
@@ -35,10 +37,10 @@ import {
   ocErrorText,
   ocMetaText,
   ocRowKey,
-  ocSelectionPairs,
-  ocSelectionSummary,
+
   type OcTabName
 } from './order-center/oc'
+import { formatAmount, selectionGroups } from './orders/selection'
 import RunningTable from './orders/RunningTable.vue'
 import RunningEquityChart from './orders/RunningEquityChart.vue'
 import {
@@ -98,20 +100,27 @@ interface TabState {
   loaded: boolean
   loading: boolean
   rows: Row[]
-  issue: string
+  notice: string
+  updated: number
   wrapError: string
   meta: string
 }
 
 function blank(meta: string): TabState {
-  return { requested: false, loaded: false, loading: false, rows: [], issue: '', wrapError: '', meta: meta }
+  return { requested: false, loaded: false, loading: false, rows: [], notice: '', updated: 0, wrapError: '', meta: meta }
 }
 
 const ui = useUiStore()
 
-const active = ref<OrdersTabName>('running')
-const updated = ref(ACC_NA)
-const topText = ref('')
+const active = useQueryString<OrdersTabName>('tab', 'running', ORDERS_TABS.map(t => t.name))
+const mirrorRead = useSectionRead<MirrorPayload>()
+let tabVersion = 0
+const updated = computed(() => {
+  const stamp = active.value === 'running' ? runningUpdated.value : tabs[active.value].updated
+  return stamp ? '刷新于 ' + fmtTime(stamp) : ACC_NA
+})
+const topText = computed(() => active.value === 'running' ? runningNotice.value : tabs[active.value].notice)
+const refreshing = computed(() => active.value === 'running' ? runningLoading.value : syncing.value || tabs[active.value].loading)
 const syncing = ref(false)
 
 const tabs = reactive<Record<OcTabName, TabState>>({
@@ -142,40 +151,30 @@ const selectedRows = computed<Row[]>(() => {
   return tabs[name].rows.filter((row) => keys.indexOf(ocRowKey(name, row)) >= 0)
 })
 
-const selectionSummary = computed(() => {
-  const name = active.value === 'running' ? 'pending' : active.value
-  return ocSelectionSummary(name, selectedRows.value)
-})
-const selectionPairs = computed<KvPair[]>(() => ocSelectionPairs(selectionSummary.value))
-
-/* 按日柱：高度按当日净收益绝对值归一，负值用红色 */
-const dayBars = computed(() => {
-  const days = selectionSummary.value.days
-  let max = 0
-  for (let i = 0; i < days.length; i++) max = Math.max(max, Math.abs(days[i].netPnl))
-  return days.map((d) => ({
-    day: d.day,
-    netPnl: d.netPnl,
-    neg: d.netPnl < 0,
-    height: (max > 0 ? Math.max(4, Math.round((Math.abs(d.netPnl) / max) * 56)) : 4) + 'px'
-  }))
-})
+const selection = computed(() => selectionGroups(
+  active.value === 'running' ? 'pending' : active.value, selectedRows.value
+))
 
 /* ---------------- 运行中的订单 ---------------- */
 
 const runningItems = ref<RunningItem[]>([])
 const runningIssues = ref<RunningIssue[]>([])
-const runningLoading = ref(false)
-const runningRequested = ref(false)
+// running 聚合会并发访问交易所持仓与马丁列表，上游单次读取超时为 20s；给足 30s 余量。
+const runningRead = useSectionRead<RunningPayload>(30_000)
+const runningLoading = runningRead.loading
+
 const runningLoaded = ref(false)
 const runningError = ref('')
 const runningMeta = ref('加载中…')
 const runningFilter = ref('all')
 
 const focus = ref<RunningFocus | null>(null)
-const equityPoints = ref<RunningEquityPoint[]>([])
-const equityLoading = ref(false)
-const equityError = ref('')
+const curve = useSectionRead<RunningEquityPoint[]>()
+const equityPoints = computed(() => curve.data.value ?? [])
+const equityLoading = curve.loading
+const equityError = computed(() => curve.error.value ? '收益曲线加载失败：' + curve.error.value : '')
+const runningUpdated = ref(0)
+const runningNotice = ref('')
 
 /* 三个「立即同步」按钮各自的在途状态：互不阻塞，各自禁用自己 */
 const syncingRunning = ref(false)
@@ -190,94 +189,74 @@ function issueText(issue: RunningIssue): string {
   return kind ? kind + '：' + msg : msg
 }
 
-/* 选中行还在不在：重新加载后行可能消失，此时清掉曲线避免画别人的数据 */
-/* 返回选中的运行项是否还在新列表里（调用方据此决定要不要再读曲线） */
-function keepFocusIfAlive(items: RunningItem[]): boolean {
-  const k = focusKey.value
-  if (!k) return false
-  let alive = false
-  for (let i = 0; i < items.length; i++) {
-    const rowKey = items[i] && items[i].key !== undefined && items[i].key !== null ? String(items[i].key) : ''
-    if (rowKey === k) {
-      alive = true
-      break
-    }
-  }
-  if (!alive) {
-    focus.value = null
-    equityPoints.value = []
-    equityError.value = ''
-  }
-  return alive
+function clearFocus(): void {
+  focus.value = null
+  curve.clear()
 }
 
 async function loadEquity(): Promise<void> {
   const f = focus.value
   if (!f) return
-  equityLoading.value = true
-  equityError.value = ''
-  try {
+  await curve.load(JSON.stringify([f.kind, f.key]), async signal => {
     const data = await apiGet<RunningEquityPayload>(EP.accountRunningEquity, {
-      kind: f.kind,
-      key: f.key,
-      limit: EQUITY_LIMIT
-    })
-    equityPoints.value = data && Array.isArray(data.points) ? data.points : []
-    if (data && data.notice) equityError.value = String(data.notice)
-  } catch (err) {
-    equityPoints.value = []
-    equityError.value = '收益曲线加载失败：' + errMsg(err)
-  } finally {
-    equityLoading.value = false
-  }
+      kind: f.kind, key: f.key, limit: EQUITY_LIMIT
+    }, signal)
+    const issue = accIssueText(data) || accNoticeText(data)
+    if (issue) throw new Error(issue)
+    if ((data.kind && data.kind !== f.kind) || (data.key && data.key !== f.key)) {
+      throw new Error('曲线与所选运行项不匹配')
+    }
+    return data.points ?? []
+  })
 }
 
-/* 列表落账：GET /running 与 POST /running/sync 的返回是同一个 data，共用这一段 */
 function applyRunning(data: RunningPayload): void {
   runningLoaded.value = true
   runningError.value = ''
-  runningItems.value = data && Array.isArray(data.items) ? data.items : []
-  runningIssues.value = data && Array.isArray(data.issues) ? data.issues : []
-  runningMeta.value = runningMetaText(runningItems.value.length, data && data.total)
-  if (!runningIssues.value.length && data && data.notice) topText.value = String(data.notice)
-  keepFocusIfAlive(runningItems.value)
-  updated.value = '刷新于 ' + fmtTime(Date.now())
+  runningItems.value = (data.items ?? []).filter(row => row.kind !== 'shadow')
+  runningIssues.value = data.issues ?? []
+  runningMeta.value = runningMetaText(runningItems.value.length, data.total)
+  runningNotice.value = accNoticeText(data)
+  runningUpdated.value = Date.now()
+  const current = focus.value
+  if (!current) return
+  const i = runningItems.value.findIndex(row => row.kind === current.kind && String(row.key) === current.key)
+  if (i === -1) clearFocus()
+  else focus.value = focusOf(runningItems.value[i], i)
 }
 
-async function loadRunning(force: boolean): Promise<boolean> {
-  if (runningLoading.value) return false
-  if (!force && runningLoaded.value) return false
-  runningLoading.value = true
-  runningRequested.value = true
+// 列表读取和两个独立采样按钮都会返回快照，只应用最后一次发起的操作。
+let snapshot = 0
+async function loadRunning(force: boolean): Promise<void> {
+  if (runningLoading.value || (!force && runningLoaded.value)) return
+  const ticket = ++snapshot
+
   if (!runningLoaded.value) runningMeta.value = '加载中…'
-  try {
-    const data = await apiGet<RunningPayload>(EP.accountRunning, { kind: 'all', limit: RUNNING_LIMIT })
-    applyRunning(data)
-  } catch (err) {
-    runningError.value = runningErrorText(err)
-    runningMeta.value = '加载失败'
-    topText.value = ''
-    return false
-  } finally {
-    runningLoading.value = false
+  const ok = await runningRead.load('all', async signal => {
+    const data = await apiGet<RunningPayload>(EP.accountRunning, { kind: 'all', limit: RUNNING_LIMIT }, signal)
+    const issue = accIssueText(data)
+    if (issue && !data.issues?.length) throw new Error(issue)
+    return data
+  })
+  if (ticket !== snapshot) return
+  if (!ok || !runningRead.data.value) {
+    runningError.value = runningErrorText(new Error(runningRead.error.value))
+    if (!runningLoaded.value) runningMeta.value = '加载失败'
+    return
   }
-  if (focus.value && !equityError.value) await loadEquity()
-  return true
+  applyRunning(runningRead.data.value)
+  if (focus.value) await loadEquity()
 }
 
 function onFilter(value: string): void {
   runningFilter.value = value
+  if (value !== 'all' && focus.value?.kind !== value) clearFocus()
 }
 
 function onSelect(row: RunningItem, index: number): void {
   const next = focusOf(row, index)
-  if (focus.value && focus.value.key === next.key) {
-    focus.value = next
-    return
-  }
+  if (focus.value?.kind === next.kind && focus.value.key === next.key && !equityError.value) return
   focus.value = next
-  equityPoints.value = []
-  equityError.value = ''
   void loadEquity()
 }
 
@@ -318,78 +297,54 @@ function clearSelection(): void {
 }
 
 /* 每个 tab 一个 loader：镜像 tab 走本地库，借币与资金账单走原接口 */
-function loadOf(name: OcTabName): Promise<MirrorPayload> {
+function loadOf(name: OcTabName, signal: AbortSignal): Promise<MirrorPayload> {
+  const page = { instType: 'SWAP', limit: OC_LIMIT, offset: 0 }
   switch (name) {
     case 'pending':
-      return apiGet<MirrorPayload>(EP.accountExchangeOrders, {
-        state: 'pending',
-        instType: 'SWAP',
-        limit: OC_LIMIT,
-        offset: 0
-      })
-    case 'history':
-      return apiGet<MirrorPayload>(EP.accountExchangeOrders, {
-        state: 'history',
-        instType: 'SWAP',
-        limit: OC_LIMIT,
-        offset: 0
-      })
-    case 'positions':
-      return apiGet<MirrorPayload>(EP.accountExchangePositions, { instType: 'SWAP', limit: OC_LIMIT, offset: 0 })
-    case 'fills':
-      return apiGet<MirrorPayload>(EP.accountExchangeFills, { instType: 'SWAP', limit: OC_LIMIT, offset: 0 })
-    case 'borrow':
-      return apiGet<MirrorPayload>(EP.accountBorrowRepay, { limit: OC_LIMIT })
-    case 'bills':
-      return apiGet<MirrorPayload>(EP.accountBills, { limit: OC_LIMIT })
-    default:
-      return Promise.resolve({ items: [] })
+    case 'history': return apiGet(EP.accountExchangeOrders, { state: name, ...page }, signal)
+    case 'positions': return apiGet(EP.accountExchangePositions, page, signal)
+    case 'fills': return apiGet(EP.accountExchangeFills, page, signal)
+    case 'borrow': return apiGet(EP.accountBorrowRepay, { limit: OC_LIMIT }, signal)
+    case 'bills': return apiGet(EP.accountBills, { limit: OC_LIMIT }, signal)
   }
 }
 
 async function loadTab(name: OcTabName, force: boolean): Promise<void> {
   const s = tabs[name]
-  if (s.loading) return
-  if (!force && s.loaded) return
+  if (active.value !== name || s.loading || (!force && s.loaded)) return
+  const version = tabVersion
   s.loading = true
   s.requested = true
   if (!s.loaded) s.meta = '加载中…'
-  let data: MirrorPayload
-  try {
-    data = await loadOf(name)
-  } catch (err) {
-    const msg = ocErrorText(name, err)
-    s.loading = false
-    s.wrapError = msg
-    s.meta = '加载失败'
-    topText.value = msg
+  const ok = await mirrorRead.load(name, async signal => {
+    const data = await loadOf(name, signal)
+    const issue = accIssueText(data)
+    if (issue) throw new Error(issue)
+    return data
+  })
+  if (tabVersion !== version || disposed) return
+  s.loading = false
+  const data = mirrorRead.data.value
+  if (!ok || !data) {
+    s.wrapError = ocErrorText(name, new Error(mirrorRead.error.value))
+    s.notice = s.wrapError
+    if (!s.loaded) s.meta = '加载失败'
     return
   }
-  s.loading = false
   s.loaded = true
   s.wrapError = ''
-  topText.value = ''
-  s.issue = accIssueText(data)
-  s.rows = data && Array.isArray(data.items) ? data.items : []
-  /* 重新加载后行可能已变：只保留仍然存在的勾选，避免汇总里出现「看不见的行」 */
-  const aliveKeys: Record<string, boolean> = {}
-  for (let i = 0; i < s.rows.length; i++) aliveKeys[ocRowKey(name, s.rows[i])] = true
-  const kept: string[] = []
-  for (let i = 0; i < selected[name].length; i++) {
-    const k = selected[name][i]
-    if (aliveKeys[k]) kept.push(k)
-  }
-  selected[name] = kept
-  /* 凭证没配时后端只给 notice，这里也要让用户看到原因（否则只剩空态文案） */
-  if (!s.issue) topText.value = accNoticeText(data)
-  s.meta = ocMetaText(name, s.rows.length, data && data.total, data && data.lastSyncedAt)
-  updated.value = '刷新于 ' + fmtTime(Date.now())
+  s.rows = Array.isArray(data.items) ? data.items : []
+  const keys = new Set(s.rows.map(row => ocRowKey(name, row)))
+  selected[name] = selected[name].filter(key => keys.has(key))
+  s.notice = accNoticeText(data)
+  s.meta = ocMetaText(name, s.rows.length, data.total, data.lastSyncedAt)
+  s.updated = mirrorRead.updated.value
 }
 
 /* ---------------- 交易所同步 ---------------- */
 
 /* 一次页面访问只自动同步一轮：切进第一个镜像 tab 时同步，之后切 tab 不重复打交易所 */
-let syncedOnce = false
+
 
 function syncCounts(res: MirrorPayload): string {
   const fetched = res && res.fetched && typeof res.fetched === 'object' ? (res.fetched as Record<string, unknown>) : null
@@ -458,82 +413,77 @@ async function postRunningSync(): Promise<RunningSyncPayload | null> {
   }
 }
 
-/* 运行中列表卡：补采样点 + 重取列表（选中项还在的话顺带刷新曲线） */
-async function forceSyncRunning(): Promise<void> {
-  if (syncingRunning.value) return
-  syncingRunning.value = true
-  runningRequested.value = true
+async function syncSnapshot(source: 'running' | 'curve'): Promise<void> {
+  const busy = source === 'running' ? syncingRunning : syncingCurve
+  if (busy.value || (source === 'curve' && !focus.value)) return
+  const ticket = ++snapshot
+  const target = focus.value
+  busy.value = true
   try {
     const res = await postRunningSync()
-    if (!res) return
+    if (!res || ticket !== snapshot) return
     applyRunning(res)
     notifySampled(res)
-    if (focus.value) await loadEquity()
-  } finally {
-    syncingRunning.value = false
-  }
-}
-
-/* 收益曲线卡：同样补一个采样点，然后重读当前选中项的曲线 */
-async function forceSyncCurve(): Promise<void> {
-  if (syncingCurve.value) return
-  syncingCurve.value = true
-  try {
-    const res = await postRunningSync()
-    if (!res) return
-    applyRunning(res)
-    notifySampled(res)
-    if (!focus.value) return
-    if (!keepFocusIfAlive(runningItems.value)) {
+    if (target && !focus.value) {
       ui.toast('选中的运行项已不在列表里，曲线已清空', 'err')
-      return
+    } else if (focus.value && focus.value.key === target?.key && focus.value.kind === target.kind) {
+      await loadEquity()
     }
-    await loadEquity()
   } finally {
-    syncingCurve.value = false
+    busy.value = false
   }
 }
 
 /* 勾选汇总卡：先把本地镜像从交易所同步一遍（资金费/手续费都从这里来），再重读当前 tab */
 async function forceSyncSelection(): Promise<void> {
-  if (syncingSelection.value) return
+  if (syncingSelection.value || syncing.value) return
   const name = active.value
   if (name === 'running') return
   syncingSelection.value = true
   try {
     const ok = await syncMirror(true)
-    if (!ok) return
+    if (!ok || disposed) return
     await loadTab(name, true)
   } finally {
     syncingSelection.value = false
   }
 }
 
+let firstSync: Promise<boolean> | undefined
 async function enterMirror(name: OcTabName): Promise<void> {
-  if (!syncedOnce) {
-    syncedOnce = true
-    await syncMirror(false)
+  if (isMirrorTab(name)) {
+    firstSync ??= syncMirror(false)
+    await firstSync
   }
-  await loadTab(name, false)
+  if (!disposed && active.value === name) await loadTab(name, false)
 }
 
 function switchTab(name: OrdersTabName): void {
-  active.value = name
-  if (name === 'running') {
-    void loadRunning(false)
-    return
+  const old = active.value
+  if (old === name) return
+  tabVersion++
+  if (old !== 'running') {
+    tabs[old].loading = false
+    mirrorRead.clear()
   }
-  void enterMirror(name)
+  active.value = name
+  if (name === 'running') void loadRunning(false)
+  else void enterMirror(name)
 }
 
 async function refreshNow(): Promise<void> {
-  if (active.value === 'running') {
-    await loadRunning(true)
-    return
-  }
-  await syncMirror(true)
-  await loadTab(active.value, true)
+  if (refreshing.value) return
+  const name = active.value
+  if (name === 'running') return loadRunning(true)
+  if (isMirrorTab(name)) await syncMirror(true)
+  if (!disposed && active.value === name) await loadTab(name, true)
 }
+
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+  snapshot++
+})
 
 /* 首屏只加载运行中的订单；镜像 tab 等用户切过去再同步 + 读库 */
 onMounted(() => {
@@ -547,14 +497,13 @@ onMounted(() => {
       <div>
         <h1>我的订单</h1>
         <p class="muted">
-           运行中的订单（永续合约 / 永续合约马丁，含收益曲线）+ 订单中心六个 tab：
-          委托 / 仓位 / 成交来自交易所并落成本地镜像库，勾选多行可汇总营收；进入镜像 tab 首次自动同步一次。
+          查看永续持仓和官方马丁的收益。首次打开订单中心的委托、仓位或成交标签时，自动同步交易所镜像。
         </p>
       </div>
       <div class="page-actions">
         <span class="hint" id="orders-updated">{{ updated }}</span>
-        <button class="btn btn-sm" type="button" id="orders-refresh" :disabled="syncing" @click="refreshNow">
-          {{ syncing ? '同步中…' : '刷新' }}
+        <button class="btn btn-sm" type="button" id="orders-refresh" :disabled="refreshing" @click="refreshNow">
+          {{ refreshing ? '刷新中…' : active !== 'running' && isMirrorTab(active) ? '同步并刷新' : '刷新' }}
         </button>
       </div>
     </div>
@@ -592,28 +541,31 @@ onMounted(() => {
             type="button"
             id="orders-running-sync"
             :disabled="syncingRunning"
-            @click="forceSyncRunning"
+            @click="syncSnapshot('running')"
           >
             {{ syncingRunning ? '同步中…' : '立即同步' }}
           </button>
         </span>
       </div>
       <p class="hint">
-        两类运行项按「占用本金 / 权益 / 已实现 / 未实现 / 总盈亏 / 收益率」统一口径展示；本地影子策略不下真单，只记账在「影子交易」页。点选一行看下方收益曲线。
-        <span class="mono">GET /api/v1/account/running?kind=all&amp;limit=100</span>
+        最多加载 {{ RUNNING_LIMIT }} 项，金额以 USD 计。点击运行项查看收益曲线，点击健康度查看体检详情。
       </p>
       <div v-for="(issue, i) in runningIssues" :key="i" class="alert danger">{{ issueText(issue) }}</div>
-      <div class="table-wrap" id="orders-running-wrap">
-        <StateBlock v-if="runningError" kind="error" :text="runningError" />
-        <StateBlock v-else-if="!runningRequested" kind="empty" text="尚未加载" />
-        <StateBlock v-else-if="runningLoading && !runningLoaded" kind="loading" text="加载中…" />
+      <div id="orders-running-wrap">
+        <div v-if="runningError" class="alert danger" role="alert">
+          {{ runningError }}{{ runningLoaded ? '，显示上次成功结果' : '' }}
+          <button type="button" class="btn btn-xs" :disabled="runningLoading" @click="loadRunning(true)">重试</button>
+        </div>
+        <StateBlock v-if="!runningLoaded && !runningError" kind="loading" text="加载中…" />
         <RunningTable
-          v-else
+          v-if="runningLoaded"
           :rows="runningItems"
+          :issues="runningIssues"
           :filter="runningFilter"
           :selected-key="focusKey"
           @filter="onFilter"
           @select="onSelect"
+          @close="clearFocus"
         />
       </div>
       <RunningEquityChart
@@ -622,7 +574,10 @@ onMounted(() => {
         :loading="equityLoading"
         :error="equityError"
         :syncing="syncingCurve"
-        @sync="forceSyncCurve"
+        :updated="curve.updated.value"
+        @sync="syncSnapshot('curve')"
+        @retry="loadEquity"
+        @close="clearFocus"
       />
     </div>
 
@@ -638,13 +593,16 @@ onMounted(() => {
         <h2>{{ t.title }}</h2>
         <span class="muted" :id="'orders-' + t.name + '-meta'">{{ st(t.name).meta }}</span>
       </div>
-      <p class="hint">{{ t.desc }} <span class="mono">{{ t.hint }}</span></p>
+      <p class="hint">本页最多 {{ OC_LIMIT }} 条{{ isMirrorTab(t.name) ? ' · 勾选后按币种汇总' : '' }}</p>
+      <details class="hint"><summary>数据说明</summary>{{ t.desc }}</details>
 
       <div class="table-wrap" :id="'orders-' + t.name + '-wrap'">
-        <StateBlock v-if="st(t.name).wrapError" kind="error" :text="st(t.name).wrapError" />
-        <StateBlock v-else-if="!st(t.name).requested" kind="empty" text="尚未加载" />
+        <div v-if="st(t.name).wrapError" class="alert danger" role="alert">
+          {{ st(t.name).wrapError }}{{ st(t.name).loaded ? '，显示上次成功结果' : '' }}
+          <button type="button" class="btn btn-xs" :disabled="st(t.name).loading" @click="loadTab(t.name, true)">重试</button>
+        </div>
+        <StateBlock v-if="!st(t.name).requested" kind="empty" text="尚未加载" />
         <StateBlock v-else-if="st(t.name).loading && !st(t.name).loaded" kind="loading" text="加载中…" />
-        <div v-else-if="st(t.name).issue" class="alert danger">{{ st(t.name).issue }}</div>
 
         <DataTable
           v-else
@@ -668,7 +626,7 @@ onMounted(() => {
             class="btn btn-xs"
             type="button"
             id="oc-selection-sync"
-            :disabled="syncingSelection"
+            :disabled="syncingSelection || syncing"
             @click="forceSyncSelection"
           >
             {{ syncingSelection ? '同步中…' : '立即同步' }}
@@ -676,41 +634,67 @@ onMounted(() => {
           <button class="btn btn-xs" type="button" id="oc-selection-clear" @click="clearSelection">清空勾选</button>
         </span>
       </div>
-      <div class="oc-selection-grid">
-        <div class="kv-grid" id="oc-selection-kv">
-          <div v-for="p in selectionPairs" :key="p.key" class="kv">
-            <span class="kv-key">{{ p.key }}</span>
-            <span class="kv-val" v-html="p.html"></span>
+      <p class="hint">本页按合约结算币种分组。净收益为盈亏加带符号的费用，胜率只统计盈亏非零的完整记录。</p>
+      <div v-if="selection.excluded.length" class="alert danger">
+        {{ selection.excluded.length }} 笔净收益暂不可算，未计入以下汇总
+        <div v-for="(reason, i) in selection.excluded" :key="i">{{ reason }}</div>
+      </div>
+      <section v-for="group in selection.summaries" :key="group.unit" class="selection-group">
+        <h3>{{ group.unit }} · {{ group.count }} 笔</h3>
+        <div class="kv-grid">
+          <div class="kv">盈亏 <span :class="group.realizedPnl > 0 ? 'val-pos' : group.realizedPnl < 0 ? 'val-neg' : ''">{{ formatAmount(group.realizedPnl) }}</span></div>
+          <div class="kv">手续费 <span :class="group.fee > 0 ? 'val-pos' : group.fee < 0 ? 'val-neg' : ''">{{ formatAmount(group.fee) }}</span></div>
+          <div v-if="active === 'positions'" class="kv">资金费 <span :class="group.fundingFee > 0 ? 'val-pos' : group.fundingFee < 0 ? 'val-neg' : ''">{{ formatAmount(group.fundingFee) }}</span></div>
+          <div class="kv">净收益 <strong :class="group.netPnl > 0 ? 'val-pos' : group.netPnl < 0 ? 'val-neg' : ''">{{ formatAmount(group.netPnl) }}</strong></div>
+          <div class="kv">胜率
+            <span v-if="group.winRate === null">无非零盈亏</span>
+            <span v-else>{{ (group.winRate * 100).toFixed(2) }}%（{{ group.wins }} 胜 / {{ group.wins + group.losses }} 笔）</span>
           </div>
         </div>
-        <div>
-          <div class="oc-selection-sub">按合约分组（{{ selectionSummary.byInst.length }}）</div>
-          <table id="oc-selection-inst">
-            <thead>
-              <tr>
-                <th>合约 instId</th>
-                <th class="num">笔数</th>
-                <th class="num">净收益</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in selectionSummary.byInst" :key="row.instId">
-                <td><span class="mono">{{ row.instId }}</span></td>
-                <td class="num">{{ accInt(row.count) }}</td>
-                <td class="num" v-html="accPnl(row.netPnl)"></td>
-              </tr>
-            </tbody>
-          </table>
-          <div class="oc-selection-sub">按日净收益（{{ dayBars.length }}）</div>
-          <div class="oc-days" id="oc-selection-days">
-            <div v-for="bar in dayBars" :key="bar.day" class="oc-day">
-              <span class="oc-day-bar" :class="{ 'val-neg': bar.neg }" :style="{ height: bar.height }"></span>
-              <span class="mono">{{ bar.day.slice(5) }}</span>
-              <span v-html="accPnl(bar.netPnl)"></span>
+        <details>
+          <summary>按合约和日期查看净收益</summary>
+          <div class="oc-selection-grid">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>合约</th><th>笔数</th><th>净收益</th></tr></thead>
+                <tbody>
+                  <tr v-for="row in group.byInst" :key="row.instId">
+                    <td>{{ row.instId }}</td><td>{{ row.count }}</td><td :class="row.netPnl > 0 ? 'val-pos' : row.netPnl < 0 ? 'val-neg' : ''">{{ formatAmount(row.netPnl) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div>
+              <div class="oc-selection-sub">按日净收益（UTC，仅含日期有效的记录）</div>
+              <div v-if="group.bars.length" class="oc-days">
+                <div v-for="bar in group.bars" :key="bar.day" class="oc-day">
+                  <span class="oc-day-bar" :class="{ 'val-neg': bar.netPnl < 0 }" :style="{ height: bar.height }"></span>
+                  <span class="mono">{{ bar.day }}</span>
+                  <span :class="bar.netPnl > 0 ? 'val-pos' : bar.netPnl < 0 ? 'val-neg' : ''">{{ formatAmount(bar.netPnl) }}</span>
+                </div>
+              </div>
+              <p v-else class="hint">缺少有效日期</p>
             </div>
           </div>
-        </div>
-      </div>
+        </details>
+      </section>
     </div>
   </section>
 </template>
+
+<style scoped>
+[data-page="orders"] { min-width: 0; overflow-wrap: anywhere; }
+.selection-group { padding-block: var(--space-6); border-top: 1px solid var(--border); }
+.selection-group .kv-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); }
+.selection-group .kv { gap: var(--space-4); flex-wrap: wrap; }
+details { margin-block: var(--space-4); }
+summary { color: var(--brand); cursor: pointer; }
+#oc-selection .oc-selection-grid > * { min-width: 0; }
+.tab-panel > .table-wrap { max-height: 520px; overflow: auto; }
+@media (max-width: 650px) {
+  .page-head p { display: none; }
+  .tab { padding-inline: var(--space-4); }
+  .card { padding: var(--space-5); }
+  #oc-selection .oc-selection-grid { grid-template-columns: minmax(0, 1fr); }
+}
+</style>

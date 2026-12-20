@@ -33,7 +33,8 @@ import com.okexalpha.strategy.engine.ShadowMath;
  *   <li>DAILY_NOTIONAL：当日已成交名义 + 上限配置合理</li>
  *   <li>REAL_ACCOUNT：能读到真实账户权益且 &gt; 0（fail-closed）</li>
  *   <li>AVAILABLE_MARGIN：真实可用保证金 ≥ capital-per-coin-usd</li>
- *   <li>PORTFOLIO_MARGIN：已用（全部影子持仓）+ 本次单笔 ≤ 真实权益 × 95%（与影子开仓同一判据）</li>
+ *   <li>PORTFOLIO_MARGIN：真实账户已用保证金（totalEq − availEq）+ 本次单笔 ≤ 真实权益 × 95%；
+ *       影子账本的模拟持仓不占用真实保证金，不计入</li>
  *   <li>REAL_POSITION_LIMIT：真实持仓数 &lt; max-positions</li>
  *   <li>HEALTH：最近一轮体检没有 FAIL</li>
  *   <li>BACKFILL_LOAD：没有正在跑的补拉作业（数据一致性，仅 WARN）</li>
@@ -249,12 +250,12 @@ public class TradingGate {
                     "本次保证金未知（未下具体订单且未配置每币额度），跳过共享额度校验", budgetMetric));
         } else if (!ShadowMath.allowsLayer(budget.equityUsd(), 0d, budget.usedMarginUsd(), requiredMargin)) {
             checks.add(GateCheck.block("PORTFOLIO_MARGIN",
-                    "共享账户已用 " + round2(budget.usedMarginUsd()) + "U + 本次 " + round2(requiredMargin)
+                    "真实账户已用保证金 " + round2(budget.usedMarginUsd()) + "U + 本次 " + round2(requiredMargin)
                             + "U 超过权益 " + round2(budget.equityUsd()) + "U 的 95%（"
                             + round2(budget.gateUsd()) + "U）", budgetMetric));
         } else {
             checks.add(GateCheck.pass("PORTFOLIO_MARGIN",
-                    "已用 " + round2(budget.usedMarginUsd()) + "U + 本次 " + round2(requiredMargin) + "U ≤ "
+                    "真实账户已用保证金 " + round2(budget.usedMarginUsd()) + "U + 本次 " + round2(requiredMargin) + "U ≤ "
                             + round2(budget.gateUsd()) + "U（权益来源：" + budget.source() + "）", budgetMetric));
         }
 

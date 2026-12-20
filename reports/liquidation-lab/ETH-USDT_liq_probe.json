@@ -1,0 +1,22 @@
+{
+ "endpoint": "/api/v5/public/liquidation-orders",
+ "family": "ETH-USDT",
+ "pages": [
+  {
+   "page": 1,
+   "orders": 1,
+   "minTs": null,
+   "maxTs": null
+  }
+ ],
+ "stopReason": "error:Parameter after error",
+ "firstCallOk": true,
+ "msg": null,
+ "t0": 1796436972628,
+ "firstPageOrders": 1,
+ "firstPageDetails": 100,
+ "oldestTs": null,
+ "backfillMinutes": null,
+ "totalPages": 1,
+ "totalOrders": 1
+}

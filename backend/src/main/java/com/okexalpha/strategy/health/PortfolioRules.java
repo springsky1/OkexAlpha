@@ -117,10 +117,14 @@ public final class PortfolioRules {
     /**
      * 账户回撤。
      *
-     * <p>必须要求未实现盈亏为负：入金会让权益跳升、出金会让权益下降，
-     * 只看权益相对峰值的下降会把一次提现算成一次爆仓式的回撤。</p>
+     * <p>只做风险提示、不阻断下单：回撤是账户已经发生的结果，不是「现在不能下单」的理由。</p>
+     *
+     * <p>调用方必须保证 equity 与 peak 来自同一本账（实盘账户权益快照，或影子账本快照），
+     * 不能拿实盘权益去比影子峰值。未实现盈亏只作为参考写入 metric，不再因为浮盈为正就把回撤判成 OK
+     * （那会让 85% 的回撤随浮盈亏在 0 附近翻正负而一会消失一会出现）。</p>
      */
-    public static RuleResult accountDrawdown(double equityUsd, double peakEquityUsd, double unrealizedPnlUsd) {
+    public static RuleResult accountDrawdown(double equityUsd, double peakEquityUsd, double unrealizedPnlUsd,
+            String basis) {
         String id = HealthRules.ACCOUNT_DRAWDOWN;
         String kind = HealthObjectKind.PORTFOLIO;
         if (!(equityUsd > 0d) || !(peakEquityUsd > 0d)) {
@@ -129,15 +133,15 @@ public final class PortfolioRules {
         }
         double drawdown = (peakEquityUsd - equityUsd) / peakEquityUsd;
         Map<String, Object> metric = RuleResult.map("equityUsd", equityUsd, "peakEquityUsd", peakEquityUsd,
-                "drawdown", drawdown, "unrealizedPnlUsd", unrealizedPnlUsd);
-        if (unrealizedPnlUsd > 0d) {
-            return RuleResult.ok(id, kind, "ACCOUNT", "回撤 " + round(drawdown * 100d) + "% 但未实现盈亏为正，可能是出入金导致",
-                    metric);
+                "drawdown", drawdown, "basis", basis == null ? "SHADOW" : basis);
+        if (Double.isFinite(unrealizedPnlUsd)) {
+            metric.put("unrealizedPnlUsd", unrealizedPnlUsd);
         }
+        String label = "REAL".equals(basis) ? "实盘账户权益" : "影子账本权益";
         String level = drawdown >= DRAWDOWN_CRITICAL ? HealthLevel.CRITICAL
                 : drawdown >= DRAWDOWN_WARN ? HealthLevel.WARN : HealthLevel.OK;
         return RuleResult.of(id, kind, "ACCOUNT", level, DataQuality.GOOD, Double.NaN, Double.NaN,
-                "账户权益自峰值回撤 " + round(drawdown * 100d) + "%（" + round(peakEquityUsd) + " → "
+                label + "自峰值回撤 " + round(drawdown * 100d) + "%（" + round(peakEquityUsd) + " → "
                         + round(equityUsd) + "）", metric);
     }
 
@@ -180,4 +184,3 @@ public final class PortfolioRules {
         return String.valueOf(Math.round(value * 100d) / 100d);
     }
 }
-

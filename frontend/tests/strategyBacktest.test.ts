@@ -558,11 +558,54 @@ describe('回测会话：接口调用与状态流转', () => {
     })
   }
 
+  it('并行刷新复用请求，刷新失败保留同批详情及成功时间，换批立即清空', async () => {
+    mockApis()
+    const session = createBtSession()
+    await Promise.all([session.loadRuns(), session.loadRuns()])
+    expect(get).toHaveBeenCalledTimes(1)
+    await session.openRun(3)
+    const updated = session.state.detailUpdated
+    expect(updated).toBeGreaterThan(0)
+    get.mockRejectedValueOnce(new Error('超时'))
+    await session.loadDetail(3)
+    expect(session.state.detail?.best?.id).toBe(70)
+    expect(session.state.detailUpdated).toBe(updated)
+    expect(session.state.detailError).toContain('超时')
+    const pending = session.openRun(4)
+    expect(session.state.detail).toBeNull()
+    await pending
+  })
+
+  it('快速换币后不接收旧曲线，同币重试失败保留旧点', async () => {
+    mockApis()
+    const session = createBtSession()
+    await session.openRun(3)
+    let finish!: (rows: unknown[]) => void
+    get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const slow = session.pickCoin(70, 150)
+    await flushPromises()
+    await session.pickCoin(70, 152)
+    finish([{ ts_ms: 1, equity: 42 }])
+    await slow
+    expect(session.state.equity[0].equity).toBe(98.96)
+    get.mockRejectedValueOnce(new Error('曲线失败'))
+    await session.loadEquity(152)
+    expect(session.state.equity[0].equity).toBe(98.96)
+    expect(session.state.equityError).toContain('曲线失败')
+  })
+
+  it('连续提交仅发一次创建请求', async () => {
+    post.mockRejectedValue(new Error('已拒绝'))
+    const session = createBtSession()
+    await Promise.all([session.submit(form()), session.submit(form())])
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
   it('loadRuns 请求 limit=20 并写入 runs/total', async () => {
     mockApis()
     const session = createBtSession()
     await session.loadRuns(false)
-    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests', { limit: 20 })
+    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests', { limit: 20 }, expect.any(AbortSignal))
     expect(session.state.runs.length).toBe(2)
     expect(session.state.runsTotal).toBe(2)
     expect(session.state.runsLoaded).toBe(true)
@@ -590,8 +633,8 @@ describe('回测会话：接口调用与状态流转', () => {
     expect(session.state.coins[70].length).toBe(2)
     expect(session.state.equity.length).toBe(1)
     expect(session.state.trades.length).toBe(2)
-    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/results/70/equity', { limit: 5000 })
-    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/trades', { resultId: 70, limit: 200 })
+    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/results/70/equity', { limit: 5000 }, expect.any(AbortSignal))
+    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/trades', { resultId: 70, limit: 200 }, expect.any(AbortSignal))
   })
 
   it('pickCoin 切到单币后曲线与逐笔都换成该币的 resultId', async () => {
@@ -601,8 +644,8 @@ describe('回测会话：接口调用与状态流转', () => {
     await session.pickCoin(70, 152)
     expect(session.state.champCoinId).toBe(152)
     expect(session.champCoin.value && session.champCoin.value.instId).toBe('SOL-USDT-SWAP')
-    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/results/152/equity', { limit: 5000 })
-    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/trades', { resultId: 152, limit: 200 })
+    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/results/152/equity', { limit: 5000 }, expect.any(AbortSignal))
+    expect(get).toHaveBeenCalledWith('/api/v1/strategy/backtests/3/trades', { resultId: 152, limit: 200 }, expect.any(AbortSignal))
     await session.pickCoin(70, 0)
     expect(session.state.champCoinId).toBe(0)
   })
@@ -708,6 +751,65 @@ describe('回测会话：接口调用与状态流转', () => {
     await session.promote()
     expect(post).not.toHaveBeenCalled()
   })
+})
+
+it('首屏定位失败；选批次比较候选，零样本外币不能当零收益，排序不改冠军', async () => {
+  const best = agg(70, { paramKey: '冠军参数', metrics: '{"oosCoins":0,"outOfSample":{"returnPct":0}}', oosNetPnlPct: 0 })
+  const next = agg(71, { paramKey: '高收益参数', rank: 2, netPnlPct: 200, maxDrawdownPct: 22 })
+  const safe = agg(72, { paramKey: '低回撤参数', rank: 3, netPnlPct: 0, maxDrawdownPct: 0,
+    metrics: '{"oosCoins":1}', tradeCount: 0, winRate: 0, oosNetPnlPct: 0 })
+  get.mockImplementation(async path => {
+    if (path.endsWith('/backtests')) return { total: 80, items: [run(3, 'DONE'), run(4, 'FAILED', { error: '行情不足' })] }
+    if (path.endsWith('/backtests/3')) return { run: run(3, 'DONE'), best, results: [best, next, safe], resultTotal: 10 }
+    return []
+  })
+  const page = mount(StrategyBacktestView, { global: { plugins: [pinia()] } })
+  try {
+    await flushPromises()
+    expect(page.get('[aria-label="回测任务"]').text()).toContain('行情不足')
+    await page.get('.bt-run-row').trigger('keydown.enter')
+    await flushPromises()
+    const summary = page.get('[aria-label="冠军指标"]')
+    expect(summary.text()).toContain('149.11%')
+    expect(summary.text()).toContain('无独立样本外')
+    expect(summary.text()).toContain('85.56%')
+    const table = page.get('[aria-label="候选参数"]')
+    const first = () => table.findAll('tbody tr')[0].text()
+    expect(first()).toContain('无独立样本外')
+    await table.findAll('button').find(b => b.text().includes('净收益率'))!.trigger('click')
+    expect(first()).toContain('高收益参数')
+    await table.findAll('button').find(b => b.text().includes('最大回撤'))!.trigger('click')
+    expect(first()).toContain('低回撤参数')
+    expect(first()).toContain('无交易')
+    expect(summary.text()).toContain('149.11%')
+    expect(post).not.toHaveBeenCalled()
+    await summary.trigger('keydown.esc')
+    expect(page.find('[aria-label="冠军指标"]').exists()).toBe(false)
+  } finally { page.unmount() }
+})
+
+it('刷新失败仍显示上次成功和原列表，离开页面取消在途请求', async () => {
+  let fail = false
+  let pending: AbortSignal | undefined
+  get.mockImplementation(async (path, _, signal) => {
+    if (!path.endsWith('/backtests')) return []
+    if (!fail) return { total: 1, items: [run(5, 'DONE')] }
+    if (!pending) { pending = signal; throw new Error('网络异常') }
+    pending = signal
+    return new Promise(() => {})
+  })
+  const page = mount(StrategyBacktestView, { global: { plugins: [pinia()] } })
+  try {
+    await flushPromises()
+    fail = true
+    const refresh = page.findAll('button').find(b => b.text() === '刷新列表')!
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(page.text()).toContain('上次成功')
+    expect(page.get('.bt-run-row').text()).toContain('#5')
+    await refresh.trigger('click')
+  } finally { page.unmount() }
+  expect(pending?.aborted).toBe(true)
 })
 
 describe('回测页面：挂载与幂等', () => {

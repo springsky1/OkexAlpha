@@ -96,6 +96,151 @@ function mountView() {
   return mount(AccountView, { global: { plugins: [createPinia()] } })
 }
 
+it('按正美元折算权益计算有效币种和占比，另列负债、零值及缺失值', async () => {
+  const details = [
+    { ccy: 'BTC', eq: '0.1', eqUsd: '75' },
+    { ccy: 'ETH', eq: '10', eqUsd: '25' },
+    { ccy: 'USDC', eqUsd: '-20' },
+    { ccy: 'SOL', eqUsd: '0' },
+    { ccy: 'XRP', eqUsd: '' }
+  ]
+  mocked.mockImplementation(async path => {
+    if (path === EP.accountBalance) return { totalEq: '80', details }
+    return path === EP.accountSummary ? summary : positions
+  })
+  const w = mountView()
+  await flushPromises()
+  expect(w.text()).toMatch(/账户总权益\s*80.00 USD/)
+  expect(w.text()).toMatch(/有效币种数\s*2/)
+  expect(w.text()).toMatch(/永续持仓数\s*0/)
+  const distribution = w.get('[aria-label="资产分布"]')
+  expect(distribution.text()).toContain('100.00 USD')
+  expect(distribution.findAll('button').map(b => b.text())).toEqual([
+    expect.stringMatching(/BTC.*75.00%/), expect.stringMatching(/ETH.*25.00%/)
+  ])
+  expect(distribution.text()).toMatch(/负债.*USDC/)
+  expect(distribution.text()).toMatch(/零权益.*SOL/)
+  expect(distribution.text()).toMatch(/缺失.*XRP/)
+  w.unmount()
+})
+
+it('点分布条精确选中币种，可改搜并按折算权益排序，缺值末置', async () => {
+  vi.clearAllMocks()
+  const details = [{ ccy: 'WBTC', eqUsd: '8' }, { ccy: 'BTC', eqUsd: '100' }, { ccy: 'SOL' }]
+  mocked.mockImplementation(async path => path === EP.accountBalance ? { details } : path === EP.accountSummary ? summary : positions)
+  const w = mountView()
+  await flushPromises()
+  const coins = () => w.findAll('#account-balance-table tbody tr').map(r => r.get('td').text())
+  await w.get('[aria-label="资产分布"] button').trigger('click')
+  expect(coins()).toEqual(['BTC'])
+  const search = w.get('input[aria-label="搜索币种"]')
+  await search.setValue('bt')
+  expect(coins()).toEqual(['BTC', 'WBTC'])
+  await search.setValue('')
+  await w.get('select[aria-label="余额排序"]').setValue('eqUsd-asc')
+  expect(coins()).toEqual(['WBTC', 'BTC', 'SOL'])
+  expect(apiGet).toHaveBeenCalledTimes(3)
+  w.unmount()
+})
+
+it('永续持仓按名义价值排序，支持合约与方向搜索，区分美元、USDT 和币本位盈亏', async () => {
+  const items = [
+    { instId: 'BTC-USD-SWAP', posSide: 'net', pos: '-3', notionalUsd: '9', upl: '-0.00012' },
+    { instId: 'ETH-USDT-SWAP', posSide: 'long', pos: '1', notionalUsd: '120', upl: '0' },
+    { instId: 'A-USDC-SWAP', posSide: 'short', pos: '2', notionalUsd: '8', upl: '3.4' }
+  ]
+  mocked.mockImplementation(async path => path === EP.accountPositions ? { items } : path === EP.accountSummary ? summary : balance)
+  const w = mountView()
+  await flushPromises()
+  const rows = () => w.findAll('#account-positions tbody tr').map(r => r.text())
+  expect(w.text()).toMatch(/永续持仓数\s*3/)
+  expect(rows()).toEqual([
+    expect.stringMatching(/ETH-USDT-SWAP.*多.*120.00 USD.*0.00 USDT/),
+    expect.stringMatching(/BTC-USD-SWAP.*空.*9.00 USD.*-0.00012 BTC/),
+    expect.stringMatching(/A-USDC-SWAP.*空.*8.00 USD.*\+3.40 USDC/)
+  ])
+  await w.get('select[aria-label="持仓排序"]').setValue('notionalUsd-asc')
+  const search = w.get('input[aria-label="搜索合约或方向"]')
+  await search.setValue('空')
+  expect(rows()).toEqual([expect.stringContaining('A-USDC'), expect.stringContaining('BTC-USD')])
+  await search.setValue('eth')
+  expect(rows()).toEqual([expect.stringContaining('ETH-USDT')])
+  expect(w.text()).toMatch(/永续持仓数\s*3/)
+  w.unmount()
+})
+
+it('账户信息默认折叠，收到未掩码的标识也不会把原值写进页面', async () => {
+  const sensitive = {
+    credentials: { apiKey: 'unmasked-demo-key', secretKey: 'placeholder-demo', passphrase: 'demo-phrase' },
+    account: { uid: '1234567', mainUid: '4567890' }
+  }
+  mocked.mockImplementation(async path => path === EP.accountSummary ? sensitive : path === EP.accountBalance ? balance : positions)
+  const w = mountView()
+  await flushPromises()
+  const info = w.get('details#account-summary')
+  expect(info.attributes('open')).toBeUndefined()
+  expect(info.get('summary').text()).toContain('凭证与账户')
+  expect(info.text()).toContain('apiKey（脱敏）')
+  expect(w.html()).not.toMatch(/unmasked-demo-key|placeholder-demo|demo-phrase|1234567|4567890/)
+  w.unmount()
+})
+
+it('余额刷新超时后保留旧值和上次成功时间，独立重试不会重复提交或被迟到响应覆盖', async () => {
+  vi.clearAllMocks()
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    vi.setSystemTime(new Date('2026-01-03T11:33:55'))
+    mockAccount()
+    const w = mountView()
+    await flushPromises()
+    let late!: (value: unknown) => void
+    mocked.mockImplementation(async path => {
+      if (path === EP.accountBalance) return new Promise(resolve => { late = resolve })
+      return path === EP.accountSummary ? summary : positions
+    })
+    await w.get('#account-refresh').trigger('click')
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(w.get('#account-error').text()).toContain('超时')
+    expect(w.get('#account-balance').text()).toMatch(/上次成功.*11:33:55/)
+    expect(w.text()).toContain('1,189.99 USD')
+    mocked.mockResolvedValue({ totalEq: 0, details: [] })
+    const retry = w.get('button[aria-label="重试余额"]')
+    await Promise.all([retry.trigger('click'), retry.trigger('click')])
+    await flushPromises()
+    late(balance)
+    await flushPromises()
+    expect(apiGet).toHaveBeenCalledTimes(7)
+    expect(w.find('#account-error').exists()).toBe(false)
+    expect(w.text()).toMatch(/账户总权益\s*0.00 USD/)
+    expect(w.text()).toContain('无法计算占比')
+    w.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('未配置凭证时首屏说明数据不可用，不把持仓占位数组当成真实空仓', async () => {
+  mocked.mockResolvedValue({ configured: false, items: [], notice: '未配置完整凭证' })
+  const w = mountView()
+  await flushPromises()
+  expect(w.get('#account-error').text()).toContain('未配置完整凭证')
+  expect(w.text()).toMatch(/永续持仓数\s*—/)
+  expect(w.text()).not.toContain('当前无持仓')
+  expect(w.text()).not.toContain('正折算权益合计 0.00 USD')
+  w.unmount()
+})
+
+it('余额次要指标默认折叠，余额表注明折算单位和原币数量', async () => {
+  mockAccount()
+  const w = mountView()
+  await flushPromises()
+  const aux = w.get('#account-balance details')
+  expect(aux.attributes('open')).toBeUndefined()
+  expect(aux.text()).toContain('保证金率')
+  expect(w.get('#account-balance-table thead').text()).toMatch(/币种.*折算权益（USD）.*权益（原币）/)
+  w.unmount()
+})
+
 describe('account 页格式化（legacy §16 1:1）', () => {
   it('金额固定 2 位小数且带千分位，空值显示 —', () => {
     expect(accMoney(1189.9876)).toBe('1,189.99')
@@ -158,9 +303,10 @@ describe('AccountView', () => {
   it('挂载即并发请求 summary / balance / positions 三个只读接口', async () => {
     const w = mountView()
     await flushPromises()
-    expect(apiGet).toHaveBeenCalledWith(EP.accountSummary)
-    expect(apiGet).toHaveBeenCalledWith(EP.accountBalance)
-    expect(apiGet).toHaveBeenCalledWith(EP.accountPositions, { instType: 'SWAP' })
+    expect(apiGet).toHaveBeenCalledTimes(3)
+    expect(apiGet).toHaveBeenCalledWith(EP.accountSummary, undefined, expect.any(AbortSignal))
+    expect(apiGet).toHaveBeenCalledWith(EP.accountBalance, undefined, expect.any(AbortSignal))
+    expect(apiGet).toHaveBeenCalledWith(EP.accountPositions, { instType: 'SWAP' }, expect.any(AbortSignal))
     w.unmount()
   })
 

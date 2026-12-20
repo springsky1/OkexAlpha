@@ -7,8 +7,11 @@ import { apiGet, apiPost } from '../api/client'
 import { EP } from '../api/endpoints'
 import { badge, esc, fmtTime, isNil } from '../lib/format'
 import DataTable from '../components/DataTable.vue'
+import MetricStrip from '../components/MetricStrip.vue'
+import { useSectionRead } from '../composables/useSectionRead'
 import StateBlock from '../components/StateBlock.vue'
 import { useUiStore } from '../stores/ui'
+import { useQueryString } from '../composables/useRouteQuery'
 import {
   ACC_NA,
   accInt,
@@ -31,90 +34,78 @@ import {
   type StrategyDetail
 } from './account/acc'
 
-interface TabState {
-  requested: boolean
-  loaded: boolean
-  loading: boolean
-  rows: Row[]
-  wrapError: string
-  meta: string
-}
-
-function blank(meta: string): TabState {
-  return { requested: false, loaded: false, loading: false, rows: [], wrapError: '', meta: meta }
-}
-
-const active = ref<'running' | 'history'>('running')
+type Tab = 'running' | 'history'
+interface TabData { items: Row[]; runningDefinition?: string }
+const active = useQueryString<Tab>('tab', 'running', ['running', 'history'])
 const ui = useUiStore()
 const stoppingId = ref(0)
-const updated = ref(ACC_NA)
-const topText = ref('')
-const runningDef = ref('口径：' + ACC_NA)
-
-const tabs = reactive<Record<'running' | 'history', TabState>>({
-  running: blank('加载中…'),
-  history: blank('尚未加载')
+const tabs = { running: useSectionRead<TabData>(), history: useSectionRead<TabData>() }
+const search = reactive({ running: '', history: '' })
+const current = computed(() => {
+  const tab = tabs[active.value]
+  return { rows: tab.data.value?.items ?? [], loaded: !!tab.data.value, loading: tab.loading.value,
+    error: tab.error.value, updated: tab.updated.value }
+})
+const updated = computed(() => current.value.updated ? '上次成功 ' + fmtTime(current.value.updated) : ACC_NA)
+const runningDef = computed(() => '口径：' + (tabs.running.data.value?.runningDefinition || ACC_NA))
+const topText = computed(() => current.value.error && '策略加载失败（state=' + active.value + '）：' + current.value.error)
+const filtered = computed(() => {
+  const q = search[active.value].trim().toLowerCase()
+  return current.value.rows.filter(row => !q || [row.name, row.id, '#' + row.id, row.instId, ...strategyUniverseOf(row)]
+    .some(value => !isNil(value) && String(value).toLowerCase().includes(q)))
+})
+const metrics = computed(() => {
+  const rows = filtered.value
+  const count = (field: string) => {
+    if (!rows.length) return '无样本'
+    if (rows.some(row => isNil(row[field]) || !Number.isFinite(Number(row[field])))) return '数据不全'
+    return accInt(rows.reduce((sum, row) => sum + Number(row[field]), 0))
+  }
+  return [
+    { label: active.value === 'running' ? '运行中实例' : '历史实例', value: rows.length + ' / ' + current.value.rows.length, hint: '匹配 / 已加载' },
+    { label: '持仓数', value: count('openPositions'), hint: '匹配实例 · 未平仓' },
+    { label: '已平仓数', value: count('closedPositions'), hint: '匹配实例 · 已平仓' },
+    { label: '订单数', value: count('orderCount'), hint: '匹配实例 · 订单合计' }
+  ]
 })
 
 const expandedId = ref(0)
-const detail = ref<StrategyDetail | null>(null)
-const detailLoading = ref(false)
-const detailError = ref('')
+const detailRead = useSectionRead<StrategyDetail>()
+const { data: detail, error: detailError, loading: detailLoading } = detailRead
 const detailCard = ref<HTMLElement | null>(null)
 
 const detailTitle = computed(() => '#' + expandedId.value)
-const detailPath = computed(() => 'GET /api/v1/strategy/strategies/' + expandedId.value)
+const detailUpdated = computed(() => detailRead.updated.value ? fmtTime(detailRead.updated.value) : ACC_NA)
 const detailPairs = computed<KvPair[]>(() => strategyDetailPairs(detail.value, expandedId.value))
 const detailParams = computed<KvPair[]>(() => strategyParamPairs(detail.value))
 const detailUniverse = computed(() => strategyUniverseOf(detail.value))
 const detailPositions = computed(() => strategyPositionsOf(detail.value))
 const detailOrders = computed(() => strategyOrdersOf(detail.value))
 
-function st(name: 'running' | 'history'): TabState {
-  return tabs[name]
-}
 
 function errMsg(err: unknown): string {
   const e = err as { message?: unknown } | null
   return e && e.message ? String(e.message) : String(err)
 }
 
-function collapseDetail(): void {
+function collapseDetail(restoreFocus = false): void {
+  if (restoreFocus) document.querySelector<HTMLElement>(`[data-strategy-id="${expandedId.value}"]`)?.focus()
   expandedId.value = 0
-  detail.value = null
-  detailError.value = ''
-  detailLoading.value = false
+  detailRead.clear()
+}
+
+function loadDetail() {
+  const key = String(expandedId.value)
+  return detailRead.load(key, signal => apiGet(EP.strategyStrategy(key), undefined, signal))
 }
 
 async function toggleDetail(id: number): Promise<void> {
-  const n = Number(id)
-  if (!isFinite(n) || n <= 0) return
-  if (Number(expandedId.value) === n) {
-    collapseDetail()
-    return
-  }
-  expandedId.value = n
-  detail.value = null
-  detailError.value = ''
-  detailLoading.value = true
-  try {
-    const d = await apiGet<StrategyDetail>(EP.strategyStrategy(String(n)))
-    if (Number(expandedId.value) !== n) return
-    detail.value = d && typeof d === 'object' ? d : {}
-  } catch (err) {
-    if (Number(expandedId.value) === n) {
-      detailError.value = '详情加载失败：' + errMsg(err)
-      detailLoading.value = false
-    }
-    return
-  }
-  if (Number(expandedId.value) !== n) return
-  detailLoading.value = false
+  if (!Number.isFinite(id) || id <= 0) return
+  if (expandedId.value === id) return collapseDetail(true)
+  expandedId.value = id
+  void loadDetail()
   await nextTick()
-  const card = detailCard.value
-  if (card && typeof card.scrollIntoView === 'function') {
-    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-  }
+  detailCard.value?.focus()
 }
 
 /* 停止策略：确认后只把本地 status 改成 STOPPED，影子引擎下一轮调度就会跳过它 */
@@ -123,56 +114,36 @@ async function stopStrategy(row: Row): Promise<void> {
   if (!isFinite(n) || n <= 0) return
   if (stoppingId.value > 0) return
   const name = isNil(row.name) ? '#' + n : String(row.name)
-  const ok = await ui.confirmDialog(
-    '停止策略',
-    '确认停止策略 <b>' + esc(name) + '</b>（#' + n + '）？停止后不会被影子引擎继续调度，已有持仓由引擎平仓流程处理。',
-    '停止策略'
-  )
-  if (!ok) return
   stoppingId.value = n
   try {
+    const ok = await ui.confirmDialog(
+      '停止策略',
+      '确认停止策略 <b>' + esc(name) + '</b>（#' + n + '）？仅停止本地调度，不会立即平仓。',
+      '停止策略'
+    )
+    if (!ok) return
     const res = await apiPost<{ status?: unknown }>(EP.accountStrategyCenterStatus(String(n)), { status: 'STOPPED' })
     const status = res && !isNil(res.status) ? String(res.status) : 'STOPPED'
     ui.toast('策略 #' + n + ' 已停止（status=' + status + '）', 'ok')
+    tabs.history.clear()
+    if (expandedId.value === n) collapseDetail()
+    await Promise.all([loadTab('running', true), active.value === 'history' && loadTab('history', true)])
   } catch (err) {
     ui.toast('停止失败：' + errMsg(err), 'err')
+  } finally {
+    stoppingId.value = 0
   }
-  stoppingId.value = 0
-  await loadTab('running', true)
-  if (active.value === 'history') await loadTab('history', true)
 }
 
-async function loadTab(name: 'running' | 'history', force: boolean): Promise<void> {
-  const s = tabs[name]
-  if (s.loading) return
-  if (!force && s.loaded) return
-  s.loading = true
-  s.requested = true
-  if (!s.loaded) s.meta = '加载中…'
-  let data: { items?: Row[]; runningDefinition?: unknown }
-  try {
-    data = await apiGet<{ items?: Row[]; runningDefinition?: unknown }>(EP.strategyStrategies, {
-      state: name,
-      limit: STRATEGIES_LIMIT
-    })
-  } catch (err) {
-    const msg = errMsg(err)
-    s.loading = false
-    s.wrapError = '策略加载失败：' + msg
-    s.meta = '加载失败'
-    topText.value = '策略加载失败（state=' + name + '）：' + msg
-    return
-  }
-  s.loading = false
-  s.loaded = true
-  s.wrapError = ''
-  topText.value = ''
-  s.rows = data && Array.isArray(data.items) ? data.items : []
-  if (name === 'running') {
-    runningDef.value = '口径：' + (data && !isNil(data.runningDefinition) ? String(data.runningDefinition) : ACC_NA)
-  }
-  s.meta = strategiesMetaText(s.rows.length)
-  updated.value = '刷新于 ' + fmtTime(Date.now())
+async function loadTab(name: Tab, force: boolean): Promise<void> {
+  const tab = tabs[name]
+  if (!force && tab.data.value) return
+  const ok = await tab.load(name, async signal => {
+    const data = await apiGet<TabData>(EP.strategyStrategies, { state: name, limit: STRATEGIES_LIMIT }, signal)
+    if (!Array.isArray(data?.items)) throw new Error('缺少策略列表')
+    return data
+  })
+  if (ok && name === active.value && !filtered.value.some(row => rowId(row) === expandedId.value)) collapseDetail()
 }
 
 function switchTab(name: 'running' | 'history'): void {
@@ -199,15 +170,15 @@ onMounted(() => {
     <div class="page-head">
       <div>
         <h1>马丁策略</h1>
-        <p class="muted">影子引擎里的马丁策略实例：参数、自选合约、持仓与最近订单。点击表格行展开详情，再次点击收起；运行中的策略可在行内「停止」。</p>
+        <p class="muted">选择实例查看详情，按 Esc 收起。停止本地调度不会立即平仓。</p>
       </div>
       <div class="page-actions">
         <span class="hint" id="strategies-updated">{{ updated }}</span>
-        <button class="btn btn-sm" type="button" id="strategies-refresh" @click="refreshNow">刷新</button>
+        <button class="btn btn-sm" type="button" id="strategies-refresh" :disabled="current.loading" @click="refreshNow">{{ topText ? '重试' : '刷新' }}</button>
       </div>
     </div>
 
-    <div v-if="topText" class="alert danger" id="strategies-error">{{ topText }}</div>
+    <div v-if="topText" class="alert danger" role="alert" id="strategies-error">{{ topText }}</div>
 
     <div class="tabs" id="strategies-tabs" role="tablist">
       <button
@@ -225,6 +196,14 @@ onMounted(() => {
       </button>
     </div>
 
+    <div class="instance-search">
+      <input v-model="search[active]" type="search" aria-label="筛选策略实例" placeholder="名称、编号或自选合约" @input="collapseDetail()" />
+      <span class="hint">仅筛选本栏已加载的实例，最多 {{ STRATEGIES_LIMIT }} 个</span>
+    </div>
+    <div v-if="current.loaded" role="region" aria-label="实例摘要">
+      <MetricStrip :items="metrics" />
+    </div>
+
     <div
       v-for="t in STRATEGY_TABS"
       :key="t.name"
@@ -232,19 +211,19 @@ onMounted(() => {
       :class="{ 'is-active': active === t.name }"
       :data-panel="t.name"
     >
-      <div class="card">
+      <div v-if="active === t.name" class="card">
         <div class="card-head">
           <h2>{{ t.title }}</h2>
-          <span class="muted" :id="'strategies-' + t.name + '-meta'">{{ st(t.name).meta }}</span>
+          <span v-if="current.loaded" class="muted" :id="'strategies-' + t.name + '-meta'">已加载{{ strategiesMetaText(current.rows.length) }}</span>
         </div>
         <p v-if="t.name === 'running'" class="hint" id="strategies-running-def">{{ runningDef }}</p>
         <p v-else class="hint">GET /api/v1/strategy/strategies?state=history&amp;limit=50</p>
         <div class="table-wrap" :id="'strategies-' + t.name + '-wrap'">
-          <StateBlock v-if="st(t.name).wrapError" kind="error" :text="st(t.name).wrapError" />
-          <StateBlock v-else-if="!st(t.name).requested" kind="empty" text="尚未加载" />
-          <StateBlock v-else-if="st(t.name).loading && !st(t.name).loaded" kind="loading" text="加载中…" />
-          <StateBlock v-else-if="!st(t.name).rows.length" kind="empty" :text="STRATEGY_EMPTY[t.name]" />
-          <table v-else>
+          <StateBlock v-if="!current.loaded && current.error" kind="error" :text="'策略加载失败：' + current.error" retry-text="重试" @retry="loadTab(t.name, true)" />
+          <StateBlock v-else-if="!current.loaded" kind="loading" text="加载中…" />
+          <StateBlock v-else-if="!current.rows.length" kind="empty" :text="STRATEGY_EMPTY[t.name]" />
+          <StateBlock v-else-if="!filtered.length" kind="empty" text="无匹配实例，请调整筛选条件" />
+          <table v-else-if="active === t.name">
             <thead>
               <tr>
                 <th>id</th>
@@ -262,9 +241,12 @@ onMounted(() => {
             </thead>
             <tbody>
               <tr
-                v-for="(r, i) in st(t.name).rows"
-                :key="i"
-                class="row-link"
+                v-for="r in filtered"
+                :key="rowId(r)"
+                class="row-link" tabindex="0" aria-controls="strategies-detail-card"
+                :aria-expanded="expandedId === rowId(r)"
+                @keydown.enter.self.prevent="toggleDetail(rowId(r))"
+                @keydown.space.self.prevent="toggleDetail(rowId(r))"
                 :class="{ 'is-selected': rowId(r) === Number(expandedId) }"
                 :data-strategy-id="r.id"
                 @click="toggleDetail(rowId(r))"
@@ -285,7 +267,7 @@ onMounted(() => {
                     type="button"
                     data-action="stop"
                     :data-id="r.id"
-                    :disabled="stoppingId === Number(r.id) || r.running !== true"
+                    :disabled="stoppingId > 0 || r.running !== true"
                     :title="r.running === true ? '停止该策略' : '该策略未处于运行中'"
                     @click.stop="stopStrategy(r)"
                   >
@@ -299,14 +281,18 @@ onMounted(() => {
       </div>
     </div>
 
-    <div id="strategies-detail-card" ref="detailCard" v-show="expandedId > 0" class="card">
+    <div id="strategies-detail-card" ref="detailCard" v-show="expandedId > 0" tabindex="-1" class="card" @keydown.esc="collapseDetail(true)">
       <div class="card-head">
         <h2>策略详情 <span class="mono">{{ detailTitle }}</span></h2>
-        <span class="muted">{{ detailPath }}</span>
+        <span class="hint">详情更新于 {{ detailUpdated }}</span>
+        <button type="button" class="btn btn-sm" @click="collapseDetail(true)">收起详情</button>
       </div>
       <div id="strategies-detail">
         <StateBlock v-if="detailLoading" kind="loading" text="加载中…" />
-        <StateBlock v-else-if="detailError" kind="error" :text="detailError" />
+        <div v-else-if="detailError" role="alert" class="alert danger">
+          详情加载失败：{{ detailError }}
+          <button type="button" class="btn btn-sm" @click="loadDetail()">重试</button>
+        </div>
         <template v-else-if="detail">
           <div class="kv-grid">
             <div v-for="p in detailPairs" :key="p.key" class="kv">
@@ -315,8 +301,8 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="detail-block">
-            <h4>参数 params（{{ detailParams.length }}）</h4>
+          <details class="detail-block">
+            <summary>参数 params（{{ detailParams.length }}）</summary>
             <p v-if="!detailParams.length" class="hint">{{ ACC_NA }}</p>
             <div v-else class="kv-grid">
               <div v-for="p in detailParams" :key="p.key" class="kv">
@@ -324,15 +310,15 @@ onMounted(() => {
                 <span class="kv-val" v-html="p.html"></span>
               </div>
             </div>
-          </div>
+          </details>
 
-          <div class="detail-block">
-            <h4>自选合约 universe（{{ detailUniverse.length }}）</h4>
+          <details class="detail-block">
+            <summary>自选合约 universe（{{ detailUniverse.length }}）</summary>
             <p v-if="!detailUniverse.length" class="hint">{{ ACC_NA }}</p>
             <div v-else class="chip-row">
               <span v-for="(u, i) in detailUniverse" :key="i" class="chip-static mono">{{ u }}</span>
             </div>
-          </div>
+          </details>
 
           <div class="detail-block">
             <h4>当前持仓 positions（{{ detailPositions.length }}）</h4>
@@ -348,3 +334,15 @@ onMounted(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.instance-search { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.instance-search input { width: min(100%, 320px); padding: 7px var(--space-5); border: 1px solid var(--border-strong);
+  background: var(--color-bg-panel); color: var(--text); border-radius: var(--radius-sm); font: inherit; }
+summary { cursor: pointer; font-weight: 600; padding-block: 6px; }
+.detail-block { min-width: 0; overflow-x: auto; }
+.row-link:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
+@media (max-width: 600px) { .kv-grid { grid-template-columns: minmax(0, 1fr); } }
+.page, .card, .tab-panel { min-width: 0; overflow-wrap: anywhere; }
+.card-head { flex-wrap: wrap; }
+</style>

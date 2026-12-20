@@ -1,0 +1,69 @@
+{
+ "generatedAt": "2026-12-05T03:04:59.588Z",
+ "window": {
+  "fromIso": "2026-12-05T01:30:34.894Z",
+  "toIso": "2026-12-05T03:02:21.612Z",
+  "minutes": 91.8,
+  "rows": 2916
+ },
+ "bySymbol": {
+  "BTC-USDT-SWAP": {
+   "events": 1703,
+   "minutesWithLiq": 45,
+   "coverageMinutes": 93,
+   "zeroLiqMinuteShare": 0.516,
+   "totalNotionalUsd": 9199079,
+   "longShare": 0.363,
+   "perEventUsd": {
+    "p50": 866.4,
+    "p90": 9480.51,
+    "p99": 89282.25,
+    "max": 438221
+   },
+   "perMinuteUsd": {
+    "p50": 104204.93,
+    "p90": 480593.84,
+    "p99": 1029470.17,
+    "max": 1157673
+   },
+   "usdPerMinuteAvg": 98915,
+   "corr": {
+    "minuteUsd_vs_abs1mRet": 0.556,
+    "minuteUsd_vs_1hRV": 0.007,
+    "logUsd_vs_1hRV": 0.175,
+    "minuteUsd_vs_vol": 0.281
+   },
+   "alignedMinutes": 93,
+   "caveat": "OKX 官方明示强平推送为抽样（每合约每秒最多一条），绝对量不可当总爆仓量用"
+  },
+  "ETH-USDT-SWAP": {
+   "events": 1213,
+   "minutesWithLiq": 51,
+   "coverageMinutes": 93,
+   "zeroLiqMinuteShare": 0.452,
+   "totalNotionalUsd": 4524360,
+   "longShare": 0.675,
+   "perEventUsd": {
+    "p50": 695.84,
+    "p90": 7007.87,
+    "p99": 46390.38,
+    "max": 691620
+   },
+   "perMinuteUsd": {
+    "p50": 26859.71,
+    "p90": 231185.42,
+    "p99": 663421.85,
+    "max": 1022964
+   },
+   "usdPerMinuteAvg": 48649,
+   "corr": {
+    "minuteUsd_vs_abs1mRet": 0.408,
+    "minuteUsd_vs_1hRV": -0.093,
+    "logUsd_vs_1hRV": -0.266,
+    "minuteUsd_vs_vol": 0.665
+   },
+   "alignedMinutes": 93,
+   "caveat": "OKX 官方明示强平推送为抽样（每合约每秒最多一条），绝对量不可当总爆仓量用"
+  }
+ }
+}

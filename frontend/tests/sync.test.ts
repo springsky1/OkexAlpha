@@ -265,6 +265,20 @@ describe('同步页组件', () => {
     expect(ui.toasts.some((t) => t.msg === '品种同步失败：boom' && t.kind === 'err')).toBe(true)
     w.unmount()
   })
+
+  it('同步超时提示核实且不自动重试', async () => {
+    get.mockResolvedValue({ enabled: false })
+    post.mockRejectedValue(new Error('timeout'))
+    const w = mountView()
+    await flushPromises()
+    await w.find('#form-sync-instruments').trigger('submit')
+    await flushPromises()
+    useUiStore().resolveModal(true)
+    await flushPromises()
+    expect(w.find('#sync-instruments-result').text()).toContain('核实')
+    expect(post).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
 })
 describe('定时增量补数据卡片（GET /api/v1/sync/incremental）', () => {
   const status = {

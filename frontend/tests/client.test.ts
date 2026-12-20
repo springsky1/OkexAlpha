@@ -79,6 +79,13 @@ describe('request', () => {
     })
   })
 
+  it('forwards an optional read cancellation signal to fetch', async () => {
+    const control = new AbortController()
+    vi.stubGlobal('fetch', vi.fn(async () => jsonRes({ code: '0', data: [] })))
+    await apiGet('/api/v1/strategy/health/coins', undefined, control.signal)
+    expect(fetch).toHaveBeenCalledWith('/api/v1/strategy/health/coins', expect.objectContaining({ signal: control.signal }))
+  })
+
   it('reports non-json bodies as BAD_JSON', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 200 })))
     await expect(apiGet('/api/v1/sync/status')).rejects.toMatchObject({ code: 'BAD_JSON' })

@@ -65,7 +65,9 @@ function useSyncSlot() {
   function fail(message: string): void {
     stopTimer()
     state.kind = 'err'
-    state.msg = '同步失败：' + message
+    state.msg = /timeout|timed out|超时|aborted/i.test(message)
+      ? '同步请求超时，结果待核实。请先检查最近结果及作业列表，勿重复提交。'
+      : '同步失败：' + message
     state.html = errorBoxHtml(state.msg)
   }
 

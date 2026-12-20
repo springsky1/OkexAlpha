@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppToast from './components/AppToast.vue'
 import AppConfirm from './components/AppConfirm.vue'
-import { NAV_COLLAPSE_KEY, NAV_GROUPS, isMigrated } from './nav'
+import { NAV_COLLAPSE_KEY, NAV_GROUPS, findEntry, isMigrated } from './nav'
 import { useHealthStore } from './stores/health'
 import { useUiStore } from './stores/ui'
 
@@ -28,6 +28,11 @@ function readCollapse(): Record<string, boolean> {
 }
 
 const collapsed = ref<Record<string, boolean>>(readCollapse())
+const navOpen = ref(false)
+const currentTitle = computed(() => {
+  const name = typeof route.name === 'string' ? route.name : ''
+  return findEntry(name)?.title || 'OkexAlpha'
+})
 
 function toggleGroup(key: string) {
   collapsed.value[key] = !collapsed.value[key]
@@ -38,26 +43,39 @@ function toggleGroup(key: string) {
   }
 }
 
+function closeNav() {
+  navOpen.value = false
+}
+
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && navOpen.value) closeNav()
+}
+
 const svcOrigin = computed(() => {
   const o = window.location.origin
   return o && o !== 'null' ? o : 'file://（需用 http 服务访问）'
 })
 
+watch(() => route.fullPath, () => closeNav())
 onMounted(() => {
+  document.addEventListener('keydown', onKey)
   void health.check(false)
 })
+onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :class="{ 'nav-open': navOpen }">
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
     <!-- ============ 左侧导航 ============ -->
-    <aside class="sidebar">
+    <aside id="app-sidebar" class="sidebar" :aria-hidden="undefined">
       <div class="brand">
-        <span class="brand-mark">OK</span>
+        <span class="brand-mark" aria-hidden="true">OK</span>
         <span class="brand-text">
           <strong>OkexAlpha</strong>
           <small>数据下载 / 补拉后台</small>
         </span>
+        <button class="icon-btn sidebar-close" type="button" aria-label="关闭导航菜单" @click="closeNav">×</button>
       </div>
       <div class="nav">
         <nav v-for="g in NAV_GROUPS" :key="g.key" class="nav-group" :data-group="g.key" :aria-label="g.label">
@@ -78,6 +96,8 @@ onMounted(() => {
               class="nav-item"
               :to="'/' + it.route"
               :class="{ 'is-active': route.name === it.route }"
+              :aria-current="route.name === it.route ? 'page' : undefined"
+              @click="closeNav"
             >
               {{ it.label }}
               <span v-if="!isMigrated(it.route)" class="nav-flag" title="该页面暂由旧版界面提供">旧</span>
@@ -90,11 +110,23 @@ onMounted(() => {
         <div class="mono">{{ svcOrigin }}</div>
       </div>
     </aside>
+    <button v-if="navOpen" class="nav-backdrop" type="button" aria-label="关闭导航菜单" @click="closeNav"></button>
 
     <div class="main">
       <!-- ============ 顶部固定栏 ============ -->
       <header class="topbar">
         <div class="topbar-group">
+          <button
+            class="icon-btn nav-toggle"
+            type="button"
+            aria-label="打开导航菜单"
+            aria-controls="app-sidebar"
+            :aria-expanded="navOpen ? 'true' : 'false'"
+            @click="navOpen = !navOpen"
+          >
+            <span class="hamburger" aria-hidden="true"></span>
+          </button>
+          <span class="topbar-title">{{ currentTitle }}</span>
           <button
             class="health-badge"
             type="button"
@@ -104,15 +136,15 @@ onMounted(() => {
           >
             <span class="dot"></span><span>{{ health.text }}</span>
           </button>
-          <span class="topbar-meta mono">{{ health.detail }}</span>
+          <span class="topbar-meta mono topbar-detail">{{ health.detail }}</span>
         </div>
         <div class="topbar-group">
-          <span class="topbar-meta">最后刷新：<span>{{ ui.lastRefresh }}</span></span>
+          <span class="topbar-meta topbar-refresh">最后刷新：<span>{{ ui.lastRefresh }}</span></span>
           <button class="btn btn-sm" type="button" @click="health.check(true)">检查健康</button>
         </div>
       </header>
 
-      <main class="content">
+      <main id="main-content" class="content" tabindex="-1">
         <router-view v-slot="{ Component }">
           <component :is="Component" />
         </router-view>

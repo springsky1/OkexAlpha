@@ -5,46 +5,33 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 单个合约（按币）的体检规则。
+ * 单个合约（按币）的体检规则。全部是纯函数。
  *
- * <p>全部是纯函数：吃一个 {@link CoinContext}，吐一组 {@link RuleResult}。没有 Spring、没有仓库、没有时钟。
- * 这样同一份历史数据无论重放多少次都得到同一份结论，反事实回放与事后复盘才有意义。</p>
- *
- * <p>阈值的组织方式遵循一条硬规矩：<b>常数只允许出现在两类地方</b>——
- * 数学硬边界（维持保证金率、杠杆倒数）与分位数秩（自身历史的 p95/p99）。
- * 其余一律由本币自己的波动折算而来。所以下面看不到「距强平 15%」这种数字。</p>
+ * <p>真实持仓与影子持仓共用同一套规则：行情新鲜度看标记价自己的时间戳；
+ * 止损保护未核实时报 UNKNOWN，不再把「没查到」当成「裸仓」；
+ * 缺少计划持有时间或开仓时间时也不再默认「未超时」。</p>
  */
 public final class CoinHealthRules {
 
-    /** 击穿概率阈值：达到即 CRITICAL（服务端还有持续性确认兜着，不会单轮生效）。 */
     public static final double P_CRITICAL = 0.05d;
-
-    /** 击穿概率阈值：达到即 WATCH（先看着，不动作）。 */
     public static final double P_WATCH = 0.02d;
-
-    /** 止损击穿概率达到即 WARN。止损比强平可以更早被提示，因为它的处置成本低得多。 */
     public static final double P_STOP_WARN = 0.30d;
-
-    /** 浮亏折波动倍数的告警门槛。 */
     public static final double MARGIN_EROSION_WARN = 2d;
     public static final double MARGIN_EROSION_CRITICAL = 3d;
-
-    /** 资金费折年化超过这个比例才算「显著放血」。 */
     public static final double FUNDING_ANNUAL_WARN = 0.30d;
-
-    /** 距下一次结算少于该毫秒数才提示资金费（快结算了才有意义）。 */
+    /** 持仓期内累计净支出的资金费达到保证金的该比例即提示（WATCH）。 */
+    public static final double FUNDING_CUMULATIVE_MARGIN_WARN = 0.01d;
     public static final long FUNDING_SETTLE_WINDOW_MS = 30L * 60_000L;
-
-    /** 行情陈旧判据：实际间隔超过「自身典型间隔」的倍数。 */
     public static final double STALE_MULTIPLE = 3d;
-
-    /** 行情陈旧判据的绝对上限：再慢也不许超过这个时长仍算新鲜。 */
     public static final long STALE_ABSOLUTE_MS = 15L * 60_000L;
+    /** 盘口深度相对正常水平低于该比例视为流动性恶化。 */
+    public static final double DEPTH_RATIO_WARN = 0.5d;
+    /** 退出冲击成本超过该基点视为流动性恶化。 */
+    public static final double EXIT_IMPACT_WARN_BPS = 50d;
 
     private CoinHealthRules() {
     }
 
-    /** 跑完该币的全部规则。始终返回全部规则的结果（含 OK），绝不省略。 */
     public static List<RuleResult> evaluate(CoinContext ctx) {
         List<RuleResult> out = new ArrayList<>();
         out.add(stale(ctx));
@@ -58,45 +45,31 @@ public final class CoinHealthRules {
         return out;
     }
 
-    // ---------------------------------------------------------------- 行情陈旧
-
-    /**
-     * 行情陈旧。
-     *
-     * <p>这一条必须排在最前面，因为它是所有距离判断的前提。判据用「该币自身的历史更新间隔」而不是全局，
-     * 冷门币十分钟一根是正常的，热门币十分钟没动就有问题。命中时只能报 UNKNOWN——
-     * 拿旧价算出来的距离不是风险，是幻觉。</p>
-     */
+    /** 行情陈旧：优先用标记价自身时间戳；没有时才回退到 K 线时间。 */
     static RuleResult stale(CoinContext ctx) {
         String id = HealthRules.POS_PRICE_STALE;
         String kind = HealthObjectKind.COIN;
-        if (ctx.lastKlineTsMs() <= 0L) {
-            return RuleResult.unknown(id, kind, ctx.instId(), "没有该币的 K 线记录，无法判断行情是否新鲜",
-                    RuleResult.map("lastKlineTsMs", ctx.lastKlineTsMs()));
+        long ts = ctx.markTsMs() > 0L ? ctx.markTsMs() : ctx.lastKlineTsMs();
+        String source = ctx.markTsMs() > 0L ? "mark" : "kline";
+        if (ts <= 0L) {
+            return RuleResult.unknown(id, kind, ctx.instId(), "没有标记价或 K 线时间，无法判断行情是否新鲜",
+                    RuleResult.map("markTsMs", ctx.markTsMs(), "lastKlineTsMs", ctx.lastKlineTsMs()));
         }
-        long age = ctx.nowMs() - ctx.lastKlineTsMs();
+        long age = ctx.nowMs() - ts;
         long typical = ctx.expectedIntervalMs() > 0L ? ctx.expectedIntervalMs() : 60_000L;
         long allowed = Math.min(STALE_ABSOLUTE_MS, Math.max(typical * 3L, (long) (typical * STALE_MULTIPLE)));
         Map<String, Object> metric = RuleResult.map("ageMs", age, "typicalIntervalMs", typical,
-                "allowedMs", allowed, "lastKlineTsMs", ctx.lastKlineTsMs());
+                "allowedMs", allowed, "markTsMs", ctx.markTsMs(), "lastKlineTsMs", ctx.lastKlineTsMs(),
+                "tsSource", source);
         if (age > allowed) {
             return RuleResult.unknown(id, kind, ctx.instId(),
-                    "该币行情已 " + (age / 1000L) + " 秒未更新（自身典型间隔 " + (typical / 1000L) + " 秒），"
+                    "行情已 " + (age / 1000L) + " 秒未更新（自身典型间隔 " + (typical / 1000L) + " 秒），"
                             + "此刻的距离判断不可信", metric);
         }
         return RuleResult.ok(id, kind, ctx.instId(), "行情新鲜，距上次更新 " + (age / 1000L) + " 秒", metric);
     }
 
-    // ---------------------------------------------------------------- 距强平
-
-    /**
-     * 距强平。
-     *
-     * <p>两条判据任一命中即报：
-     * ① <b>概率</b>：按本币波动折算，未来 H 小时内触及强平价的概率；
-     * ② <b>绝对底线</b>：距离小于「维持保证金率 × 杠杆」的两倍。第二条与波动无关，是纯数学硬边界——
-     * 到这个位置，任何一点插针都可能直接触发，不该再等波动率算完。</p>
-     */
+    /** 距强平：概率 + 2×mmr×杠杆硬底线；硬底线是数学事实，不接受数据质量降级。 */
     static RuleResult liquidationProximity(CoinContext ctx) {
         String id = HealthRules.POS_LIQ_PROXIMITY;
         String kind = HealthObjectKind.COIN;
@@ -116,7 +89,6 @@ public final class CoinHealthRules {
                 "absoluteFloorPct", absoluteFloor * 100d, "mmr", mmr, "leverage", ctx.leverage(),
                 "profileVersion", ctx.profile() == null ? null : ctx.profile().profileVersion());
         if (onAbsoluteFloor) {
-            // 绝对底线不参与概率折算，也不接受数据质量降级——它就是数学事实。
             return new RuleResult(id, kind, ctx.instId(), HealthLevel.CRITICAL, DataQuality.GOOD, true, k, p,
                     "距强平 " + pct(dist) + " 已低于硬底线 " + pct(absoluteFloor) + "（2×mmr×杠杆），任何插针都可能直接触发",
                     metric);
@@ -131,22 +103,32 @@ public final class CoinHealthRules {
         return RuleResult.of(id, kind, ctx.instId(), level, ctx.dataQuality(), k, p, message, metric);
     }
 
-    // ---------------------------------------------------------------- 距止损
-
-    /** 距止损：用与强平同一套概率折算，只是阈值更宽松（止损是主动边界，被碰到是正常交易的一部分）。 */
+    /** 距止损：无止损不适用；保护未核实报 UNKNOWN；止损晚于强平是 CRITICAL。 */
     static RuleResult stopProximity(CoinContext ctx) {
         String id = HealthRules.POS_STOP_PROXIMITY;
         String kind = HealthObjectKind.COIN;
         if (!ctx.hasStop() || !(ctx.stopPx() > 0d)) {
-            return RuleResult.ok(id, kind, ctx.instId(), "该持仓没有止损价（机器人策略以强平为唯一出口）",
-                    RuleResult.map("stopPx", ctx.stopPx()));
+            if (!ctx.protectionKnown()) {
+                return RuleResult.unknown(id, kind, ctx.instId(), "尚未核实该仓的止损保护单，无法判断距止损",
+                        RuleResult.map("protectionKnown", false, "hasStop", ctx.hasStop()));
+            }
+            return RuleResult.ok(id, kind, ctx.instId(), "该持仓没有止损价，距止损规则不适用",
+                    RuleResult.map("applicable", false, "hasStop", false, "stopPx", ctx.stopPx()));
         }
+        boolean stopBehindLiq = ctx.liqPx() > 0d
+                && ((ctx.longSide() && ctx.stopPx() <= ctx.liqPx())
+                        || (!ctx.longSide() && ctx.stopPx() >= ctx.liqPx()));
         double dist = ctx.distToStopFrac();
         double sigma = ctx.sigma1hFrac();
         double k = ProbMath.k(dist, sigma, ProbMath.DEFAULT_HORIZON_HOURS);
         double p = ProbMath.twoSidedTail(k);
         Map<String, Object> metric = RuleResult.map("distToStopPct", dist * 100d, "stopPx", ctx.stopPx(),
-                "markPx", ctx.markPx(), "sigma1hPct", sigma * 100d, "k", k, "p", p);
+                "markPx", ctx.markPx(), "liqPx", ctx.liqPx(), "sigma1hPct", sigma * 100d, "k", k, "p", p);
+        if (stopBehindLiq) {
+            return new RuleResult(id, kind, ctx.instId(), HealthLevel.CRITICAL, DataQuality.GOOD, false, k, p,
+                    "止损价 " + round(ctx.stopPx()) + " 位于强平价 " + round(ctx.liqPx()) + " 之外，强平会先于止损触发",
+                    metric);
+        }
         if (Double.isNaN(p)) {
             return RuleResult.unknown(id, kind, ctx.instId(), "该币波动率不可用，无法计算距止损的击穿概率", metric);
         }
@@ -155,14 +137,7 @@ public final class CoinHealthRules {
                 "距止损 " + pct(dist) + "，未来 4 小时触及概率 " + round(p * 100d) + "%", metric);
     }
 
-    // ---------------------------------------------------------------- 浮亏侵蚀
-
-    /**
-     * 浮亏相对波动。
-     *
-     * <p>核心是「这笔亏损相对于这个币在持仓期间能走出的正常波动有多大」。
-     * 同一个 −8%，对一个两小时里 σ 就有 3% 的小币只是噪声，对一个 σ 只有 0.4% 的大币已经是异常。</p>
-     */
+    /** 浮亏相对波动：unrealizedPnlPct 是百分数，预期波动也换算成百分数。 */
     static RuleResult marginErosion(CoinContext ctx) {
         String id = HealthRules.POS_MARGIN_EROSION;
         String kind = HealthObjectKind.COIN;
@@ -173,8 +148,6 @@ public final class CoinHealthRules {
             return RuleResult.unknown(id, kind, ctx.instId(), "该币波动率不可用，无法衡量浮亏相对幅度",
                     RuleResult.map("unrealizedPnlPct", ctx.unrealizedPnlPct()));
         }
-        // 单位必须对齐：unrealizedPnlPct 是百分数（-8 表示 −8%），所以正常波动也换成百分数再相除。
-        // 早先误用 sigma 的小数形式（0.004）当分母，导致每笔浮亏都被算成上千个标准差。
         double expectedMovePct = sigma * 100d * Math.sqrt(held);
         double n = loss / expectedMovePct;
         Map<String, Object> metric = RuleResult.map("unrealizedPnlPct", ctx.unrealizedPnlPct(),
@@ -188,69 +161,33 @@ public final class CoinHealthRules {
                 "浮亏 " + pct(loss) + " 相当于持仓 " + round(held) + " 小时内正常波动的 " + round(n) + " 倍", metric);
     }
 
-    // ---------------------------------------------------------------- 超时持仓
-
-    /**
-     * 无止损裸仓。
-     *
-     * <p>为什么单独成一条而不是塞进「距止损」：距止损规则的前提是止损价存在，止损不存在时它只能沉默，
-     * 沉默在页面上等于安全。这条规则把「看不见边界」本身报出来——它是可操作的信息（去挂一个止损，
-     * 或者承认自己在赌方向），而不是一个可以被概率稀释的风险。</p>
-     *
-     * <p>级别封顶 WATCH：看不到止损不等于一定危险，很多网格/马丁仓位本来就是以强平为出口。
-     * 需要真报警时它会被 {@link HealthArbiter} 按持续性确认升级，而不是一上线就刷屏。</p>
-     */
-    public static RuleResult noProtection(CoinContext ctx) {
-        String id = HealthRules.POS_NO_PROTECTION;
-        String kind = HealthObjectKind.COIN;
-        Map<String, Object> metric = RuleResult.map("hasStop", ctx.hasStop(), "stopPx", ctx.stopPx(),
-                "leverage", ctx.leverage(), "distToLiqPct", ctx.distToLiqFrac() * 100d);
-        if (ctx.hasStop()) {
-            return RuleResult.ok(id, kind, ctx.instId(), "有止损价 " + round(ctx.stopPx()) + "，风险边界明确",
-                    metric);
-        }
-        if (!(ctx.markPx() > 0d)) {
-            return RuleResult.unknown(id, kind, ctx.instId(), "拿不到标记价，无法描述该仓的退出路径", metric);
-        }
-        return RuleResult.of(id, kind, ctx.instId(), HealthLevel.WATCH, ctx.dataQuality(), Double.NaN, Double.NaN,
-                "该仓没有止损价，距强平 " + round(ctx.distToLiqFrac() * 100d) + "%（" + round(ctx.leverage())
-                        + " 倍杠杆）是唯一的风险边界", metric);
-    }
-
-    /**
-     * 持仓超时且无趋势。
-     *
-     * <p>只有「超时」还不够——趋势单持有久一点是正常的。
-     * 加上效率比条件，判断的是「时间过去了但价格没有走出方向」，那是资金被无效占用。</p>
-     */
+    /** 持仓超时且无趋势：缺少计划持有时间或开仓时间时报 UNKNOWN，不默认 OK。 */
     static RuleResult holdTimeout(CoinContext ctx) {
         String id = HealthRules.POS_HOLD_TIMEOUT;
         String kind = HealthObjectKind.COIN;
         double held = ctx.heldHours();
         double er = ctx.er30m();
         Map<String, Object> metric = RuleResult.map("heldHours", held, "maxHoldHours", ctx.maxHoldHours(),
-                "er30m", er);
-        if (!(ctx.maxHoldHours() > 0d) || held < ctx.maxHoldHours()) {
+                "openedAtMs", ctx.openedAtMs(), "er30m", er);
+        if (!(ctx.maxHoldHours() > 0d) || ctx.openedAtMs() <= 0L) {
+            return RuleResult.unknown(id, kind, ctx.instId(), "缺少开仓时间或计划持有时间，无法判断是否超时", metric);
+        }
+        if (held < ctx.maxHoldHours()) {
             return RuleResult.ok(id, kind, ctx.instId(), "持仓 " + round(held) + " 小时，未超时", metric);
         }
-        boolean flat = Double.isFinite(er) && er < 0.2d;
+        if (!Double.isFinite(er)) {
+            return RuleResult.unknown(id, kind, ctx.instId(), "已超时但缺少效率比数据，无法判断是否仍有趋势", metric);
+        }
+        boolean flat = er < 0.2d;
         if (!flat) {
-            return RuleResult.ok(id, kind, ctx.instId(), "已超时但仍有趋势（效率比 " + round(er) + "），继续持有合理",
-                    metric);
+            return RuleResult.ok(id, kind, ctx.instId(), "已超时但仍有趋势（效率比 " + round(er) + "），继续持有合理", metric);
         }
         return RuleResult.of(id, kind, ctx.instId(), HealthLevel.WATCH, ctx.dataQuality(), Double.NaN, Double.NaN,
                 "持仓 " + round(held) + " 小时已超计划 " + round(ctx.maxHoldHours()) + " 小时，且效率比仅 "
                         + round(er) + "（价格原地打转）", metric);
     }
 
-    // ---------------------------------------------------------------- 资金费
-
-    /**
-     * 资金费持续不利。
-     *
-     * <p>三重条件同时满足才提示：费率折算年化够高、处于该币自身的历史高位、且即将结算。
-     * 只看绝对费率会误报——很多小币的费率长期就在 0.01% 以上，那是常态而不是风险。</p>
-     */
+    /** 资金费持续不利。 */
     static RuleResult fundingBleed(CoinContext ctx) {
         String id = HealthRules.POS_FUNDING_BLEED;
         String kind = HealthObjectKind.COIN;
@@ -268,26 +205,33 @@ public final class CoinHealthRules {
         Map<String, Object> metric = RuleResult.map("fundingRate", rate, "headwindPer8h", headwind,
                 "annualizedPct", annual * 100d, "fundingPctl50", pctl,
                 "fundingPctl95", ctx.profile() == null ? null : ctx.profile().fundingPctl95(),
-                "untilSettleMs", untilSettle);
+                "untilSettleMs", untilSettle,
+                "fundingHistoryKnown", ctx.fundingHistoryKnown(),
+                "fundingCumulativeHeadwindPct", ctx.fundingCumulativeHeadwind() == null ? null
+                        : ctx.fundingCumulativeHeadwind() * 100d,
+                "fundingCumulativeMarginPct", ctx.fundingCumulativeHeadwind() == null || !(ctx.marginUsd() > 0d)
+                        ? null : ctx.fundingCumulativeHeadwind() * ctx.notionalUsd() / ctx.marginUsd() * 100d);
         boolean bleeding = annual > FUNDING_ANNUAL_WARN && extreme && untilSettle < FUNDING_SETTLE_WINDOW_MS
                 && untilSettle > 0L;
+        Double cumulative = ctx.fundingCumulativeHeadwind();
+        double cumulativeMargin = cumulative != null && ctx.marginUsd() > 0d
+                ? cumulative * ctx.notionalUsd() / ctx.marginUsd() : 0d;
+        boolean cumulativeBleed = ctx.fundingHistoryKnown() && cumulative != null && cumulative > 0d
+                && cumulativeMargin >= FUNDING_CUMULATIVE_MARGIN_WARN;
+        if (!bleeding && !cumulativeBleed) {
+            return RuleResult.ok(id, kind, ctx.instId(), "资金费折年化 " + round(annual * 100d) + "%，不构成显著拖累", metric);
+        }
         if (!bleeding) {
-            return RuleResult.ok(id, kind, ctx.instId(), "资金费折年化 " + round(annual * 100d) + "%，不构成显著拖累",
-                    metric);
+            return RuleResult.of(id, kind, ctx.instId(), HealthLevel.WATCH, ctx.dataQuality(), Double.NaN, Double.NaN,
+                    "持仓期内累计净支出资金费 " + round(cumulative * 100d) + "% 名义额（约 "
+                            + round(cumulativeMargin * 100d) + "% 保证金），持续侵蚀持仓收益", metric);
         }
         return RuleResult.of(id, kind, ctx.instId(), HealthLevel.WATCH, ctx.dataQuality(), Double.NaN, Double.NaN,
                 "持仓方向每 8 小时被抽 " + round(headwind * 100d) + "%（折年化 " + round(annual * 100d)
                         + "%），且将在 " + (untilSettle / 60_000L) + " 分钟后结算", metric);
     }
 
-    // ---------------------------------------------------------------- 流动性
-
-    /**
-     * 盘口恶化。
-     *
-     * <p>这条规则的处置方向与其它规则相反：它命中时不是催你平仓，而是<b>禁止</b>本轮自动平仓。
-     * 薄盘里市价止损的滑点可能比止损本身亏得更多，那才是真正的损失来源。</p>
-     */
+    /** 盘口恶化：点差极值、深度不足或退出冲击过高；命中时禁止自动平仓。 */
     static RuleResult liquidityDegrade(CoinContext ctx) {
         String id = HealthRules.POS_LIQUIDITY_DEGRADE;
         String kind = HealthObjectKind.COIN;
@@ -298,20 +242,54 @@ public final class CoinHealthRules {
         }
         double med = ctx.profile().spreadBpsMed();
         Double p99 = ctx.profile().spreadBpsP99();
+        Double depthRatio = ctx.profile().depthRatio();
+        Double exitImpactBps = ctx.profile().exitImpactBps();
         Map<String, Object> metric = RuleResult.map("spreadNowBps", now, "spreadMedBps", med, "spreadP99Bps", p99,
-                "depthRatio", ctx.profile().depthRatio(), "exitImpactBps", ctx.profile().exitImpactBps());
+                "depthRatio", depthRatio, "exitImpactBps", exitImpactBps);
         boolean widenedVsMedian = med > 0d && now > 2d * med;
         boolean aboveP99 = p99 != null && p99 > 0d && now > p99;
-        if (!(widenedVsMedian && aboveP99)) {
+        boolean thinDepth = depthRatio != null && depthRatio > 0d && depthRatio < DEPTH_RATIO_WARN;
+        boolean highImpact = exitImpactBps != null && exitImpactBps > EXIT_IMPACT_WARN_BPS;
+        if (!(widenedVsMedian && aboveP99) && !thinDepth && !highImpact) {
             return RuleResult.ok(id, kind, ctx.instId(), "点差 " + round(now) + " bps，处于正常区间（中位 "
                     + round(med) + " bps）", metric);
         }
+        String reason = thinDepth || highImpact
+                ? "深度比 " + round(depthRatio == null ? 0d : depthRatio) + "、退出冲击 "
+                        + round(exitImpactBps == null ? 0d : exitImpactBps) + " bps"
+                : "点差扩到 " + round(now) + " bps（中位 " + round(med) + " bps，历史 p99 "
+                        + round(p99 == null ? 0d : p99) + " bps）";
         return RuleResult.of(id, kind, ctx.instId(), HealthLevel.WARN, ctx.dataQuality(), Double.NaN, Double.NaN,
-                "点差扩到 " + round(now) + " bps（中位 " + round(med) + " bps，历史 p99 " + round(p99 == null ? 0d : p99)
-                        + " bps），本轮禁止自动平仓以免滑点超过止损", metric);
+                reason + "，本轮禁止自动平仓以免滑点超过止损", metric);
     }
 
-    // ---------------------------------------------------------------- 小工具
+    /** 没有止损的裸仓：未核实报 UNKNOWN；确认无保护 WATCH，临近强平 WARN。 */
+    public static RuleResult noProtection(CoinContext ctx) {
+        String id = HealthRules.POS_NO_PROTECTION;
+        String kind = HealthObjectKind.COIN;
+        Map<String, Object> metric = RuleResult.map("hasStop", ctx.hasStop(), "stopPx", ctx.stopPx(),
+                "protectionKnown", ctx.protectionKnown(), "leverage", ctx.leverage(),
+                "distToLiqPct", ctx.distToLiqFrac() * 100d);
+        if (ctx.hasStop()) {
+            return RuleResult.ok(id, kind, ctx.instId(), "有止损价 " + round(ctx.stopPx()) + "，风险边界明确", metric);
+        }
+        if (!ctx.protectionKnown()) {
+            return RuleResult.unknown(id, kind, ctx.instId(), "尚未核实该仓是否挂有止损保护单", metric);
+        }
+        if (!(ctx.markPx() > 0d)) {
+            return RuleResult.unknown(id, kind, ctx.instId(), "拿不到标记价，无法描述该仓的退出路径", metric);
+        }
+        double dist = ctx.distToLiqFrac();
+        double mmr = ctx.mmr() > 0d ? ctx.mmr() : StressEngine.DEFAULT_MMR;
+        double floor = 2d * mmr * Math.max(1d, ctx.leverage());
+        double sigma = ctx.sigma1hFrac();
+        double p = sigma > 0d ? ProbMath.twoSidedTail(ProbMath.k(dist, sigma, ProbMath.DEFAULT_HORIZON_HOURS)) : Double.NaN;
+        boolean nearLiq = Double.isFinite(dist) && (dist < floor || (!Double.isNaN(p) && p >= P_WATCH));
+        String level = nearLiq ? HealthLevel.WARN : HealthLevel.WATCH;
+        return RuleResult.of(id, kind, ctx.instId(), level, ctx.dataQuality(), Double.NaN, p,
+                "该仓没有止损价，距强平 " + round(dist * 100d) + "%（" + round(ctx.leverage())
+                        + " 倍杠杆）是唯一的风险边界" + (nearLiq ? "，且已临近强平" : ""), metric);
+    }
 
     private static String pct(double frac) {
         return round(frac * 100d) + "%";

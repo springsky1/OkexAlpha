@@ -13,14 +13,17 @@ import org.springframework.stereotype.Service;
 
 import com.okexalpha.client.OkxTradeClient;
 import com.okexalpha.domain.CoinProfile;
+import com.okexalpha.domain.KlineRow;
 import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.error.BadRequestException;
+import com.okexalpha.repository.KlineRepository;
 import com.okexalpha.repository.ShadowRepository;
 import com.okexalpha.repository.StrategyRepository;
 import com.okexalpha.service.strategy.shadow.ShadowEngine;
 import com.okexalpha.strategy.engine.ShadowSizing;
 import com.okexalpha.strategy.engine.StrategyParams;
 import com.okexalpha.strategy.health.CoinProfileService;
+import com.okexalpha.strategy.health.EntryDirectionGate;
 import com.okexalpha.strategy.health.LayerStepPolicy;
 
 import tools.jackson.databind.JsonNode;
@@ -53,6 +56,8 @@ public class MartingaleBotService {
 
     /** 官方合约马丁（DCA）的 algoOrdType。 */
     public static final String ALGO_TYPE_CONTRACT_DCA = "contract_dca";
+    /** cycle-list 一次最多 100 条；子订单接口必须先拿到 cycleId 才能查某轮明细。 */
+    private static final int DCA_CYCLE_PAGE_LIMIT = 100;
     /**
      * 官方合约马丁首单金额下限（USDT）：实测 initOrdAmt=1 会被拒（sCode=1 且 sMsg 为空，极易误判成参数错），
      * initOrdAmt=2 起可用；因此低于 2U 一律抬到 2U，保证「按平台最低金额」不会因低于官方机器人门槛而失败。
@@ -78,20 +83,33 @@ public class MartingaleBotService {
      */
     private final CoinProfileService coinProfileService;
 
+    /**
+     * 开仓前的方向确认数据源（可缺省）：取不到就跳过闸门，行为与旧版一致。
+     * 可为 null：单测里的 4/5 参构造不注入它。
+     */
+    private final KlineRepository klineRepository;
+
     public MartingaleBotService(OkxTradeClient tradeClient, ShadowRepository shadowRepository,
             StrategyRepository strategyRepository, ShadowEngine shadowEngine) {
-        this(tradeClient, shadowRepository, strategyRepository, shadowEngine, null);
+        this(tradeClient, shadowRepository, strategyRepository, shadowEngine, null, null);
+    }
+
+    public MartingaleBotService(OkxTradeClient tradeClient, ShadowRepository shadowRepository,
+            StrategyRepository strategyRepository, ShadowEngine shadowEngine,
+            CoinProfileService coinProfileService) {
+        this(tradeClient, shadowRepository, strategyRepository, shadowEngine, coinProfileService, null);
     }
 
     @Autowired
     public MartingaleBotService(OkxTradeClient tradeClient, ShadowRepository shadowRepository,
             StrategyRepository strategyRepository, ShadowEngine shadowEngine,
-            CoinProfileService coinProfileService) {
+            CoinProfileService coinProfileService, KlineRepository klineRepository) {
         this.tradeClient = tradeClient;
         this.shadowRepository = shadowRepository;
         this.strategyRepository = strategyRepository;
         this.shadowEngine = shadowEngine;
         this.coinProfileService = coinProfileService;
+        this.klineRepository = klineRepository;
     }
 
     // ------------------------------------------------------------------ 只读
@@ -121,12 +139,47 @@ public class MartingaleBotService {
         return tradeClient.dcaPositionDetails(ALGO_TYPE_CONTRACT_DCA, algoId);
     }
 
-    /** 某机器人的子订单（每笔加仓 / 止盈的成交明细）。 */
+    /** 某机器人的全部子订单（跨所有历史周期，按周期列表逐个拉取）；用于详情页成交明细。 */
     public List<JsonNode> subOrders(String algoId) {
         if (algoId == null || algoId.isBlank()) {
             throw new BadRequestException("algoId is required");
         }
-        return tradeClient.dcaSubOrders(ALGO_TYPE_CONTRACT_DCA, algoId, null);
+        List<JsonNode> cycles = tradeClient.dcaCycles(ALGO_TYPE_CONTRACT_DCA, algoId, DCA_CYCLE_PAGE_LIMIT);
+        if (cycles == null || cycles.isEmpty()) {
+            return List.of();
+        }
+        List<JsonNode> out = new ArrayList<>();
+        for (JsonNode cycle : cycles) {
+            if (cycle == null) {
+                continue;
+            }
+            String cycleId = cycle.path("cycleId").asString("").trim();
+            if (cycleId.isEmpty()) {
+                continue;
+            }
+            List<JsonNode> orders = tradeClient.dcaSubOrders(ALGO_TYPE_CONTRACT_DCA, algoId, cycleId);
+            if (orders != null && !orders.isEmpty()) {
+                out.addAll(orders);
+            }
+        }
+        return out;
+    }
+
+    /** 当前周期的子订单；给运行列表的停滞时间用，只发 2 次接口（周期列表 limit=1 + 当前周期订单）。 */
+    public List<JsonNode> currentCycleSubOrders(String algoId) {
+        if (algoId == null || algoId.isBlank()) {
+            throw new BadRequestException("algoId is required");
+        }
+        List<JsonNode> cycles = tradeClient.dcaCycles(ALGO_TYPE_CONTRACT_DCA, algoId, 1);
+        if (cycles == null || cycles.isEmpty() || cycles.get(0) == null) {
+            return List.of();
+        }
+        String cycleId = cycles.get(0).path("cycleId").asString("").trim();
+        if (cycleId.isEmpty()) {
+            return List.of();
+        }
+        List<JsonNode> orders = tradeClient.dcaSubOrders(ALGO_TYPE_CONTRACT_DCA, algoId, cycleId);
+        return orders == null ? List.of() : orders;
     }
 
     // ------------------------------------------------------------------ 下单/停止
@@ -144,6 +197,7 @@ public class MartingaleBotService {
         out.put("body", plan.body());
         out.put("params", plan.paramsMap());
         out.put("notice", plan.notice());
+        out.put("directionGate", directionGate(plan.instId(), paramsOf(strategyId)));
         return out;
     }
 
@@ -154,6 +208,21 @@ public class MartingaleBotService {
      * 按 {@link #INIT_ORD_AMT_ESCALATIONS} 逐档抬高金额重试，避免整批因为「最小金额买不到 1 张」而中断。</p>
      */
     public Map<String, Object> create(String instId, Long strategyId, Double initOrdAmtOverride) {
+        return create(instId, strategyId, initOrdAmtOverride, false);
+    }
+
+    /**
+     * 带「方向确认闸」的真实创建：先判该币最近 72 小时 1H 走势，不通过就直接拒绝（不花钱、不下单）。
+     *
+     * <p>{@code skipGate} 只给诊断/回放用，正常批量开单不允许绕过。</p>
+     */
+    public Map<String, Object> create(String instId, Long strategyId, Double initOrdAmtOverride, boolean skipGate) {
+        if (!skipGate) {
+            EntryDirectionGate.Decision gate = directionGate(instId, paramsOf(strategyId));
+            if (gate != null && !gate.allowed()) {
+                throw new BadRequestException("方向确认未通过：" + gate.reason() + "（" + instId + "）");
+            }
+        }
         RuntimeException last = null;
         for (double escalation : INIT_ORD_AMT_ESCALATIONS) {
             Plan plan = plan(instId, strategyId, initOrdAmtOverride, escalation);
@@ -251,17 +320,46 @@ public class MartingaleBotService {
         double perContractUsd = ShadowSizing.perContractUsd(ctVal, refPx, inverse);
         double minNotionalUsd = perContractUsd * Math.max(minSz, 0d);
         int lever = Math.max(1, params.leverage());
-        // 合约马丁的金额字段是保证金：最小下单名义 / 杠杆。
-        double minMarginUsd = minNotionalUsd / lever;
-        double factor = Math.max(1d, escalation);
-        double initOrdAmt = initOrdAmtOverride != null && initOrdAmtOverride > 0d
-                ? Math.max(MIN_INIT_ORD_AMT_USD, round2(initOrdAmtOverride * factor))
-                : Math.max(MIN_INIT_ORD_AMT_USD, round2(minMarginUsd * factor));
-        double safetyOrdAmt = Math.max(MIN_INIT_ORD_AMT_USD, round2(initOrdAmt * Math.max(1d, params.layerScale())));
         int maxSafetyOrds = Math.max(0, Math.min(50, params.maxLayers() - 1));
         // 层距按本币波动决定（见 LayerStepPolicy）：固定的 3% 对 BTC 等于 6.7 倍小时波动（几天等不到第二层），
         // 对 1h 波动 3% 的小币只值 1 倍小时波动（几小时打满全部层位，满仓扛到强平）。
         LayerStepPolicy.Decision step = layerStep(id, params, lever);
+        List<String> structuralWarnings = new ArrayList<>(step.warnings());
+        double stepPct = step.stepPct();
+        double priceStopPct = params.stopLossPct() / Math.max(1, lever);
+        // 结构约束（2026-12-07 亏损归因）：加仓跨度 = 层距 × 加仓层数，必须显著小于止损价格幅度。
+        // 实测 BILL/ASTS 跨度 15.85% vs 止损 17%：最后一层刚好在止损前成交，满仓后只剩 1.15 点缓冲。
+        // 这里把跨度压到止损的 60% 以内——牺牲一点层距（更早成交），换止损前留足空间。
+        if (maxSafetyOrds > 0 && priceStopPct > 0d) {
+            double maxSpanPct = SPAN_TO_STOP_MAX_RATIO * priceStopPct;
+            double spanPct = stepPct * maxSafetyOrds;
+            if (spanPct > maxSpanPct + 1e-9) {
+                double capped = Math.max(LayerStepPolicy.MIN_STEP_PCT, maxSpanPct / maxSafetyOrds);
+                structuralWarnings.add("加仓跨度 " + round4(spanPct) + "% 超过止损价格 " + round4(priceStopPct)
+                        + "% 的 " + (int) Math.round(SPAN_TO_STOP_MAX_RATIO * 100) + "%（" + round4(maxSpanPct)
+                        + "%），层距由 " + round4(stepPct) + "% 收紧到 " + round4(capped) + "%");
+                stepPct = capped;
+            }
+        }
+        double pxSteps = stepPct / 100d;
+        // 金额口径（2026-12-05 实测修正）：官方对 initOrdAmt 没有全局 2U 门槛——TRUMP 用 0.04U 就能建仓。
+        // 真实下限是「最小张数保证金 × 1.5 向上取整到分」，加仓单还要覆盖到最后一层的价格跨度。
+        // 旧的 Math.max(2U, ...) 会把 ASTS（真实下限 0.14U）抬到 2U，整批规模放大 14 倍。
+        double factor = Math.max(1d, escalation);
+        double floorInitUsd = ShadowSizing.dcaInitMarginUsd(perContractUsd, minSz, lever);
+        double initOrdAmt;
+        if (initOrdAmtOverride != null && initOrdAmtOverride > 0d) {
+            // 显式指定金额时不抬到平台下限，但仍要满足官方硬性下限，否则必然被拒。
+            initOrdAmt = round2(Math.max(initOrdAmtOverride * factor, floorInitUsd));
+        } else {
+            initOrdAmt = round2(floorInitUsd * factor);
+        }
+        if (initOrdAmt < 0.01d) {
+            initOrdAmt = 0.01d;
+        }
+        // 加仓单：既要不低于「覆盖末层跨度」的下限，也要保持 layerScale 的几何放大。
+        double floorSafetyUsd = ShadowSizing.dcaSafetyMarginUsd(initOrdAmt, maxSafetyOrds, pxSteps);
+        double safetyOrdAmt = round2(Math.max(floorSafetyUsd, initOrdAmt * Math.max(1d, params.layerScale())));
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("algoOrdType", ALGO_TYPE_CONTRACT_DCA);
@@ -272,7 +370,7 @@ public class MartingaleBotService {
         body.put("maxSafetyOrds", String.valueOf(maxSafetyOrds));
         if (maxSafetyOrds > 0) {
             body.put("safetyOrdAmt", fmt(safetyOrdAmt));
-            body.put("pxSteps", fmtStep(step.stepPct() / 100d));
+            body.put("pxSteps", fmtStep(stepPct / 100d));
             body.put("pxStepsMult", fmt(PX_STEPS_MULT_DEFAULT));
             body.put("volMult", fmt(Math.max(1d, params.layerScale())));
         }
@@ -292,7 +390,7 @@ public class MartingaleBotService {
         paramsMap.put("side", params.side());
         paramsMap.put("leverage", lever);
         paramsMap.put("maxSafetyOrds", maxSafetyOrds);
-        paramsMap.put("pxSteps", fmtStep(step.stepPct() / 100d));
+        paramsMap.put("pxSteps", fmtStep(stepPct / 100d));
         paramsMap.put("pxStepsMult", fmt(PX_STEPS_MULT_DEFAULT));
         paramsMap.put("layerStepSource", step.source());
         paramsMap.put("layerStepConfiguredPct", step.configuredStepPct());
@@ -302,8 +400,8 @@ public class MartingaleBotService {
         if (step.stepsInSigma() != null) {
             paramsMap.put("stepsInSigma", step.stepsInSigma());
         }
-        if (!step.warnings().isEmpty()) {
-            paramsMap.put("layerStepWarnings", step.warnings());
+        if (!structuralWarnings.isEmpty()) {
+            paramsMap.put("layerStepWarnings", List.copyOf(structuralWarnings));
         }
         paramsMap.put("volMult", fmt(Math.max(1d, params.layerScale())));
         paramsMap.put("tpPct", fmt(params.takeProfitPct() / 100d));
@@ -314,6 +412,8 @@ public class MartingaleBotService {
         paramsMap.put("ctVal", ctVal);
         paramsMap.put("inverse", inverse);
         paramsMap.put("minNotionalUsd", round2(minNotionalUsd));
+        paramsMap.put("spanPct", round4(maxSafetyOrds * stepPct));
+        paramsMap.put("priceStopPct", round4(priceStopPct));
 
         double volMult = Math.max(1d, params.layerScale());
         double investmentUsd = investmentUsd(initOrdAmt, safetyOrdAmt, maxSafetyOrds, volMult);
@@ -322,13 +422,13 @@ public class MartingaleBotService {
 
         String notice = "首单保证金 " + fmt(initOrdAmt) + "U（平台最小下单名义 " + fmt(minNotionalUsd)
                 + "U / 杠杆 " + lever + "），加仓 " + maxSafetyOrds + " 层、每层 " + fmt(safetyOrdAmt)
-                + "U，加仓间距 " + fmtStep(step.stepPct() / 100d) + "×" + PX_STEPS_MULT_DEFAULT
+                + "U，加仓间距 " + fmtStep(stepPct / 100d) + "×" + PX_STEPS_MULT_DEFAULT
                 + (LayerStepPolicy.SOURCE_SIGMA.equals(step.source())
                         ? "（按该币 1h 波动 " + fmt(step.sigma1hPct()) + "% 的 2 倍确定）"
                         : "（配置值，该币波动样本不足）")
                 + "，止盈 " + fmt(params.takeProfitPct() / 100d) + "，止损 " + fmt(slPct(params))
                 + "，机器人总投入保证金 " + fmt(investmentUsd) + "U"
-                + (step.warnings().isEmpty() ? "" : "；注意：" + String.join("；", step.warnings()));
+                + (structuralWarnings.isEmpty() ? "" : "；注意：" + String.join("；", structuralWarnings));
         return new Plan(id, body, paramsMap, notice, round2(investmentUsd), round2(investmentUsd * lever));
     }
 
@@ -359,6 +459,66 @@ public class MartingaleBotService {
                 params.maxLayers());
     }
 
+    /**
+     * 方向确认闸（公开给 /bot/gate 与批量脚本预检）。
+     *
+     * <p>取该币最近 72 根 1H K 线，按 {@link EntryDirectionGate} 判断顺向开仓是否还成立。
+     * 没有注入 K 线仓库（单测）或该币无 1H 数据时返回 null（跳过闸门）/ 不通过。</p>
+     */
+    public EntryDirectionGate.Decision directionGate(String instId, Long strategyId) {
+        return directionGate(instId, paramsOf(strategyId));
+    }
+
+    public EntryDirectionGate.Decision directionGate(String instId, StrategyParams params) {
+        if (klineRepository == null || instId == null || instId.isBlank() || params == null) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        long from = now - EntryDirectionGate.DEFAULT_WINDOW_HOURS * 3_600_000L;
+        // 库里的 1H/15m 同步已经停摆（2026-12-12 实测 1H 最新只到 12-07，部分币停更在 11-30），
+        // 只有 1m/5m 是新鲜的。所以用 5m 现算 1H 桶：high/low 取极值、close 取桶内最后一根。
+        List<KlineRow> rows = klineRepository.query(instId.trim(), "5m", "CANDLE", from, now,
+                MAX_GATE_SOURCE_BARS, false);
+        List<EntryDirectionGate.Bar> bars = aggregateToHourly(rows);
+        if (bars.size() < EntryDirectionGate.MIN_BARS) {
+            return EntryDirectionGate.decide(params.side(), bars);
+        }
+        Long lastRowTs = rows.get(rows.size() - 1).tsMs();
+        long lastTs = lastRowTs == null ? 0L : lastRowTs;
+        if (now - lastTs > GATE_STALE_MS) {
+            return new EntryDirectionGate.Decision(false,
+                    "5m 行情陈旧（最新一根距现在 " + (now - lastTs) / 60_000L + " 分钟），无法确认方向",
+                    params.side(), bars.size(), Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN,
+                    EntryDirectionGate.DEFAULT_MAX_DRIFT_PCT);
+        }
+        return EntryDirectionGate.decide(params.side(), bars);
+    }
+
+    /** 把细粒度 K 线聚合成 1H 桶（按 ts 整除整点分组）：high/low 取极值，close 取桶内最后一根。 */
+    private static List<EntryDirectionGate.Bar> aggregateToHourly(List<KlineRow> rows) {
+        Map<Long, double[]> buckets = new java.util.LinkedHashMap<>();
+        for (KlineRow row : rows) {
+            Long tsMs = row.tsMs();
+            if (tsMs == null || row.high() == null || row.low() == null || row.close() == null) {
+                continue;
+            }
+            long bucket = tsMs / 3_600_000L;
+            double[] agg = buckets.get(bucket);
+            if (agg == null) {
+                buckets.put(bucket, new double[] { row.high(), row.low(), row.close() });
+            } else {
+                agg[0] = Math.max(agg[0], row.high());
+                agg[1] = Math.min(agg[1], row.low());
+                agg[2] = row.close();
+            }
+        }
+        List<EntryDirectionGate.Bar> bars = new ArrayList<>(buckets.size());
+        for (double[] agg : buckets.values()) {
+            bars.add(new EntryDirectionGate.Bar(agg[0], agg[1], agg[2]));
+        }
+        return bars;
+    }
+
     static double slPct(StrategyParams params) {
         double lever = Math.max(1d, params.leverage());
         return params.stopLossPct() / 100d / lever;
@@ -366,6 +526,15 @@ public class MartingaleBotService {
 
     /** 官方 pxStepsMult 在本地策略参数里没有对应维度，固定 1.0（等距加仓）。 */
     static final double PX_STEPS_MULT_DEFAULT = 1d;
+
+    /** 加仓跨度相对止损价格幅度的上限（0.6 = 60%）：留 40% 缓冲给止损。 */
+    static final double SPAN_TO_STOP_MAX_RATIO = 0.6d;
+
+    /** 方向闸取 5m 原始 K 线的上限（72h ≈ 864 根，留余量）。 */
+    static final int MAX_GATE_SOURCE_BARS = 1000;
+
+    /** 方向闸允许的最大数据滞后：超过就 fail-closed，不拿旧行情做判断。 */
+    static final long GATE_STALE_MS = 3_600_000L;
 
     private StrategyParams paramsOf(Long strategyId) {
         if (strategyId == null) {
@@ -407,6 +576,13 @@ public class MartingaleBotService {
 
     private static double round2(double value) {
         return Math.round(value * 100d) / 100d;
+    }
+
+    private static double round4(double value) {
+        if (!Double.isFinite(value)) {
+            return value;
+        }
+        return Math.round(value * 10000d) / 10000d;
     }
 
     private static String blankToNull(String value) {

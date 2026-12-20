@@ -1,0 +1,179 @@
+{
+ "generatedAt": "2026-12-05T02:27:59.226Z",
+ "out": {
+  "BTC-USDT": {
+   "coverageMin": 1432,
+   "baseRate": 0.115,
+   "nMinuteRows": 52,
+   "pctlScan": [
+    {
+     "pctile": 0.5,
+     "thrUsd": 0,
+     "n": 23,
+     "hitRate": 0.217,
+     "lift": 1.88,
+     "medianJump": 1.04,
+     "preRVmedian": 0.136
+    },
+    {
+     "pctile": 0.75,
+     "thrUsd": 25082,
+     "n": 13,
+     "hitRate": 0.308,
+     "lift": 2.67,
+     "medianJump": 0.85,
+     "preRVmedian": 0.137
+    },
+    {
+     "pctile": 0.9,
+     "thrUsd": 388556,
+     "n": 6,
+     "hitRate": 0.167,
+     "lift": 1.44,
+     "medianJump": 0.68,
+     "preRVmedian": 0.271
+    },
+    {
+     "pctile": 0.95,
+     "thrUsd": 440569,
+     "n": 3,
+     "hitRate": 0,
+     "lift": 0,
+     "medianJump": 0.63,
+     "preRVmedian": 0.304
+    },
+    {
+     "pctile": 0.99,
+     "thrUsd": 752811,
+     "n": 1,
+     "hitRate": 0,
+     "lift": 0,
+     "medianJump": 0.63,
+     "preRVmedian": 0.283
+    }
+   ],
+   "absScan": [
+    {
+     "thrUsd": 100000,
+     "n": 9,
+     "hitRate": 0.333,
+     "lift": 2.89,
+     "medianJump": 0.73,
+     "p90Jump": 1.95
+    },
+    {
+     "thrUsd": 250000,
+     "n": 7,
+     "hitRate": 0.286,
+     "lift": 2.48,
+     "medianJump": 0.73,
+     "p90Jump": 2.02
+    },
+    {
+     "thrUsd": 500000,
+     "n": 1,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 1000000,
+     "n": 1,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 2000000,
+     "n": 0,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 5000000,
+     "n": 0,
+     "note": "too few"
+    }
+   ]
+  },
+  "ETH-USDT": {
+   "coverageMin": 1432,
+   "baseRate": 0.174,
+   "nMinuteRows": 92,
+   "pctlScan": [
+    {
+     "pctile": 0.5,
+     "thrUsd": 0,
+     "n": 22,
+     "hitRate": 0.227,
+     "lift": 1.31,
+     "medianJump": 1.1,
+     "preRVmedian": 0.126
+    },
+    {
+     "pctile": 0.75,
+     "thrUsd": 0,
+     "n": 22,
+     "hitRate": 0.227,
+     "lift": 1.31,
+     "medianJump": 1.1,
+     "preRVmedian": 0.126
+    },
+    {
+     "pctile": 0.9,
+     "thrUsd": 19826,
+     "n": 10,
+     "hitRate": 0.2,
+     "lift": 1.15,
+     "medianJump": 0.96,
+     "preRVmedian": 0.13
+    },
+    {
+     "pctile": 0.95,
+     "thrUsd": 60351,
+     "n": 5,
+     "hitRate": 0.2,
+     "lift": 1.15,
+     "medianJump": 0.75,
+     "preRVmedian": 0.108
+    },
+    {
+     "pctile": 0.99,
+     "thrUsd": 333593,
+     "n": 1,
+     "hitRate": 0,
+     "lift": 0,
+     "medianJump": 0.31,
+     "preRVmedian": 1.094
+    }
+   ],
+   "absScan": [
+    {
+     "thrUsd": 100000,
+     "n": 4,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 250000,
+     "n": 2,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 500000,
+     "n": 0,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 1000000,
+     "n": 0,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 2000000,
+     "n": 0,
+     "note": "too few"
+    },
+    {
+     "thrUsd": 5000000,
+     "n": 0,
+     "note": "too few"
+    }
+   ]
+  }
+ }
+}

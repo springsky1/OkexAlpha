@@ -123,6 +123,101 @@ describe('OrdersView 本地镜像与勾选汇总', () => {
     mockAll()
   })
 
+  it('按币种分开汇总，手续费保留正负，胜率标明非零盈亏分母，切换标签不串选', async () => {
+    getMock.mockImplementation(path => Promise.resolve(path === EP.accountRunning ? runningEmpty : {
+      ...ordersPayload, items: [
+        { ...ordersPayload.items[0], feeCcy: 'USDT' },
+        { ...ordersPayload.items[1], feeCcy: 'USDC', instId: 'ETH-USDC-SWAP', fee: '0.2', pnl: '0' }
+      ]
+    }))
+    const w = mountView()
+    await flushPromises()
+    await w.get('[data-tab=pending]').trigger('click')
+    await flushPromises()
+    for (const box of w.findAll('#orders-pending-wrap tbody input')) await box.setValue(true)
+    const panel = w.get('#oc-selection')
+    expect(panel.text()).toContain('已选 2 笔')
+    expect(panel.text()).toMatch(/USDT.*-0.14.*\+2.26/)
+    expect(panel.text()).toMatch(/USDC.*\+0.20/)
+    expect(panel.text()).not.toContain('2.46')
+    expect(panel.text()).toContain('1 胜 / 1 笔')
+    expect(panel.text()).toContain('无非零盈亏')
+    await w.get('[data-tab=history]').trigger('click')
+    await flushPromises()
+    expect(w.find('#oc-selection').exists()).toBe(false)
+    await w.get('[data-tab=pending]').trigger('click')
+    expect(w.get('#oc-selection').text()).toContain('已选 2 笔')
+    w.unmount()
+  })
+
+  it('刷新镜像失败不丢上次勾选，重试成功清除消失项', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.get('[data-tab=pending]').trigger('click')
+    await flushPromises()
+    await w.get('#orders-pending-wrap tbody input').setValue(true)
+    const stamp = w.get('#orders-updated').text()
+    getMock.mockImplementation(() => Promise.reject(new Error('超时')))
+    await w.get('#orders-refresh').trigger('click')
+    await flushPromises()
+    expect(w.get('#orders-pending-wrap').text()).toContain('超时')
+    expect(w.get('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
+    expect(w.get('#orders-updated').text()).toBe(stamp)
+    expect(w.get('#oc-selection').text()).toContain('已选 1 笔')
+    getMock.mockImplementation(() => Promise.resolve(emptyPayload))
+    await w.get('#orders-pending-wrap button').trigger('click')
+    await flushPromises()
+    expect(w.find('#oc-selection').exists()).toBe(false)
+    expect(apiPost).toHaveBeenCalledTimes(2)
+    w.unmount()
+  })
+
+  it('费用异币或缺失不冒充零成本净收益', async () => {
+    getMock.mockImplementation(path => Promise.resolve(path === EP.accountRunning ? runningEmpty : {
+      ...ordersPayload, items: [
+        { ...ordersPayload.items[0], feeCcy: 'BTC' },
+        { ...ordersPayload.items[1], fee: null }
+      ]
+    }))
+    const w = mountView()
+    await flushPromises()
+    await w.get('[data-tab=pending]').trigger('click')
+    await flushPromises()
+    for (const box of w.findAll('#orders-pending-wrap tbody input')) await box.setValue(true)
+    const panel = w.get('#oc-selection')
+    expect(panel.text()).toContain('费用币种不同')
+    expect(panel.text()).toContain('缺少手续费')
+    expect(panel.text()).toContain('净收益暂不可算')
+    w.unmount()
+  })
+
+  it('快速切回时仅保留最后请求并显示币本位微额费用', async () => {
+    let resolve!: (value: unknown) => void
+    let count = 0
+    getMock.mockImplementation(path => {
+      if (path === EP.accountRunning) return Promise.resolve(runningEmpty)
+      if (path !== EXCHANGE_ORDERS) return Promise.resolve(emptyPayload)
+      if (++count === 1) return new Promise(done => { resolve = done })
+      return Promise.resolve({ items: [{ ...ordersPayload.items[0], instId: 'BTC-USD-SWAP', fee: '-0.00003', feeCcy: 'BTC', pnl: '0.00011' }] })
+    })
+    const w = mountView()
+    await flushPromises()
+    await w.get('[data-tab=pending]').trigger('click')
+    await flushPromises()
+    await w.get('[data-tab=bills]').trigger('click')
+    await w.get('[data-tab=pending]').trigger('click')
+    await flushPromises()
+    resolve(ordersPayload)
+    await flushPromises()
+    expect(w.get('#orders-pending-wrap').text()).toContain('BTC-USD-SWAP')
+    await w.get('#orders-pending-wrap tbody input').setValue(true)
+    const panel = w.get('#oc-selection')
+    expect(panel.text()).toContain('-0.00003')
+    expect(panel.text()).toContain('+0.00008')
+    expect(apiPost).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
   it('切到当前委托后自动同步一次，并从本地镜像读委托', async () => {
     const w = mountView()
     await flushPromises()
@@ -136,7 +231,7 @@ describe('OrdersView 本地镜像与勾选汇总', () => {
       instType: 'SWAP',
       limit: 100,
       offset: 0
-    })
+    }, expect.any(AbortSignal))
     expect(w.find('#orders-pending-wrap').text()).toContain('BTC-USDT-SWAP')
     w.unmount()
   })
