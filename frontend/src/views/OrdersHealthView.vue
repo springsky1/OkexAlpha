@@ -165,6 +165,23 @@ const sumAvailable = (pick: (r: Row) => unknown): number | null => {
 }
 const totalNotional = computed(() => sumAvailable((r) => extra(r, 'notionalUsd')))
 const totalUnrealized = computed(() => sumAvailable((r) => r.unrealizedPnlUsd))
+/* 马丁行的标记价：优先页面级批量标记价，接口缺失时退回持仓明细自带的值。 */
+const markPriceText = (row: Row): string => px(extra(row, 'markPx'))
+const szText = (row: Row): string => {
+  const v = num(extra(row, 'sz'))
+  return v === null ? '—' : v.toLocaleString('en-US', { maximumFractionDigits: 8 }) + ' 张'
+}
+const leverText = (row: Row): string => {
+  const v = num(extra(row, 'lever'))
+  return v === null ? '—' : v + 'x'
+}
+const positionNote = (row: Row): string => {
+  const status = String(extra(row, 'botPositionStatus') || '')
+  if (row.kind !== 'martingale') return ''
+  if (status === 'EMPTY') return '无持仓'
+  if (status === 'UNAVAILABLE' || status === 'TIMEOUT') return '持仓明细暂缺'
+  return ''
+}
 const totalPnl = computed(() => sumAvailable((r) => r.totalPnlUsd))
 const coins = computed(() => Array.from(new Set(items.value.map((r) => String(r.instId || '')).filter(Boolean))).sort())
 const filtered = computed(() => items.value.filter((r) => {
@@ -534,9 +551,12 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); if (hoverTimer) wind
             <td>{{ row.kind === 'perp' ? '永续' : '马丁' }}</td>
             <td><span class="mono">{{ row.instId || row.title }}</span><div class="muted small">{{ row.kind === 'martingale' ? row.key : row.side }}</div></td>
             <td>{{ row.side || '—' }}</td>
-            <td>{{ row.kind === 'perp' ? String(extra(row, 'sz') ?? '—') : '—' }}</td>
-            <td>{{ row.kind === 'perp' ? String(extra(row, 'lever') ?? '—') + 'x' : '—' }}</td>
-            <td>{{ row.kind === 'perp' ? px(extra(row, 'openAvgPx')) + ' / ' + px(extra(row, 'markPx')) : '—' }}</td>
+            <td>{{ szText(row) }}</td>
+            <td>{{ leverText(row) }}</td>
+            <td>
+              {{ px(extra(row, 'openAvgPx')) }} / {{ markPriceText(row) }}
+              <div v-if="positionNote(row)" class="muted small">{{ positionNote(row) }}</div>
+            </td>
             <td :title="openAgeTitle(row)">{{ openAgeText(row) }}</td>
             <td :title="stagnationTitle(row)"><div>{{ stagnationText(row) }}</div><div v-if="activityTypeOf(row)" class="muted small">{{ activityTypeOf(row) }}</div></td>
             <td>{{ money(row.investedUsd) }}</td>
@@ -586,6 +606,8 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); if (hoverTimer) wind
             <div><span>健康级别</span><b><span class="badge" :data-status="levelOf(selected)">{{ levelLabel(levelOf(selected)) }}</span></b></div>
             <div><span>驱动规则</span><b>{{ worstTitle(selected) }}</b></div>
             <div><span>保证金 / 名义</span><b>{{ money(selected.investedUsd) }} / {{ money(extra(selected, 'notionalUsd')) }}</b></div>
+            <div><span>方向 / 数量 / 杠杆</span><b>{{ selected.side || '—' }} · {{ szText(selected) }} · {{ leverText(selected) }}</b></div>
+            <div><span>开仓价 / 标记价</span><b>{{ px(extra(selected, 'openAvgPx')) }} / {{ markPriceText(selected) }}</b></div>
             <div><span>浮盈亏</span><b>{{ pnl(selected.unrealizedPnlUsd) }}</b></div>
             <div><span>总盈亏</span><b>{{ pnl(selected.totalPnlUsd) }}</b></div>
             <div><span>开仓时长</span><b :title="openAgeTitle(selected)">{{ openAgeText(selected) }}</b></div>

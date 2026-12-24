@@ -23,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import com.okexalpha.client.OkxApiClient;
 import com.okexalpha.domain.DcaBotRow;
 import com.okexalpha.domain.HealthStateRow;
 import com.okexalpha.domain.RunningEquityRecord;
@@ -82,6 +83,13 @@ public class RunningOrderService {
     private static final long BOT_ACTIVITY_TIMEOUT_MS = 9000L;
     private static final long BOT_ACTIVITY_TTL_MS = 60_000L;
     private static final long BOT_ACTIVITY_FAIL_TTL_MS = 15_000L;
+    /** 机器人持仓快照（position-details）成功缓存 30 秒；失败只缓存 15 秒，避免上游抖动时长时间空窗。 */
+    private static final long BOT_POSITION_TTL_MS = 30_000L;
+    private static final long BOT_POSITION_FAIL_TTL_MS = 15_000L;
+    private static final int BOT_POSITION_CONCURRENCY = 6;
+    private static final long BOT_POSITION_TIMEOUT_MS = 9000L;
+    /** 标记价按全市场一次拉取，30 秒内复用。 */
+    private static final long MARK_PRICE_TTL_MS = 30_000L;
     private static final int MAX_EQUITY_LIMIT = 2000;
 
     private final AccountService accountService;
@@ -90,17 +98,32 @@ public class RunningOrderService {
     private final RunningEquityRepository runningEquityRepository;
     /** 健康度跨轮状态：运行项那一行显示的风险快照就取这里，不重复跑规则、也不依赖体检是否刚跑过。 */
     private final HealthStateRepository healthStateRepository;
+    /** 官方标记价批量快照（一次 SWAP 查询）：机器人持仓只回 avgPx/notional，标记价要靠它。 */
+    private final OkxApiClient apiClient;
     /** 马丁子订单活动时间缓存：避免每次列表刷新都对每台机器人重复打上游。 */
     private final Map<String, CachedBotActivity> botActivityCache = new ConcurrentHashMap<>();
+    /** 机器人持仓快照缓存：position-details 是每台一请求，页面 60 秒刷新不必每轮都打满上游。 */
+    private final Map<String, CachedBotPosition> botPositionCache = new ConcurrentHashMap<>();
+    private volatile long markPriceExpiresAtMs;
+    private volatile Map<String, Double> markPriceCache = Map.of();
 
     public RunningOrderService(AccountService accountService, DcaBotRepository dcaBotRepository,
             MartingaleBotService martingaleBotService, RunningEquityRepository runningEquityRepository,
             HealthStateRepository healthStateRepository) {
+        this(accountService, dcaBotRepository, martingaleBotService, runningEquityRepository, healthStateRepository,
+                null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public RunningOrderService(AccountService accountService, DcaBotRepository dcaBotRepository,
+            MartingaleBotService martingaleBotService, RunningEquityRepository runningEquityRepository,
+            HealthStateRepository healthStateRepository, OkxApiClient apiClient) {
         this.accountService = accountService;
         this.dcaBotRepository = dcaBotRepository;
         this.martingaleBotService = martingaleBotService;
         this.runningEquityRepository = runningEquityRepository;
         this.healthStateRepository = healthStateRepository;
+        this.apiClient = apiClient;
     }
 
     // ------------------------------------------------------------------ 列表
@@ -349,52 +372,71 @@ public class RunningOrderService {
         }
 
         Set<String> seen = new LinkedHashSet<>();
-        // 官方 ongoing 先出：本地账本里可能存着早就停掉的历史行，先让本地行占名额会把官方新机器人挤出列表。
-        // 本地行的元数据（instId / 方向 / 状态 / 投入）仍然优先 —— 那是我们自己下注时记的原始值。
         Map<String, DcaBotRow> localById = new LinkedHashMap<>();
         for (DcaBotRow bot : locals) {
             localById.put(bot.algoId(), bot);
         }
-        Map<String, Activity> botActivities = fetchBotActivities(
-                official.keySet().stream().limit(Math.max(limit, 0)).toList());
+        // 先把官方 ongoing 与本地账本的元数据合并成统一的「行描述」，再批量取持仓/标记价。
+        // 方向、状态、投入以官方为准，本地只在官方缺字段时兜底：本地账本里 side 可能为空，
+        // 过去它会把官方的 direction 覆盖成空，健康度页的「方向」整列就丢了。
+        List<BotRow> botRows = new ArrayList<>();
         for (Map.Entry<String, JsonNode> entry : official.entrySet()) {
-            if (items.size() >= limit) {
-                return;
+            if (botRows.size() >= limit) {
+                break;
             }
-            seen.add(entry.getKey());
             JsonNode node = entry.getValue();
             DcaBotRow local = localById.get(entry.getKey());
-            items.add(martingaleItem(entry.getKey(),
-                    local != null ? local.instId() : text(node, "instId"),
-                    local != null ? local.side() : text(node, "direction"),
-                    local != null ? local.state() : text(node, "state"),
+            botRows.add(new BotRow(entry.getKey(),
+                    preferOfficial(text(node, "instId"), local == null ? null : local.instId()),
+                    preferOfficial(text(node, "direction"), local == null ? null : local.side()),
+                    preferOfficial(text(node, "state"), local == null ? null : local.state()),
                     local == null ? null : local.investmentUsd(),
                     local == null ? null : local.createdAtMs(),
-                    node, botActivities.get(entry.getKey())));
+                    node));
+            seen.add(entry.getKey());
         }
-        // 本地有、官方没有（机器人刚被停 / 接口抖动）照样出卡片，只是那一行的收益未知。
         for (DcaBotRow bot : locals) {
-            if (items.size() >= limit) {
-                return;
+            if (botRows.size() >= limit) {
+                break;
             }
             if (seen.contains(bot.algoId())) {
                 continue;
             }
-            items.add(martingaleItem(bot.algoId(), bot.instId(), bot.side(), bot.state(), bot.investmentUsd(),
-                    bot.createdAtMs(), null, null));
+            botRows.add(new BotRow(bot.algoId(), bot.instId(), bot.side(), bot.state(), bot.investmentUsd(),
+                    bot.createdAtMs(), null));
+        }
+        if (botRows.isEmpty()) {
+            return;
+        }
+        List<String> algoIds = botRows.stream().map(BotRow::algoId).toList();
+        Map<String, Activity> botActivities = fetchBotActivities(algoIds);
+        Map<String, BotPosition> botPositions = fetchBotPositions(algoIds, issues);
+        Map<String, Double> markPrices = fetchMarkPrices(botRows);
+        for (BotRow row : botRows) {
+            BotPosition position = botPositions.get(row.algoId());
+            items.add(martingaleItem(row, position, botActivities.get(row.algoId()),
+                    markPrices.get(position == null ? null : position.instId())));
         }
     }
 
-    private Map<String, Object> martingaleItem(String algoId, String instId, String side, String state,
-            Double localInvestmentUsd, Long localCreatedAtMs, JsonNode official, Activity subOrderActivity) {
+    private Map<String, Object> martingaleItem(BotRow row, BotPosition position, Activity subOrderActivity,
+            Double markPrice) {
+        String algoId = row.algoId();
+        String instId = row.instId();
+        String side = row.side();
+        String state = row.state();
+        JsonNode official = row.official();
+        Double localInvestmentUsd = row.investmentUsd();
+        Long localCreatedAtMs = row.createdAtMs();
+        boolean positionKnown = position != null && position.available();
+        boolean hasPosition = positionKnown && position.hasPosition();
         // 官方 investmentAmt 是「机器人总投入保证金」，本地没登记时用它兜底。
         Double officialInvestment = official == null ? null : num(official, "investmentAmt");
         Double investedUsd = localInvestmentUsd != null ? localInvestmentUsd : officialInvestment;
         // 官方 ongoing 的字段叫 totalPnl（历史上这里错读成 pnl，导致马丁每一行的收益恒为 null）。
         Double totalPnlUsd = official == null ? null : totalPnlOf(official);
-        // 列表接口不逐台再查官方持仓：那是 N+1 外部调用，上游一慢整页就会超时。
-        // 未实现/已实现两列保持 null（界面显示未知），绝不用 0 冒充；合计收益仍来自 ongoing。
-        Double unrealizedPnlUsd = null;
+        // 持仓明细取不到时整列留 null，绝不拿 0 冒充「没有浮亏」。
+        Double unrealizedPnlUsd = !positionKnown ? null : hasPosition ? position.upl() : 0d;
         Double realizedPnlUsd = null;
 
         Map<String, Object> extra = new LinkedHashMap<>();
@@ -423,6 +465,28 @@ public class RunningOrderService {
         extra.put("pnlRatio", official == null ? null : text(official, "pnlRatio"));
         extra.put("totalFundingFee", official == null ? null : text(official, "totalFundingFee"));
         extra.put("official", official == null ? Boolean.FALSE : Boolean.TRUE);
+        extra.put("positionKnown", positionKnown);
+        extra.put("botPositionStatus", position == null ? "UNAVAILABLE" : position.status());
+        if (position != null && position.error() != null) {
+            extra.put("botPositionError", position.error());
+        }
+        if (positionKnown) {
+            Double sz = hasPosition ? position.sz() : 0d;
+            Double notional = hasPosition ? position.notionalUsd() : 0d;
+            Double avgPx = hasPosition ? position.avgPx() : null;
+            Double usedMark = hasPosition ? (markPrice != null ? markPrice : position.markPx()) : null;
+            Double liqPx = hasPosition ? position.liqPx() : null;
+            Double lever = hasPosition && position.lever() != null ? position.lever() : officialLever(official);
+            extra.put("sz", sz);
+            extra.put("openAvgPx", avgPx);
+            extra.put("notionalUsd", notional);
+            extra.put("liqPx", liqPx);
+            extra.put("lever", lever);
+            extra.put("markPx", usedMark);
+            if (!hasPosition) {
+                extra.put("positionNote", "无持仓");
+            }
+        }
 
         Map<String, Object> item = baseItem(KIND_MARTINGALE, algoId);
         // 本地账本 (okx_dca_bot) 没有 name 列，只能退到 algoId —— 官方智能体给的是「name 或 algoId」。
@@ -444,6 +508,34 @@ public class RunningOrderService {
         item.put("extra", extra);
         item.put("health", healthOf(HealthObjectKind.BOT, algoId));
         return item;
+    }
+
+    private static Double officialLever(JsonNode official) {
+        return official == null ? null : num(official, "lever");
+    }
+
+    private static String preferOfficial(String official, String local) {
+        return official != null && !official.isBlank() ? official : local;
+    }
+
+    /** 官方 ongoing 或本地账本的一行（尚未合并持仓）。 */
+    private record BotRow(String algoId, String instId, String side, String state, Double investmentUsd,
+            Long createdAtMs, JsonNode official) {
+    }
+
+    /** 一台机器人的当前持仓；available=false 表示本次调用失败（不能读成空仓）。 */
+    private record BotPosition(boolean available, boolean hasPosition, String status, String instId, Double sz,
+            Double avgPx, Double notionalUsd, Double upl, Double liqPx, Double lever, Double markPx, String error) {
+        static BotPosition unavailable(String instId, String status, String error) {
+            return new BotPosition(false, false, status, instId, null, null, null, null, null, null, null, error);
+        }
+
+        static BotPosition empty(String instId) {
+            return new BotPosition(true, false, "EMPTY", instId, null, null, null, null, null, null, null, null);
+        }
+    }
+
+    private record CachedBotPosition(BotPosition position, long expiresAtMs) {
     }
 
     /**
@@ -867,6 +959,196 @@ public class RunningOrderService {
             log.debug("running perp fills unavailable: {}", ex.getMessage());
         }
         return out;
+    }
+
+    /**
+     * 机器人当前持仓：position-details 是每台一请求，按限并发 + 总超时拉取，结果缓存 30 秒。
+     * 单台失败只把该台标成不可用并记 issue，绝不能让整页降级成 500。
+     */
+    private Map<String, BotPosition> fetchBotPositions(List<String> algoIds, List<Map<String, Object>> issues) {
+        Map<String, BotPosition> out = new LinkedHashMap<>();
+        if (algoIds == null || algoIds.isEmpty()) {
+            return out;
+        }
+        long nowMs = System.currentTimeMillis();
+        List<String> pending = new ArrayList<>();
+        for (String id : algoIds) {
+            CachedBotPosition cached = botPositionCache.get(id);
+            if (cached != null && cached.expiresAtMs() > nowMs) {
+                out.put(id, cached.position());
+            } else {
+                pending.add(id);
+            }
+        }
+        if (pending.isEmpty()) {
+            return out;
+        }
+        Semaphore permits = new Semaphore(BOT_POSITION_CONCURRENCY);
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        Map<String, Future<BotPosition>> futures = new LinkedHashMap<>();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(BOT_POSITION_TIMEOUT_MS);
+        try {
+            for (String id : pending) {
+                futures.put(id, pool.submit(() -> {
+                    permits.acquire();
+                    try {
+                        return loadBotPosition(id);
+                    } finally {
+                        permits.release();
+                    }
+                }));
+            }
+            for (Map.Entry<String, Future<BotPosition>> entry : futures.entrySet()) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    entry.getValue().cancel(true);
+                    BotPosition timeout = BotPosition.unavailable("", "TIMEOUT", "position-details timeout");
+                    cacheBotPosition(entry.getKey(), timeout, BOT_POSITION_FAIL_TTL_MS);
+                    out.put(entry.getKey(), timeout);
+                    issues.add(issue(KIND_MARTINGALE, "机器人 " + entry.getKey() + " 持仓明细超时，相关列暂缺"));
+                    continue;
+                }
+                try {
+                    BotPosition position = entry.getValue().get(remaining, TimeUnit.NANOSECONDS);
+                    out.put(entry.getKey(), position);
+                    if (!position.available()) {
+                        issues.add(issue(KIND_MARTINGALE, "机器人 " + entry.getKey() + " 持仓明细暂缺："
+                                + (position.error() == null ? "上游无返回" : position.error())));
+                    }
+                } catch (TimeoutException ex) {
+                    entry.getValue().cancel(true);
+                    BotPosition timeout = BotPosition.unavailable("", "TIMEOUT", "position-details timeout");
+                    cacheBotPosition(entry.getKey(), timeout, BOT_POSITION_FAIL_TTL_MS);
+                    out.put(entry.getKey(), timeout);
+                    issues.add(issue(KIND_MARTINGALE, "机器人 " + entry.getKey() + " 持仓明细超时，相关列暂缺"));
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                    BotPosition failed = BotPosition.unavailable("", "UNAVAILABLE", cause.getMessage());
+                    cacheBotPosition(entry.getKey(), failed, BOT_POSITION_FAIL_TTL_MS);
+                    out.put(entry.getKey(), failed);
+                    issues.add(issue(KIND_MARTINGALE, "机器人 " + entry.getKey() + " 持仓明细暂缺：" + cause.getMessage()));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    out.put(entry.getKey(), BotPosition.unavailable("", "UNAVAILABLE", "interrupted"));
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return out;
+    }
+
+    private BotPosition loadBotPosition(String algoId) {
+        try {
+            List<JsonNode> nodes = martingaleBotService.positions(algoId);
+            BotPosition position = parseBotPosition(algoId, nodes);
+            cacheBotPosition(algoId, position, BOT_POSITION_TTL_MS);
+            return position;
+        } catch (RuntimeException ex) {
+            BotPosition failed = BotPosition.unavailable("", "UNAVAILABLE", ex.getMessage());
+            cacheBotPosition(algoId, failed, BOT_POSITION_FAIL_TTL_MS);
+            return failed;
+        }
+    }
+
+    /** 把 position-details 的返回折成一行；空列表是官方明确「没有持仓」，调用失败则走 unavailable。 */
+    static BotPosition parseBotPosition(String algoId, List<JsonNode> nodes) {
+        if (nodes == null || nodes.isEmpty()) {
+            return BotPosition.empty("");
+        }
+        String instId = "";
+        double sz = 0d;
+        double notional = 0d;
+        double uplSum = 0d;
+        boolean anyUpl = false;
+        double pxWeighted = 0d;
+        double pxWeight = 0d;
+        Double liqPx = null;
+        Double lever = null;
+        Double markPx = null;
+        for (JsonNode node : nodes) {
+            if (node == null) {
+                continue;
+            }
+            String nodeInst = text(node, "instId");
+            if (instId.isBlank() && nodeInst != null && !nodeInst.isBlank()) {
+                instId = nodeInst.trim();
+            }
+            Double nodeSz = num(node, "sz");
+            Double nodeNotional = num(node, "notionalUsd");
+            Double nodeAvg = num(node, "avgPx");
+            Double nodeUpl = num(node, "upl");
+            Double nodeLiq = num(node, "liqPx");
+            Double nodeLever = num(node, "lever");
+            Double nodeMark = num(node, "markPx");
+            if (nodeSz != null) {
+                sz += Math.abs(nodeSz);
+            }
+            if (nodeNotional != null) {
+                notional += Math.abs(nodeNotional);
+            }
+            if (nodeUpl != null) {
+                uplSum += nodeUpl;
+                anyUpl = true;
+            }
+            if (nodeAvg != null && nodeAvg > 0d) {
+                double w = nodeNotional != null && nodeNotional > 0d ? Math.abs(nodeNotional) : 1d;
+                pxWeighted += nodeAvg * w;
+                pxWeight += w;
+            }
+            if (liqPx == null && nodeLiq != null && nodeLiq > 0d) {
+                liqPx = nodeLiq;
+            }
+            if (lever == null && nodeLever != null && nodeLever > 0d) {
+                lever = nodeLever;
+            }
+            if (markPx == null && nodeMark != null && nodeMark > 0d) {
+                markPx = nodeMark;
+            }
+        }
+        if (sz <= 0d && notional <= 0d) {
+            return BotPosition.empty(instId);
+        }
+        Double avg = pxWeight > 0d ? pxWeighted / pxWeight : null;
+        return new BotPosition(true, true, "OPEN", instId,
+                sz > 0d ? sz : null,
+                avg,
+                notional > 0d ? notional : null,
+                anyUpl ? uplSum : null,
+                liqPx, lever, markPx, null);
+    }
+
+    private void cacheBotPosition(String algoId, BotPosition position, long ttlMs) {
+        botPositionCache.put(algoId, new CachedBotPosition(position, System.currentTimeMillis() + ttlMs));
+    }
+
+    /** 全市场 SWAP 标记价，一次 public/mark-price；取不到就退回 position-details 自带的 markPx。 */
+    private Map<String, Double> fetchMarkPrices(List<BotRow> rows) {
+        Map<String, Double> cached = markPriceCache;
+        if (cached != null && !cached.isEmpty() && markPriceExpiresAtMs > System.currentTimeMillis()) {
+            return cached;
+        }
+        if (apiClient == null || rows == null || rows.isEmpty()) {
+            return cached == null ? Map.of() : cached;
+        }
+        try {
+            Map<String, Double> out = new LinkedHashMap<>();
+            for (JsonNode node : apiClient.getMarkPrices("SWAP", null)) {
+                String instId = text(node, "instId");
+                Double px = num(node, "markPx");
+                if (instId != null && !instId.isBlank() && px != null && px > 0d) {
+                    out.put(instId.trim(), px);
+                }
+            }
+            if (!out.isEmpty()) {
+                markPriceCache = out;
+                markPriceExpiresAtMs = System.currentTimeMillis() + MARK_PRICE_TTL_MS;
+            }
+            return out;
+        } catch (RuntimeException ex) {
+            log.debug("mark prices unavailable for running bots: {}", ex.getMessage());
+            return cached == null ? Map.of() : cached;
+        }
     }
 
     /** 马丁子订单活动：命中缓存直接返回，未命中的按限并发 + 总超时拉取；失败只影响对应机器人。 */

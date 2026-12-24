@@ -98,10 +98,10 @@ function requestToggle(): void {
 .status-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 8px; }
 .switch-source { margin-bottom: 6px; font-size: 12px; }
 .switch-wrap { display: inline-flex; align-items: center; gap: 8px; }
-.switch { position: relative; width: 40px; height: 22px; border-radius: 11px; border: 1px solid var(--color-border); background: #94a3b8; padding: 0; cursor: pointer; transition: background .15s; }
+.switch { position: relative; width: 40px; height: 22px; border-radius: 11px; border: 1px solid var(--color-border); background: var(--color-border); padding: 0; cursor: pointer; transition: background .15s; }
 .switch:disabled { opacity: .6; cursor: wait; }
-.switch .switch-knob { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.25); }
-.switch.on { background: #16a34a; border-color: #16a34a; }
+.switch .switch-knob { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--color-bg-panel); transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+.switch.on { background: var(--color-up); border-color: var(--color-ok); }
 .switch.on .switch-knob { transform: translateX(18px); }
 .switch-text { font-size: 12px; }
 .metrics { display: flex; flex-wrap: wrap; gap: 16px; margin: 8px 0; color: var(--color-text-muted); }

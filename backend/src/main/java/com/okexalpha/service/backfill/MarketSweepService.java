@@ -1,7 +1,11 @@
 package com.okexalpha.service.backfill;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
@@ -12,6 +16,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import com.okexalpha.error.ConflictException;
+import com.okexalpha.client.OkxApiClient;
 
 /**
  * <p>全市场 K 线滚动补齐（market sweep）：按固定周期把「全池 SWAP」的中短周期 K 线尾巴补一遍。</p>
@@ -43,10 +48,14 @@ public class MarketSweepService {
     private final boolean enabled;
     private final long intervalMs;
     private final long lookbackMs;
+    /** 按周期的回看表（bar -> ms）；未列出的周期回退 lookbackMs。 */
+    private final Map<String, Long> lookbackMsByBar;
     private final String instType;
     private final List<String> bars;
     private final List<String> klineTypes;
     private final LongSupplier nowMs;
+    /** 每次扫市前刷新 SWAP 在架品种：本地 okx_instrument 可能还留着 OKX 已下架的旧行。 */
+    private final Supplier<Map<String, Boolean>> liveSwaps;
 
     private final AtomicBoolean running = new AtomicBoolean();
 
@@ -56,28 +65,86 @@ public class MarketSweepService {
     private volatile String lastNote = "尚未运行";
 
     @Autowired
-    public MarketSweepService(BackfillService backfillService,
+    public MarketSweepService(BackfillService backfillService, OkxApiClient apiClient,
             @Value("${okx.sync.market-sweep.enabled:true}") boolean enabled,
             @Value("${okx.sync.market-sweep.interval-ms:21600000}") long intervalMs,
             @Value("${okx.sync.market-sweep.lookback-ms:28800000}") long lookbackMs,
+            @Value("${okx.sync.market-sweep.lookback-ms-by-bar:}") String lookbackMsByBar,
             @Value("${okx.sync.market-sweep.inst-type:SWAP}") String instType,
             @Value("${okx.sync.market-sweep.bars:5m,15m,1H,4H,1D}") List<String> bars,
             @Value("${okx.sync.market-sweep.kline-types:CANDLE}") List<String> klineTypes) {
-        this(backfillService, enabled, intervalMs, lookbackMs, instType, bars, klineTypes,
-                System::currentTimeMillis);
+        this(backfillService, enabled, intervalMs, lookbackMs, parseBarMsMap(lookbackMsByBar), instType, bars,
+                klineTypes, System::currentTimeMillis, () -> refreshLiveSwaps(apiClient));
     }
 
-    /** 测试用：可注入时钟。 */
+    /** 解析 "1m:604800000,5m:1209600000" 形式的按周期回看表；非法项忽略并 warn。 */
+    static Map<String, Long> parseBarMsMap(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Map.of();
+        }
+        Map<String, Long> out = new LinkedHashMap<>();
+        for (String part : raw.split(",")) {
+            String[] kv = part.split(":", 2);
+            if (kv.length != 2) {
+                continue;
+            }
+            String bar = kv[0].trim();
+            try {
+                long ms = Long.parseLong(kv[1].trim());
+                if (!bar.isEmpty() && ms > 0L) {
+                    out.put(bar, ms);
+                }
+            } catch (NumberFormatException ex) {
+                log.warn("market-sweep.lookback-ms-by-bar 忽略非法项：{}", part);
+            }
+        }
+        return Map.copyOf(out);
+    }
+
+    /** 测试用：可注入时钟与在架品种来源。 */
     MarketSweepService(BackfillService backfillService, boolean enabled, long intervalMs, long lookbackMs,
             String instType, List<String> bars, List<String> klineTypes, LongSupplier nowMs) {
+        this(backfillService, enabled, intervalMs, lookbackMs, Map.of(), instType, bars, klineTypes, nowMs, Map::of);
+    }
+
+    MarketSweepService(BackfillService backfillService, boolean enabled, long intervalMs, long lookbackMs,
+            String instType, List<String> bars, List<String> klineTypes, LongSupplier nowMs,
+            Supplier<Map<String, Boolean>> liveSwaps) {
+        this(backfillService, enabled, intervalMs, lookbackMs, Map.of(), instType, bars, klineTypes, nowMs, liveSwaps);
+    }
+
+    /** 测试用：带按周期回看表。 */
+    MarketSweepService(BackfillService backfillService, boolean enabled, long intervalMs, long lookbackMs,
+            Map<String, Long> lookbackMsByBar, String instType, List<String> bars, List<String> klineTypes,
+            LongSupplier nowMs, Supplier<Map<String, Boolean>> liveSwaps) {
         this.backfillService = backfillService;
         this.enabled = enabled;
         this.intervalMs = Math.max(60_000L, intervalMs);
         this.lookbackMs = Math.max(60_000L, lookbackMs);
+        this.lookbackMsByBar = lookbackMsByBar == null ? Map.of() : Map.copyOf(lookbackMsByBar);
         this.instType = instType;
         this.bars = List.copyOf(bars);
         this.klineTypes = List.copyOf(klineTypes);
         this.nowMs = nowMs;
+        this.liveSwaps = liveSwaps;
+    }
+
+    /** 实时查询 OKX 的 SWAP 品种表：没有 state 的也视为在架（与 okx_instrument 的 live 口径一致）。 */
+    private static Map<String, Boolean> refreshLiveSwaps(OkxApiClient apiClient) {
+        Map<String, Boolean> out = new LinkedHashMap<>();
+        try {
+            for (var node : apiClient.getInstruments("SWAP", null)) {
+                String instId = node == null ? null : node.path("instId").asString("");
+                String state = node == null ? null : node.path("state").asString("");
+                if (instId != null && !instId.isBlank()) {
+                    out.put(instId.trim(), state == null || state.isBlank() || "live".equalsIgnoreCase(state));
+                }
+            }
+        } catch (RuntimeException ex) {
+            org.slf4j.LoggerFactory.getLogger(MarketSweepService.class)
+                    .warn("刷新 SWAP 品种清单失败，按本地清单继续扫市：{}", ex.toString());
+        }
+        return out;
     }
 
     /** 调度入口：首轮延迟 5 分钟（避开启动迁移），之后 fixedDelay（上一轮跑完再等 interval）。 */
@@ -117,32 +184,79 @@ public class MarketSweepService {
                         "距上一轮仅 " + ((now - last) / 60000L) + " 分钟（间隔 " + (intervalMs / 60000L) + " 分钟），跳过",
                         now);
             }
-            long startMs = now - lookbackMs;
-            try {
-                BackfillService.JobSubmission sub = backfillService.submitKlines(new KlineBackfillRequest(
-                        null, instType, null, bars, klineTypes, startMs, null, null));
-                lastJobId = sub.jobId();
-                lastTaskTotal = sub.taskTotal();
-                lastRunAtMs = now;
-                lastNote = "已提交 job " + sub.jobId() + "（" + sub.taskTotal() + " task，"
-                        + String.join("/", bars) + " 回看 " + (lookbackMs / 3600000L) + "h）";
-                log.info("全市场补齐：{}", lastNote);
-                return new Result(true, null, sub.jobId(), sub.taskTotal(), lookbackMs, lastNote, now);
-            } catch (ConflictException ex) {
-                lastRunAtMs = now;
-                lastNote = "任务已在途，本轮跳过：" + ex.getMessage();
-                log.info("全市场补齐跳过：{}", ex.getMessage());
+            // 扫市前先对一遍实时 SWAP 清单：本地 okx_instrument 里的已下架品种（如 PNUT/RVN/SOPH）
+            // 不应该再变成 51001 失败任务。刷新失败时退回本地清单（liveSwaps 为空）。
+            Map<String, Boolean> live = liveSwaps == null ? Map.of() : liveSwaps.get();
+            List<String> instIds = null;
+            if (live != null && !live.isEmpty()) {
+                instIds = live.entrySet().stream().filter(e -> Boolean.TRUE.equals(e.getValue()))
+                        .map(Map.Entry::getKey).sorted().toList();
+                if (instIds.isEmpty()) {
+                    lastRunAtMs = now;
+                    lastNote = "实时 SWAP 品种清单为空，本轮不提交";
+                    lastJobId = null;
+                    lastTaskTotal = 0;
+                    log.warn("全市场补齐：实时 SWAP 品种清单为空，本轮不提交");
+                    return new Result(false, "no-instruments", null, 0, lookbackMs, lastNote, now);
+                }
+            }
+            List<Long> jobIds = new ArrayList<>();
+            int submittedTasks = 0;
+            int conflicts = 0;
+            // Each bar/type is submitted separately so a full SWAP universe stays below the per-job task cap.
+            for (String bar : bars) {
+                long startMs = now - lookbackFor(bar);
+                for (String klineType : klineTypes) {
+                    try {
+                        // Keep planner expansion local: the remote exchange list may contain a newly listed
+                        // instrument that has not reached okx_instrument yet. The next instruments sync will
+                        // make it eligible without allowing one transient catalog race to abort the sweep.
+                        BackfillService.JobSubmission sub = backfillService.submitKlines(new KlineBackfillRequest(
+                                null, instType, null, List.of(bar), List.of(klineType), startMs, null, null));
+                        jobIds.add(sub.jobId());
+                        submittedTasks += sub.taskTotal();
+                    } catch (ConflictException ex) {
+                        conflicts++;
+                        log.info("全市场补齐 {} {} 跳过（已有在途任务）：{}", klineType, bar, ex.getMessage());
+                    }
+                }
+            }
+            lastRunAtMs = now;
+            if (jobIds.isEmpty()) {
+                lastNote = "任务已在途，本轮跳过 " + conflicts + " 个周期/类型组合";
+                log.info("全市场补齐跳过：{}", lastNote);
                 return new Result(false, "conflict", null, null, lookbackMs, lastNote, now);
             }
+            lastJobId = jobIds.get(jobIds.size() - 1);
+            lastTaskTotal = submittedTasks;
+            lastNote = "已提交 " + jobIds.size() + " 个 job、" + submittedTasks + " task（"
+                    + String.join("/", bars) + " × " + String.join("/", klineTypes)
+                    + "，回看 " + lookbackSummary() + "）"
+                    + (conflicts > 0 ? "，跳过 " + conflicts + " 个已有在途组合" : "");
+            log.info("全市场补齐：{}", lastNote);
+            return new Result(true, null, lastJobId, submittedTasks, lookbackMs, lastNote, now);
         } finally {
             running.set(false);
         }
     }
 
+    private long lookbackFor(String bar) {
+        Long perBar = lookbackMsByBar.get(bar);
+        return Math.max(60_000L, perBar != null && perBar > 0L ? perBar : lookbackMs);
+    }
+
+    private String lookbackSummary() {
+        if (lookbackMsByBar.isEmpty()) {
+            return (lookbackMs / 3600000L) + "h";
+        }
+        return bars.stream().map(b -> b + ":" + (lookbackFor(b) / 3600000L) + "h")
+                .collect(java.util.stream.Collectors.joining("/"));
+    }
+
     /** 状态（GET /api/v1/sync/market-sweep 用；不写库）。 */
     public Status status() {
         return new Status(enabled, intervalMs, lookbackMs, instType, List.copyOf(bars), List.copyOf(klineTypes),
-                lastRunAtMs, lastJobId, lastTaskTotal, lastNote);
+                lookbackMsByBar, lastRunAtMs, lastJobId, lastTaskTotal, lastNote);
     }
 
     /** 一轮的结果；ran=false 时 skippedReason 说明原因。 */
@@ -151,6 +265,7 @@ public class MarketSweepService {
     }
 
     public record Status(boolean enabled, long intervalMs, long lookbackMs, String instType, List<String> bars,
-            List<String> klineTypes, Long lastRunAtMs, Long lastJobId, Integer lastTaskTotal, String lastNote) {
+            List<String> klineTypes, Map<String, Long> lookbackMsByBar, Long lastRunAtMs, Long lastJobId,
+            Integer lastTaskTotal, String lastNote) {
     }
 }

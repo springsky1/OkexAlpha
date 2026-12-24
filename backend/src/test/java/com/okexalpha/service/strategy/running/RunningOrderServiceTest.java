@@ -236,24 +236,98 @@ class RunningOrderServiceTest {
     }
 
     @Test
-    @DisplayName("MARTINGALE：列表不逐台查持仓，避免 N+1 拖垮整页；未实现/已实现留未知")
-    void martingaleListSkipsPerBotPositions() {
+    @DisplayName("MARTINGALE：持仓明细补齐数量/均价/名义/浮亏/杠杆，标记价缺失时退回持仓自带价")
+    void martingaleListEnrichesPositions() {
         given(dcaBotRepository.liveBots()).willReturn(List.of());
         given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
                 json("""
-                        {"algoId":"9002","instId":"BTC-USDT-SWAP","direction":"long",
+                        {"algoId":"9002","instId":"BTC-USDT-SWAP","direction":"long","lever":"5",
                          "state":"running","investmentAmt":"100","totalPnl":"12"}
                         """)));
+        given(martingaleBotService.positions("9002")).willReturn(List.of(json("""
+                {"instId":"BTC-USDT-SWAP","sz":"2","avgPx":"40000","notionalUsd":"80000",
+                 "upl":"-4.5","liqPx":"30000","markPx":"39900","lever":"5"}
+                """)));
 
         Map<String, Object> item = first(service.running("martingale", null));
 
         assertThat(item).containsEntry("investedUsd", 100d)
                 .containsEntry("totalPnlUsd", 12d)
-                .containsEntry("equityUsd", 112d);
-        assertThat(item.get("unrealizedPnlUsd")).isNull();
+                .containsEntry("equityUsd", 112d)
+                .containsEntry("unrealizedPnlUsd", -4.5d)
+                .containsEntry("side", "long");
+        assertThat(map(item.get("extra"))).containsEntry("sz", 2d)
+                .containsEntry("openAvgPx", 40000d)
+                .containsEntry("notionalUsd", 80000d)
+                .containsEntry("markPx", 39900d)
+                .containsEntry("lever", 5d)
+                .containsEntry("liqPx", 30000d)
+                .containsEntry("positionKnown", true)
+                .containsEntry("botPositionStatus", "OPEN");
         assertThat(item.get("realizedPnlUsd")).isNull();
         assertThat((double) item.get("returnPct")).isEqualTo(12d);
-        verify(martingaleBotService, never()).positions(anyString());
+    }
+
+    @Test
+    @DisplayName("MARTINGALE：官方明确返回空持仓时显示 0 张、0 名义、无持仓，浮亏为 0 而非 null")
+    void martingaleEmptyPositionIsExplicitZero() {
+        given(dcaBotRepository.liveBots()).willReturn(List.of());
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9004","instId":"ETH-USDT-SWAP","direction":"short",
+                         "state":"running","investmentAmt":"50","totalPnl":"0"}
+                        """)));
+        given(martingaleBotService.positions("9004")).willReturn(List.of());
+
+        Map<String, Object> item = first(service.running("martingale", null));
+
+        assertThat(item).containsEntry("unrealizedPnlUsd", 0d)
+                .containsEntry("side", "short");
+        assertThat(map(item.get("extra"))).containsEntry("sz", 0d)
+                .containsEntry("notionalUsd", 0d)
+                .containsEntry("positionKnown", true)
+                .containsEntry("botPositionStatus", "EMPTY")
+                .containsEntry("positionNote", "无持仓");
+    }
+
+    @Test
+    @DisplayName("MARTINGALE：持仓明细调用失败时列留 null 并记 issue，不把失败读成空仓")
+    void martingalePositionFailureKeepsUnknown() {
+        given(dcaBotRepository.liveBots()).willReturn(List.of());
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9005","instId":"SOL-USDT-SWAP","direction":"long",
+                         "state":"running","investmentAmt":"20","totalPnl":"1"}
+                        """)));
+        given(martingaleBotService.positions("9005")).willThrow(new IllegalStateException("okx 50011 rate limited"));
+
+        Map<String, Object> out = service.running("martingale", null);
+        Map<String, Object> item = first(out);
+
+        assertThat(item.get("unrealizedPnlUsd")).isNull();
+        assertThat(map(item.get("extra")))
+                .containsEntry("positionKnown", false)
+                .containsEntry("botPositionStatus", "UNAVAILABLE");
+        assertThat(map(item.get("extra")).containsKey("sz")).isFalse();
+        assertThat((String) map(firstIssue(out)).get("message")).contains("9005");
+    }
+
+    @Test
+    @DisplayName("MARTINGALE：本地账本的空方向不能覆盖官方 direction")
+    void martingalePrefersOfficialDirection() {
+        given(dcaBotRepository.liveBots()).willReturn(List.of(bot("9006", "ADA-USDT-SWAP", "",
+                DcaBotRow.STATE_RUNNING, 10d)));
+        given(martingaleBotService.ongoing(MartingaleBotService.ALGO_TYPE_CONTRACT_DCA)).willReturn(List.of(
+                json("""
+                        {"algoId":"9006","instId":"ADA-USDT-SWAP","direction":"short","lever":"3",
+                         "state":"running","investmentAmt":"10"}
+                        """)));
+        given(martingaleBotService.positions("9006")).willReturn(List.of());
+
+        Map<String, Object> item = first(service.running("martingale", null));
+
+        assertThat(item).containsEntry("side", "short")
+                .containsEntry("subtitle", "ADA-USDT-SWAP short");
     }
 
     @Test
@@ -265,13 +339,16 @@ class RunningOrderServiceTest {
                         {"algoId":"9003","instId":"BTC-USDT-SWAP","direction":"long",
                          "state":"running","investmentAmt":"100","pnlRatio":"0.05"}
                         """)));
+        given(martingaleBotService.positions("9003")).willReturn(List.of(json("""
+                {"instId":"BTC-USDT-SWAP","sz":"1","avgPx":"100","notionalUsd":"100","upl":"2"}
+                """)));
 
         Map<String, Object> item = first(service.running("martingale", null));
 
-        assertThat(item).containsEntry("totalPnlUsd", 5d).containsEntry("equityUsd", 105d);
-        // 持仓取不到就不编已实现：整列留 null，界面显示未知
+        assertThat(item).containsEntry("totalPnlUsd", 5d).containsEntry("equityUsd", 105d)
+                .containsEntry("unrealizedPnlUsd", 2d);
+        // 持仓明细目前不返回已实现：整列留 null，界面显示未知
         assertThat(item.get("realizedPnlUsd")).isNull();
-        assertThat(item.get("unrealizedPnlUsd")).isNull();
     }
 
     // ------------------------------------------------------------ 健康度

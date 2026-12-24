@@ -9,7 +9,9 @@ export interface BackfillJob {
   taskTotal?: number
   taskDone?: number
   taskFailed?: number
+  taskSkipped?: number
   rowsWritten?: number
+  warning?: string
   createdAt?: string
   startedAt?: string
   finishedAt?: string
@@ -67,11 +69,12 @@ export interface JobProgress {
 export function progressOf(job: BackfillJob): JobProgress {
   const total = Number(job.taskTotal) || 0
   const done = Number(job.taskDone) || 0
-  const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0
+  const skipped = Number(job.taskSkipped) || 0
+  const pct = total > 0 ? Math.min(100, Math.round(((done + skipped) * 100) / total)) : 0
   let barClass = ''
   if (job.status === 'DONE') barClass = 'is-done'
   else if (job.status === 'FAILED') barClass = 'is-failed'
-  return { total, done, pct, barClass, text: done + '/' + total }
+  return { total, done, pct, barClass, text: done + (skipped > 0 ? ' + 跳过 ' + skipped : '') + '/' + total }
 }
 
 /* ---------- 单元格文本 ---------- */
@@ -159,7 +162,9 @@ export function renderJobDetail(data: JobDetailPayload | BackfillJob | null | un
     fmtInt(job.taskDone) +
     '/' +
     fmtInt(job.taskTotal) +
-    '（失败 ' +
+    '（跳过 ' +
+    fmtInt(job.taskSkipped ?? 0) +
+    '，失败 ' +
     fmtInt(job.taskFailed) +
     '）</span></div>'
   html += '<div class="kv"><span class="kv-key">写入行数</span><span class="kv-val">' + fmtInt(job.rowsWritten) + '</span></div>'
@@ -169,6 +174,9 @@ export function renderJobDetail(data: JobDetailPayload | BackfillJob | null | un
   html += '</div>'
   if (job.error) {
     html += '<div class="alert danger" style="margin-top:10px">' + esc(job.error) + '</div>'
+  }
+  if (job.warning) {
+    html += '<div class="alert warn" style="margin-top:10px">' + esc(job.warning) + '</div>'
   }
   html += '<h4 style="margin-top:12px">request</h4>'
   html += '<pre class="json-out">' + esc(prettyJson(job.request)) + '</pre>'

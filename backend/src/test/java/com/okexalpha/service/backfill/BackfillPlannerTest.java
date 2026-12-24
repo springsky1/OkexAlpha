@@ -55,7 +55,7 @@ class BackfillPlannerTest {
                 base.userAgent(), base.retry(), base.rateLimit(),
                 new OkxProperties.Backfill(base.backfill().workerThreads(), base.backfill().queueCapacity(),
                         pageLimit, base.backfill().autoResume(), maxTasksPerJob, base.backfill().coverageSkip(),
-                        base.backfill().coverageRefreshMs()),
+                        base.backfill().coverageRefreshMs(), base.backfill().coverageRefreshMsByBar()),
                 base.sync(), base.schedule(), base.apiLog(), base.db(), base.strategy());
     }
 

@@ -116,6 +116,17 @@ class KlineCoverageTest {
     }
 
     @Test
+    void perBarShortRefreshOnlyRepullsTailOfLongWindow() {
+        // 1m 的 3×周期 horizon（180s）配 7 天回看窗口：已全覆盖时只重拉最后 3 分钟，不整窗重拉
+        long start = S;
+        long end = S + 7 * DAY;
+        long rows = (end - start) / 60_000L + 1L;
+        List<Segment> segs = KlineCoverage.planGaps(start, end, rows, List.of(), start, end, 60_000L,
+                180_000L, end);
+        assertThat(segs).containsExactly(new Segment(end - 180_000L, end));
+    }
+
+    @Test
     void zeroRefreshOnlyFillsGaps() {
         // refresh horizon = 0：只补缺口，已落库的一根都不重拉
         assertThat(plan(S + 2 * HOUR, E, 9L, S, E, 0L, AT_END))

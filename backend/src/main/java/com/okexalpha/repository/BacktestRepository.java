@@ -27,7 +27,7 @@ public class BacktestRepository {
 
     private static final String COLUMNS = """
             SELECT id, strategy_id, label, status, bar, start_ms, end_ms, phase, request::text AS request,
-                   coin_total, coin_done, combos_total, combos_done, best_result_id, error,
+                   coin_total, coin_done, combos_total, combos_done, refine_done, refine_total, best_result_id, error,
                    created_at, started_at, finished_at
             FROM okx_backtest_run
             """;
@@ -46,6 +46,8 @@ public class BacktestRepository {
             rs.getInt("coin_done"),
             rs.getInt("combos_total"),
             rs.getInt("combos_done"),
+            rs.getInt("refine_done"),
+            rs.getInt("refine_total"),
             getLong(rs, "best_result_id"),
             rs.getString("error"),
             rs.getObject("created_at", OffsetDateTime.class),
@@ -116,6 +118,20 @@ public class BacktestRepository {
                 SET phase = ?, coin_done = ?, combos_done = ?, updated_at = now()
                 WHERE id = ?
                 """, phase, coinDone, combosDone, id);
+    }
+
+    /** 精调阶段进度：完成数/总数。粗筛阶段这两个字段不写，前端据 phase 选择进度口径。 */
+    public void updateRefineProgress(long id, int refineDone, int refineTotal) {
+        jdbcTemplate.update("""
+                UPDATE okx_backtest_run
+                   SET refine_done = ?, refine_total = ?, updated_at = now()
+                 WHERE id = ?
+                """, refineDone, Math.max(0, refineTotal), id);
+    }
+
+    public void updateRefineTotal(long id, int refineTotal) {
+        jdbcTemplate.update("UPDATE okx_backtest_run SET refine_total = ?, updated_at = now() WHERE id = ?",
+                Math.max(0, refineTotal), id);
     }
 
     public void finish(long id, String status, String error) {

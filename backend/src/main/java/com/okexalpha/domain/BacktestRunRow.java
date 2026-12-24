@@ -17,6 +17,8 @@ public record BacktestRunRow(
         int coinDone,
         int combosTotal,
         int combosDone,
+        int refineDone,
+        int refineTotal,
         Long bestResultId,
         String error,
         OffsetDateTime createdAt,

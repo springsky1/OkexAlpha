@@ -8,6 +8,8 @@ import java.time.ZonedDateTime;
 
 import org.junit.jupiter.api.Test;
 
+import com.okexalpha.domain.AutopilotRunRow;
+import com.okexalpha.domain.BacktestRunRow;
 import com.okexalpha.error.BadRequestException;
 import com.okexalpha.repository.AutopilotRepository;
 import com.okexalpha.strategy.engine.BotMode;
@@ -392,5 +394,64 @@ class AutopilotServiceTest {
         assertThat(DEFAULTS.autoPromote()).isTrue();
         assertThat(DEFAULTS.autoShadow()).isTrue();
         assertThat(ZonedDateTime.now(AutopilotService.ZONE)).isNotNull();
+    }
+
+    // ------------------------------------------------------------ outcome / progress
+
+    private static AutopilotRunRow run(String status, Long strategyId, String error, String outcome) {
+        java.time.OffsetDateTime now = java.time.OffsetDateTime.now();
+        return new AutopilotRunRow(1L, "MANUAL", status, 10L, strategyId, 0, 0, null, null, error, now, now,
+                outcome, 0, null, null, now);
+    }
+
+    private static BacktestRunRow bt(String status, String phase, int combosTotal, int combosDone) {
+        return new BacktestRunRow(10L, null, "demo", status, "1m", 1L, 2L, phase, "{}", 36, 12, combosTotal,
+                combosDone, 0, 0, null, null, null, null, null);
+    }
+
+    @Test
+    void outcomeOfKeepsStoredOutcome() {
+        assertThat(AutopilotService.outcomeOf(run("FAILED", null, "x", "BLOCKED_BY_RISK"), null))
+                .isEqualTo("BLOCKED_BY_RISK");
+    }
+
+    @Test
+    void legacyRiskGateFailureBecomesBlockedByRisk() {
+        AutopilotRunRow old = new AutopilotRunRow(83L, "MANUAL", "FAILED", 1051L, null, 0, 0, null, null,
+                "OOS 回撤 18.29% 超过提升上限 15%，该结果只能作为观察样本", null, null);
+        assertThat(AutopilotService.outcomeOf(old, bt("DONE", "REFINE", 36000, 36000)))
+                .isEqualTo("BLOCKED_BY_RISK");
+    }
+
+    @Test
+    void legacyRestartFailureBecomesInterrupted() {
+        AutopilotRunRow old = new AutopilotRunRow(84L, "MANUAL", "FAILED", 1052L, null, 0, 0, null, null,
+                "进程重启，自动寻优记录被中断", null, null);
+        assertThat(AutopilotService.outcomeOf(old, bt("FAILED", "COARSE", 36000, 12000)))
+                .isEqualTo("INTERRUPTED");
+    }
+
+    @Test
+    void realExecutionErrorStaysError() {
+        AutopilotRunRow old = new AutopilotRunRow(85L, "MANUAL", "FAILED", 1053L, null, 0, 0, null, null,
+                "提交执行失败：boom", null, null);
+        assertThat(AutopilotService.outcomeOf(old, null)).isEqualTo("ERROR");
+    }
+
+    @Test
+    void progressPercentSplitsCoarseAndRefine() {
+        assertThat(AutopilotService.progressPercent(bt("RUNNING", "COARSE", 100, 50), 0, 1)).isEqualTo(35);
+        BacktestRunRow refine = new BacktestRunRow(11L, null, "demo", "RUNNING", "1m", 1L, 2L, "REFINE", "{}",
+                36, 36, 100, 100, 5, 10, null, null, null, null, null);
+        assertThat(AutopilotService.progressPercent(refine, 0, 1)).isEqualTo(85);
+        assertThat(AutopilotService.progressPercent(refine, 1, 2)).isEqualTo(93);
+    }
+
+    @Test
+    void progressDetailWithNoSamplesHasNoEtaButReportsCounts() {
+        BacktestRunRow running = bt("RUNNING", "COARSE", 100, 10);
+        String json = AutopilotService.progressDetail(running, "okx_dca", 0, 1, System.currentTimeMillis());
+        assertThat(json).contains("\"preset\":\"okx_dca\"").contains("\"done\":10")
+                .contains("\"total\":100").contains("\"etaSeconds\":null");
     }
 }

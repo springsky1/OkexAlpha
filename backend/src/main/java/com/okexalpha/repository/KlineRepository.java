@@ -151,6 +151,62 @@ public class KlineRepository {
                 klineType, instId, bar, fromMs, toMs, intervalMs, intervalMs, intervalMs);
     }
 
+    /** 窗口内一段缺口（相邻已存在行对）：missed = 缺失的 K 线根数。 */
+    public record GapSegment(String instId, long prevTs, long ts, long missed) {
+    }
+
+    private static void requireBarAndType(String klineType, String bar) {
+        if (klineType == null || !(klineType.equals("CANDLE") || klineType.equals("MARK"))) {
+            throw new IllegalArgumentException("unsupported kline_type: " + klineType);
+        }
+        if (bar == null || !bar.matches("[A-Za-z0-9]+")) {
+            throw new IllegalArgumentException("unsupported bar: " + bar);
+        }
+    }
+
+    private static String liveSwapFilter(boolean liveSwapOnly) {
+        return liveSwapOnly
+                ? " AND inst_id IN (SELECT inst_id FROM okx_instrument WHERE inst_type = 'SWAP' AND state = 'live')"
+                : "";
+    }
+
+    /**
+     * 窗口化缺口巡检：定位 [fromMs, toMs] 内相邻已存在行间距超过一个周期的所有段（可只看 live SWAP）。
+     *
+     * <p>与 {@link #gaps} 不同，这里一次扫全池而不是单 inst_id，因此 bar/kline_type 用等值字面量
+     * 拼进 SQL（值已校验为字母数字/枚举），ts_ms 用字面量上下界，让 TimescaleDB 能裁剪 chunk 并按
+     * 压缩 chunk 的 segmentby(bar,kline_type) 剪枝；参数化 JOIN 或 now() 会退化成全表扫 30GB。</p>
+     */
+    public List<GapSegment> gapsInWindow(String klineType, String bar, long fromMs, long toMs, long intervalMs,
+            boolean liveSwapOnly) {
+        requireBarAndType(klineType, bar);
+        if (intervalMs <= 0L || toMs <= fromMs) {
+            return List.of();
+        }
+        String sql = "WITH ordered AS ("
+                + " SELECT inst_id, ts_ms, LAG(ts_ms) OVER (PARTITION BY inst_id ORDER BY ts_ms) AS prev_ts"
+                + " FROM okx_kline"
+                + " WHERE kline_type = '" + klineType + "' AND bar = '" + bar + "'"
+                + " AND ts_ms >= " + fromMs + " AND ts_ms <= " + toMs + liveSwapFilter(liveSwapOnly)
+                + ") SELECT inst_id, prev_ts, ts_ms FROM ordered"
+                + " WHERE prev_ts IS NOT NULL AND ts_ms - prev_ts > " + intervalMs;
+        return jdbcTemplate.query(sql, (rs, rowNum) -> {
+            long prev = rs.getLong("prev_ts");
+            long ts = rs.getLong("ts_ms");
+            return new GapSegment(rs.getString("inst_id"), prev, ts, (ts - prev) / intervalMs - 1L);
+        });
+    }
+
+    /** 窗口内某 (klineType, bar) 的最新 ts（可只看 live SWAP）；无数据返回 null。同样用字面量裁剪。 */
+    public Long latestTsInWindow(String klineType, String bar, long fromMs, long toMs, boolean liveSwapOnly) {
+        requireBarAndType(klineType, bar);
+        String sql = "SELECT MAX(ts_ms) FROM okx_kline"
+                + " WHERE kline_type = '" + klineType + "' AND bar = '" + bar + "'"
+                + " AND ts_ms >= " + fromMs + " AND ts_ms <= " + toMs + liveSwapFilter(liveSwapOnly);
+        List<Long> rows = jdbcTemplate.query(sql, (rs, rowNum) -> rs.getObject(1, Long.class));
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     /**
      * 查某个品种某个周期在 [fromMs, toMs] 内已有哪些 K 线。
      *

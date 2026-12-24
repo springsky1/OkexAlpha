@@ -38,6 +38,8 @@ class OkxPropertiesBindingTest {
             "okx.backfill.max-tasks-per-job=5000",
             "okx.backfill.coverage-skip=true",
             "okx.backfill.coverage-refresh-ms=86400000",
+            "okx.backfill.coverage-refresh-ms-by-bar.1m=180000",
+            "okx.backfill.coverage-refresh-ms-by-bar.5m=900000",
             "okx.sync.include-options=true",
             "okx.schedule.enabled=false",
             "okx.api-log.enabled=true",
@@ -102,6 +104,9 @@ class OkxPropertiesBindingTest {
             assertThat(p.rateLimit().booksPer2s()).isEqualTo(4);
             assertThat(p.retry()).as("retry").isNotNull();
             assertThat(p.backfill()).as("backfill").isNotNull();
+            assertThat(p.backfill().coverageRefreshMsFor("1m")).isEqualTo(180_000L);
+            assertThat(p.backfill().coverageRefreshMsFor("5m")).isEqualTo(900_000L);
+            assertThat(p.backfill().coverageRefreshMsFor("3m")).isEqualTo(86_400_000L);
             assertThat(p.sync()).as("sync").isNotNull();
             assertThat(p.schedule()).as("schedule").isNotNull();
             assertThat(p.apiLog()).as("apiLog").isNotNull();

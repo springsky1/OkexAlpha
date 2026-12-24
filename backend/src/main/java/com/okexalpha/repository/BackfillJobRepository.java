@@ -34,7 +34,7 @@ public class BackfillJobRepository {
 
     private static final String JOB_COLUMNS = """
             id, data_type, request::text AS request, status, task_total, task_done, task_failed,
-            rows_written, error, created_at, started_at, finished_at
+            task_skipped, rows_written, error, warning, created_at, started_at, finished_at
             """;
 
     private static final String TASK_COLUMNS = """
@@ -50,8 +50,10 @@ public class BackfillJobRepository {
             rs.getInt("task_total"),
             rs.getInt("task_done"),
             rs.getInt("task_failed"),
+            rs.getInt("task_skipped"),
             rs.getLong("rows_written"),
             rs.getString("error"),
+            rs.getString("warning"),
             offset(rs, "created_at"),
             offset(rs, "started_at"),
             offset(rs, "finished_at"));
@@ -125,13 +127,52 @@ public class BackfillJobRepository {
     }
 
     public int setJobStatus(long jobId, JobStatus status, String error) {
+        return setJobStatus(jobId, status, error, null);
+    }
+
+    public int setJobStatus(long jobId, JobStatus status, String error, String warning) {
         String sql = switch (status) {
-            case RUNNING -> "UPDATE okx_backfill_job SET status = ?, started_at = coalesce(started_at, now()), error = ?, updated_at = now() WHERE id = ?";
-            case DONE, FAILED, CANCELED -> "UPDATE okx_backfill_job SET status = ?, finished_at = now(), error = ?, updated_at = now() WHERE id = ?";
-            default -> "UPDATE okx_backfill_job SET status = ?, error = ?, updated_at = now() WHERE id = ?";
+            case RUNNING -> "UPDATE okx_backfill_job SET status = ?, started_at = coalesce(started_at, now()), error = ?, warning = ?, updated_at = now() WHERE id = ?";
+            case DONE, FAILED, CANCELED -> "UPDATE okx_backfill_job SET status = ?, finished_at = now(), error = ?, warning = ?, updated_at = now() WHERE id = ?";
+            default -> "UPDATE okx_backfill_job SET status = ?, error = ?, warning = ?, updated_at = now() WHERE id = ?";
         };
         // error 取值即真相：DONE 传 null 时必须清空历史错误，否则成功作业会残留 "N task(s) failed"。
-        return jdbcTemplate.update(sql, status.name(), error, jobId);
+        return jdbcTemplate.update(sql, status.name(), error, warning, jobId);
+    }
+
+    /** 终态写入只在作业仍处于 PENDING/RUNNING 时生效，避免执行线程覆盖用户刚点的取消失败状态。 */
+    public boolean finishJobIfActive(long jobId, JobStatus status, String error, String warning) {
+        return jdbcTemplate.update("""
+                UPDATE okx_backfill_job
+                   SET status = ?, finished_at = now(), error = ?, warning = ?, updated_at = now()
+                 WHERE id = ? AND status IN ('PENDING', 'RUNNING')
+                """, status.name(), error, warning, jobId) > 0;
+    }
+
+    /**
+     * 取消作业的原子收口：终态只允许从 PENDING/RUNNING/PAUSED 进入；未结束任务一并 SKIPPED。
+     * 返回 false 表示状态前置条件不满足（已被别的线程结束）。
+     */
+    public boolean cancelJob(long jobId) {
+        return jdbcTemplate.update("""
+                UPDATE okx_backfill_job SET status = 'CANCELED', finished_at = now(), error = NULL,
+                       warning = '作业已取消，未完成任务不再执行', updated_at = now()
+                 WHERE id = ? AND status NOT IN ('DONE', 'CANCELED')
+                """, jobId) > 0;
+    }
+
+    public int skipUnfinishedTasks(long jobId, String error) {
+        return jdbcTemplate.update("""
+                UPDATE okx_backfill_task
+                   SET status = 'SKIPPED', last_error = coalesce(?, last_error),
+                       finished_at = coalesce(finished_at, now()), updated_at = now()
+                 WHERE job_id = ? AND status IN ('PENDING', 'RUNNING')
+                """, error, jobId);
+    }
+
+    /** 一条任务因永久错误（51001/50030）被跳过：只写 SKIPPED，不增加 retry。 */
+    public int skipTask(long taskId, String error) {
+        return finishTask(taskId, TaskStatus.SKIPPED, error, false);
     }
 
     /** 仅当 job 仍是 PENDING 时置为 RUNNING（多线程安全）。 */
@@ -190,6 +231,7 @@ public class BackfillJobRepository {
                     task_total = (SELECT count(*) FROM okx_backfill_task t WHERE t.job_id = j.id),
                     task_done = (SELECT count(*) FROM okx_backfill_task t WHERE t.job_id = j.id AND t.status = 'DONE'),
                     task_failed = (SELECT count(*) FROM okx_backfill_task t WHERE t.job_id = j.id AND t.status = 'FAILED'),
+                    task_skipped = (SELECT count(*) FROM okx_backfill_task t WHERE t.job_id = j.id AND t.status = 'SKIPPED'),
                     rows_written = (SELECT coalesce(sum(t.rows_written), 0) FROM okx_backfill_task t WHERE t.job_id = j.id),
                     updated_at = now()
                  WHERE j.id = ?
@@ -236,10 +278,13 @@ public class BackfillJobRepository {
             // 暂停/取消后的重新入队走 requeueTask：语义是「这次执行不算数」，不写错误、不烧重试次数。
             return requeueTask(taskId, truncated);
         }
+        // 作业已 CANCELED 时，迟到的执行线程不能把 SKIPPED 又改回 DONE/FAILED。
         return jdbcTemplate.update("""
                 UPDATE okx_backfill_task SET status = ?, last_error = ?, truncated = ?,
                        finished_at = coalesce(finished_at, now()), updated_at = now()
                  WHERE id = ?
+                   AND NOT EXISTS (SELECT 1 FROM okx_backfill_job j
+                                    WHERE j.id = okx_backfill_task.job_id AND j.status = 'CANCELED')
                 """, status.name(), error, truncated, taskId);
     }
 

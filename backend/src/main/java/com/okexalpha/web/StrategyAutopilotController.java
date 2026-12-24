@@ -5,6 +5,7 @@ import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -68,5 +69,11 @@ public class StrategyAutopilotController {
             @RequestParam(required = false) Integer offset) {
         PageArgs page = PageArgs.of(limit, offset, 20, 200);
         return ApiResponse.ok(service.runs(page.limit(), page.offset()));
+    }
+
+    /** 单条寻优记录的结构化明细（含各预设回测批次与判定）。 */
+    @GetMapping("/runs/{id}")
+    public ApiResponse<Map<String, Object>> runDetail(@PathVariable long id) {
+        return ApiResponse.ok(service.detail(id));
     }
 }

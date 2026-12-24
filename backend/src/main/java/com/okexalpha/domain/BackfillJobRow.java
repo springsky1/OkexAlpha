@@ -11,8 +11,10 @@ public record BackfillJobRow(
         int taskTotal,
         int taskDone,
         int taskFailed,
+        int taskSkipped,
         long rowsWritten,
         String error,
+        String warning,
         OffsetDateTime createdAt,
         OffsetDateTime startedAt,
         OffsetDateTime finishedAt) {

@@ -164,7 +164,7 @@ public class KlineTaskHandler implements BackfillTaskHandler {
             }
         }
         return KlineCoverage.planGaps(minTs, maxTs, rows, holes, startMs, endMs, intervalMs,
-                properties.backfill().coverageRefreshMs(), System.currentTimeMillis());
+                properties.backfill().coverageRefreshMsFor(bar.code()), System.currentTimeMillis());
     }
 
     private TaskParams parse(BackfillTaskRow task) {

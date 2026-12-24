@@ -35,7 +35,7 @@ class MarketSweepServiceTest {
     void setUp() {
         backfillService = mock(BackfillService.class);
         when(backfillService.submitKlines(any()))
-                .thenReturn(new BackfillService.JobSubmission(51990L, 2775));
+                .thenReturn(new BackfillService.JobSubmission(51990L, 2));
     }
 
     private MarketSweepService service(boolean enabled) {
@@ -58,15 +58,15 @@ class MarketSweepServiceTest {
         MarketSweepService.Result r = service(true).runOnce(false);
         assertThat(r.ran()).isTrue();
         assertThat(r.jobId()).isEqualTo(51990L);
-        assertThat(r.taskTotal()).isEqualTo(2775);
+        assertThat(r.taskTotal()).isEqualTo(10);
         assertThat(r.lookbackMs()).isEqualTo(8 * HOUR);
 
         ArgumentCaptor<KlineBackfillRequest> captor = ArgumentCaptor.forClass(KlineBackfillRequest.class);
-        verify(backfillService).submitKlines(captor.capture());
-        KlineBackfillRequest req = captor.getValue();
+        verify(backfillService, org.mockito.Mockito.times(5)).submitKlines(captor.capture());
+        KlineBackfillRequest req = captor.getAllValues().get(0);
         assertThat(req.instType()).isEqualTo("SWAP");
         assertThat(req.instIds()).isNull();
-        assertThat(req.bars()).containsExactly("5m", "15m", "1H", "4H", "1D");
+        assertThat(req.bars()).containsExactly("5m");
         assertThat(req.klineTypes()).containsExactly("CANDLE");
         assertThat(req.startMs()).isEqualTo(NOW - 8 * HOUR);
         assertThat(req.endMs()).isNull();
@@ -86,7 +86,7 @@ class MarketSweepServiceTest {
 
         MarketSweepService.Result forced = svc.runOnce(true);
         assertThat(forced.ran()).isTrue();
-        verify(backfillService, org.mockito.Mockito.times(2)).submitKlines(any());
+        verify(backfillService, org.mockito.Mockito.times(10)).submitKlines(any());
     }
 
     @Test
@@ -98,6 +98,71 @@ class MarketSweepServiceTest {
         assertThat(r.skippedReason()).isEqualTo("conflict");
         assertThat(r.note()).startsWith("任务已在途");
         assertThat(service(true).status().enabled()).isTrue();
+    }
+
+    @Test
+    @DisplayName("远端新币尚未入本地目录时，扫市仍按本地 SWAP 类型展开")
+    void remoteOnlyInstrumentDoesNotBreakSweep() {
+        MarketSweepService svc = new MarketSweepService(backfillService, true, 6 * HOUR, 8 * HOUR, "SWAP",
+                List.of("5m"), List.of("CANDLE"), clock::get,
+                () -> java.util.Map.of("ANDD-USDT-SWAP", true));
+
+        MarketSweepService.Result r = svc.runOnce(false);
+
+        assertThat(r.ran()).isTrue();
+        ArgumentCaptor<KlineBackfillRequest> captor = ArgumentCaptor.forClass(KlineBackfillRequest.class);
+        verify(backfillService).submitKlines(captor.capture());
+        KlineBackfillRequest req = captor.getValue();
+        assertThat(req.instIds()).isNull();
+        assertThat(req.instType()).isEqualTo("SWAP");
+    }
+
+    @Test
+    @DisplayName("实时清单刷新失败（空表）时仍按本地清单扫市，不阻塞")
+    void fallsBackToLocalListWhenRefreshFails() {
+        MarketSweepService svc = new MarketSweepService(backfillService, true, 6 * HOUR, 8 * HOUR, "SWAP",
+                List.of("5m"), List.of("CANDLE"), clock::get, java.util.Map::of);
+
+        MarketSweepService.Result r = svc.runOnce(false);
+
+        assertThat(r.ran()).isTrue();
+        ArgumentCaptor<KlineBackfillRequest> captor = ArgumentCaptor.forClass(KlineBackfillRequest.class);
+        verify(backfillService).submitKlines(captor.capture());
+        assertThat(captor.getValue().instIds()).isNull();
+        assertThat(captor.getValue().instType()).isEqualTo("SWAP");
+    }
+
+    @Test
+    @DisplayName("按周期回看：1m 7天、5m 14天、未列出周期回退兜底")
+    void perBarLookback() {
+        MarketSweepService svc = new MarketSweepService(backfillService, true, 6 * HOUR, 8 * HOUR,
+                java.util.Map.of("1m", 7 * 24 * HOUR, "5m", 14 * 24 * HOUR), "SWAP",
+                List.of("1m", "5m", "15m"), List.of("CANDLE"), clock::get, java.util.Map::of);
+
+        MarketSweepService.Result r = svc.runOnce(false);
+
+        assertThat(r.ran()).isTrue();
+        ArgumentCaptor<KlineBackfillRequest> captor = ArgumentCaptor.forClass(KlineBackfillRequest.class);
+        verify(backfillService, org.mockito.Mockito.times(3)).submitKlines(captor.capture());
+        List<KlineBackfillRequest> reqs = captor.getAllValues();
+        assertThat(reqs.get(0).bars()).containsExactly("1m");
+        assertThat(reqs.get(0).startMs()).isEqualTo(NOW - 7 * 24 * HOUR);
+        assertThat(reqs.get(1).bars()).containsExactly("5m");
+        assertThat(reqs.get(1).startMs()).isEqualTo(NOW - 14 * 24 * HOUR);
+        assertThat(reqs.get(2).bars()).containsExactly("15m");
+        assertThat(reqs.get(2).startMs()).isEqualTo(NOW - 8 * HOUR);
+        assertThat(svc.status().lookbackMsByBar()).containsEntry("1m", 7 * 24 * HOUR);
+    }
+
+    @Test
+    @DisplayName("lookback-ms-by-bar 字符串解析：合法项保留、非法项忽略")
+    void parsesBarMsMap() {
+        java.util.Map<String, Long> m = MarketSweepService.parseBarMsMap(
+                "1m:604800000, 5m:1209600000,bad,15m:x,1H:-1");
+        assertThat(m).containsOnlyKeys("1m", "5m");
+        assertThat(m.get("1m")).isEqualTo(604_800_000L);
+        assertThat(MarketSweepService.parseBarMsMap("").isEmpty()).isTrue();
+        assertThat(MarketSweepService.parseBarMsMap(null).isEmpty()).isTrue();
     }
 
     @Test

@@ -57,7 +57,8 @@ class MigrationScriptsTest {
                 "026_shadow_param_fingerprint",
                 "027_shadow_ledger_v2",
                 "028_screen_real_bot",
-                "029_account_equity_snapshot");
+                "029_account_equity_snapshot", "030_autopilot_param_ranges", "031_backfill_skip_and_history",
+                "032_optimizer_progress", "033_autopilot_progress_index");
     }
 
     @Test

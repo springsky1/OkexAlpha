@@ -306,19 +306,72 @@ export interface AutopilotSchedule {
   zone?: string
 }
 
+export type ApOutcome = 'PROMOTED' | 'NO_CANDIDATE' | 'BLOCKED_BY_RISK' | 'INTERRUPTED' | 'ERROR' | 'SKIPPED' | ''
+
+export interface ApRunProgress {
+  preset?: string | null
+  presetIndex?: number | null
+  presetCount?: number | null
+  phase?: string | null
+  status?: string | null
+  coinDone?: number | null
+  coinTotal?: number | null
+  combosDone?: number | null
+  combosTotal?: number | null
+  refineDone?: number | null
+  refineTotal?: number | null
+  percent: number
+  elapsedMs?: number | null
+  etaSeconds?: number | null
+  stale?: boolean
+  updatedAt?: string | null
+}
+
 export interface AutopilotRun {
   id: number
   trigger: string
   status: string
+  storedStatus?: string | null
+  outcome?: ApOutcome | string | null
   backtestRunId?: number | null
   strategyId?: number | null
   shadowOpened: number
   realOpened: number
-  detail?: string | null
+  detail?: unknown
   note?: string | null
   error?: string | null
   startedAt?: string | null
   finishedAt?: string | null
+  durationMs?: number
+  hasDetail?: boolean
+  progress?: ApRunProgress | null
+}
+
+export interface AutopilotRunBatch {
+  preset?: string
+  bot?: string
+  backtestRunId?: number | null
+  backtestStatus?: string | null
+  phase?: string | null
+  coinDone?: number | null
+  coinTotal?: number | null
+  combosDone?: number | null
+  combosTotal?: number | null
+  refineDone?: number | null
+  refineTotal?: number | null
+  verdicts?: Record<string, number> | null
+  candidateResultId?: number | null
+  status?: string | null
+}
+
+export interface AutopilotRunDetail extends AutopilotRun {
+  config?: Record<string, unknown> | null
+  detail?: Record<string, unknown> | null
+  batches?: AutopilotRunBatch[]
+  blockedReasons?: string[]
+  strategy?: { id?: number; name?: string } | null
+  candidateResultId?: number | null
+  chosenPreset?: string | null
 }
 
 export interface AutopilotTrading {
@@ -509,6 +562,81 @@ const RUN_LABELS: Record<string, string> = {
 
 export function apRunStatusLabel(status: string): string {
   return RUN_LABELS[String(status || '').toUpperCase()] || String(status || '-')
+}
+
+const OUTCOME_LABELS: Record<string, string> = {
+  PROMOTED: '已提升',
+  NO_CANDIDATE: '无候选',
+  BLOCKED_BY_RISK: '风控未提升',
+  INTERRUPTED: '已中断',
+  ERROR: '执行失败',
+  SKIPPED: '已跳过'
+}
+
+export function apOutcomeLabel(outcome: unknown): string {
+  return OUTCOME_LABELS[String(outcome || '').toUpperCase()] || ''
+}
+
+/** 页面主标签：运行中显示“运行中”，否则优先显示结果分类（把“回测完成但被风控拦下”与真正失败区分开）。 */
+export function apRunBadge(run: AutopilotRun | null | undefined): string {
+  if (!run) return '-'
+  const outcome = String(run.outcome || '').toUpperCase()
+  if (run.status === 'RUNNING') return '运行中'
+  if (outcome === 'BLOCKED_BY_RISK') return '回测完成 · 风控未提升'
+  if (outcome === 'INTERRUPTED') return '已中断'
+  if (outcome === 'ERROR') return '执行失败'
+  if (outcome === 'PROMOTED') return '已提升'
+  if (outcome === 'NO_CANDIDATE') return '无候选'
+  if (outcome === 'SKIPPED') return '已跳过'
+  return apRunStatusLabel(run.status)
+}
+
+export function apRunBadgeClass(run: AutopilotRun | null | undefined): string {
+  if (!run) return 'muted'
+  if (run.status === 'RUNNING') return 'warn'
+  const outcome = String(run.outcome || '').toUpperCase()
+  if (outcome === 'PROMOTED') return 'ok'
+  if (outcome === 'BLOCKED_BY_RISK' || outcome === 'NO_CANDIDATE' || outcome === 'SKIPPED') return 'muted'
+  if (outcome === 'ERROR' || outcome === 'INTERRUPTED') return 'err'
+  return apRunStatusClass(run.status)
+}
+
+/** 进度文案：阶段 + 当前批内比例；有 ETA 显示剩余时间，样本不足显示“估算中”，长时间无进展显示“可能停滞”。 */
+export function apProgressText(run: AutopilotRun | null | undefined): string {
+  if (!run) return ''
+  if (run.status === 'RUNNING' && run.progress && run.progress.stale) return '可能停滞（3 分钟无进展）'
+  const p = run.progress
+  if (!p) return run.status === 'RUNNING' ? '等待进度…' : ''
+  const phase = String(p.phase || '').toUpperCase() === 'REFINE' ? '精调' : (p.phase ? '粗筛' : '')
+  const preset = p.preset ? '预设 ' + p.preset + (p.presetIndex && p.presetCount ? ' ' + p.presetIndex + '/' + p.presetCount : '') : ''
+  const bits: string[] = []
+  if (preset) bits.push(preset)
+  if (phase) bits.push(phase)
+  if (run.status === 'RUNNING') {
+    bits.push(Math.round(Number(p.percent || 0)) + '%')
+    if (p.phase && String(p.phase).toUpperCase() === 'REFINE' && Number(p.refineTotal || 0) > 0) {
+      bits.push('精调 ' + Number(p.refineDone || 0) + '/' + Number(p.refineTotal || 0))
+    } else if (Number(p.combosTotal || 0) > 0) {
+      bits.push('组合 ' + Number(p.combosDone || 0) + '/' + Number(p.combosTotal || 0))
+    }
+    if (Number(p.etaSeconds || 0) > 0) bits.push('预计剩余 ' + apEtaText(Number(p.etaSeconds)))
+    else if (Number(p.elapsedMs || 0) < 5000) bits.push('估算中')
+  }
+  return bits.filter(Boolean).join(' · ')
+}
+
+export function apEtaText(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return s + ' 秒'
+  const m = Math.floor(s / 60)
+  if (m < 60) return m + ' 分钟'
+  return Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分'
+}
+
+export function apDurationText(ms: unknown): string {
+  const n = Number(ms || 0)
+  if (!Number.isFinite(n) || n <= 0) return '-'
+  return apEtaText(n / 1000)
 }
 
 export function apRunStatusClass(status: string): string {

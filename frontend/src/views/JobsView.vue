@@ -279,7 +279,7 @@ watch(() => route?.query, () => void applyRouteQuery())
               <th>状态</th>
               <th>进度</th>
               <th class="num">已完成 / 总数</th>
-              <th class="num">失败数</th>
+              <th class="num">跳过 / 失败</th>
               <th class="num">写入行数</th>
               <th>创建时间</th>
               <th>操作</th>
@@ -301,8 +301,12 @@ watch(() => route?.query, () => void applyRouteQuery())
                   <span v-else class="muted">{{ j.taskTotal === 0 ? '暂无任务' : '—' }}</span>
                 </td>
                 <td class="num progress-text">{{ fmtInt(j.taskDone) }}/{{ fmtInt(j.taskTotal) }}</td>
-                <td class="num" :class="{ 'danger-text': Number(j.taskFailed) > 0 }">{{ fmtInt(j.taskFailed) }}</td>
-                <td class="num">{{ fmtInt(j.rowsWritten) }}</td>
+                <td class="num">
+                  <span :class="{ 'warn-text': Number(j.taskSkipped) > 0 }">{{ fmtInt(j.taskSkipped) }}</span>
+                  <span class="muted"> / </span>
+                  <span :class="{ 'danger-text': Number(j.taskFailed) > 0 }">{{ fmtInt(j.taskFailed) }}</span>
+                </td>
+                <td class="num">{{ fmtInt(j.rowsWritten) }}<div v-if="j.warning" class="muted small">{{ j.warning }}</div></td>
                 <td class="mono">{{ createdAtText(j) }}</td>
                 <td>
                   <div class="row-actions">

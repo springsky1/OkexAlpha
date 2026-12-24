@@ -104,7 +104,7 @@ class BacktestPromoteTest {
 
     private static BacktestRunRow run() {
         return new BacktestRunRow(2L, null, "demo", "DONE", "1m", 1785748984081L, 1793524984081L, "DONE",
-                "{\"instIds\":[\"BTC-USDT-SWAP\",\"SOL-USDT-SWAP\"],\"bar\":\"1m\"}", 2, 2, 80, 80, 70L, null,
+                "{\"instIds\":[\"BTC-USDT-SWAP\",\"SOL-USDT-SWAP\"],\"bar\":\"1m\"}", 2, 2, 80, 80, 0, 0, 70L, null,
                 null, null, null);
     }
 }

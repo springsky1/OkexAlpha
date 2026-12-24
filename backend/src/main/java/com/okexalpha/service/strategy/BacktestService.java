@@ -438,6 +438,8 @@ public class BacktestService {
             if (distinct.size() < ranked.size()) {
                 log.info("backtest {} distinct results: {} of {} combos", runId, distinct.size(), ranked.size());
             }
+            int refineTotal = Math.min(plan.topN(), distinct.size()) * plan.coins().size();
+            repository.updateRefineTotal(runId, refineTotal);
             long bestResultId = refine(runId, plan, distinct);
             if (bestResultId > 0) {
                 repository.setBestResult(runId, bestResultId);
@@ -771,6 +773,8 @@ public class BacktestService {
     private long refine(long runId, Plan plan, List<Ranked> ranked) {
         int topCount = Math.min(plan.topN(), ranked.size());
         long bestResultId = 0;
+        int refineDone = 0;
+        int refineTotal = 0;
         for (Ranked item : ranked.subList(0, topCount)) {
             if (canceled(runId)) {
                 return bestResultId;
@@ -780,6 +784,9 @@ public class BacktestService {
                 bestResultId = aggregateId(runId, item.params().key());
             }
             for (String instId : plan.coins()) {
+                // 精调是一个组合×逐币的循环，按币写进度：否则 REFINE 阶段进度条会一直停在上一步的 100%。
+                refineTotal = Math.max(refineTotal, topCount * plan.coins().size());
+                repository.updateRefineProgress(runId, refineDone, refineTotal);
                 CoinCtx ctx = coinCtx(instId, plan);
                 StrategyParams params = ctx.params(item.params());
                 if (!ctx.fillable(params)) {
@@ -803,8 +810,11 @@ public class BacktestService {
                     repository.insertTrades(runId, resultId, instId, out.trades());
                     repository.insertEquity(resultId, out.equity());
                 }
+                refineDone++;
+                repository.updateRefineProgress(runId, refineDone, refineTotal);
             }
         }
+        repository.updateRefineProgress(runId, refineTotal, refineTotal);
         return bestResultId;
     }
 

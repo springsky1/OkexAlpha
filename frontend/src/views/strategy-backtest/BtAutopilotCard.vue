@@ -3,24 +3,7 @@
    配置存 okx_autopilot_config（后端 AutopilotService），这里只做表单与状态展示。 */
 import { computed, onMounted, onUnmounted, watch } from 'vue'
 import {
-  AP_BARS,
-  AP_INTERVALS,
-  AP_LIMITS,
-  AP_ORDER_TYPES,
-  AP_PRESETS,
-  apDetailLines,
-  apEstimateLabel,
-  apFmtLocal,
-  apIntervalLabel,
-  apNextRunLabel,
-  apOrderDesc,
-  apOrderFlags,
-  apPresetLabel,
-  apRealGate,
-  apRunStatusLabel,
-  apSummary,
-  type ApOrderType
-} from './autopilotLogic'
+  AP_BARS, AP_INTERVALS, AP_LIMITS, AP_ORDER_TYPES, AP_PRESETS, apDetailLines, apEstimateLabel, apFmtLocal, apIntervalLabel, apNextRunLabel, apOrderDesc, apOrderFlags, apPresetLabel, apRealGate, apRunStatusLabel, apSummary, type ApOrderType, apRunBadge, apProgressText, apDurationText } from './autopilotLogic'
 import { apPageSession, AP_POLL_MS } from './autopilotSession'
 
 const session = apPageSession()
@@ -244,11 +227,11 @@ onUnmounted(stopPolling)
             <tr v-for="run in state.runs" :key="run.id">
               <td>{{ run.id }}</td>
               <td>{{ run.trigger }}</td>
-              <td><span class="badge" :data-status="run.status">{{ apRunStatusLabel(run.status) }}</span></td>
+              <td><span class="badge" :data-status="run.status">{{ apRunBadge(run) }}</span><small v-if="run.status === 'RUNNING' && apProgressText(run)" class="hint"> {{ apProgressText(run) }}</small></td>
               <td>{{ run.backtestRunId ? '#' + run.backtestRunId : '-' }}</td>
               <td>{{ run.strategyId ? '#' + run.strategyId : '-' }}</td>
               <td>{{ run.shadowOpened }} / {{ run.realOpened }}</td>
-              <td>{{ run.startedAt ? apFmtLocal(Date.parse(run.startedAt)) : '-' }}</td>
+              <td>{{ run.startedAt ? apFmtLocal(Date.parse(run.startedAt)) : '-' }}<small v-if="run.durationMs" class="hint"> · {{ apDurationText(run.durationMs) }}</small></td>
             </tr>
           </tbody>
         </table>

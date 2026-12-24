@@ -282,7 +282,7 @@ class KlinePaginationTest {
 
     @Test
     void coverageDisabledKeepsLegacySinglePass() {
-        KlineTaskHandler legacy = handlerWith(new OkxProperties.Backfill(8, 64, 300, true, 5000, false, 0L));
+        KlineTaskHandler legacy = handlerWith(new OkxProperties.Backfill(8, 64, 300, true, 5000, false, 0L, java.util.Map.of()));
         // 即使库内已全覆盖，关掉 coverage-skip 后仍从 endMs 整段重拉（legacy 语义）
         stubPages(List.of(candle(END - HOUR), candle(END - 2 * HOUR)));
 

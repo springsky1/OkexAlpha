@@ -35,10 +35,9 @@ public class BackfillRecovery implements ApplicationRunner {
     public void run(ApplicationArguments args) {
         int interrupted = jobRepository.markInterrupted();
         int resetTasks = jobRepository.resetRunningTasks();
-        if (interrupted == 0 && resetTasks == 0) {
-            return;
+        if (interrupted > 0 || resetTasks > 0) {
+            log.warn("recovered from restart: {} job(s) paused, {} task(s) reset to PENDING", interrupted, resetTasks);
         }
-        log.warn("recovered from restart: {} job(s) paused, {} task(s) reset to PENDING", interrupted, resetTasks);
         if (!properties.backfill().autoResume()) {
             return;
         }
@@ -47,7 +46,13 @@ public class BackfillRecovery implements ApplicationRunner {
             jobRepository.setJobStatus(jobId, JobStatus.PENDING, null);
             jobRepository.refreshCounters(jobId);
             backfillService.dispatch(jobId);
-            log.info("auto-resumed job {}", jobId);
+            log.info("auto-resumed interrupted job {}", jobId);
+        }
+        // A process can be stopped after a job is created but before its async dispatch starts.
+        // Persisted PENDING rows are valid work and must not remain stuck after restart.
+        for (Long jobId : jobRepository.findJobIds(JobStatus.PENDING)) {
+            backfillService.dispatch(jobId);
+            log.info("resumed pending job {}", jobId);
         }
     }
 }

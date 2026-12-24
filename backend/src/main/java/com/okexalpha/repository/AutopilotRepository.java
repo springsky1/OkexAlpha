@@ -36,7 +36,8 @@ public class AutopilotRepository {
 
     private static final String RUN_COLUMNS = """
             SELECT id, trigger, status, backtest_run_id, strategy_id, shadow_opened, real_opened,
-                   detail::text AS detail, note, error, started_at, finished_at
+                   detail::text AS detail, note, error, started_at, finished_at,
+                   outcome, progress_percent, progress_stage, progress_detail::text AS progress_detail, updated_at
             FROM okx_autopilot_run
             """;
 
@@ -53,7 +54,12 @@ public class AutopilotRepository {
                     rs.getString("note"),
                     rs.getString("error"),
                     rs.getObject("started_at", OffsetDateTime.class),
-                    rs.getObject("finished_at", OffsetDateTime.class));
+                    rs.getObject("finished_at", OffsetDateTime.class),
+                    rs.getString("outcome"),
+                    rs.getInt("progress_percent"),
+                    rs.getString("progress_stage"),
+                    rs.getString("progress_detail"),
+                    rs.getObject("updated_at", OffsetDateTime.class));
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
@@ -165,6 +171,32 @@ public class AutopilotRepository {
                     finished_at = now()
                 WHERE id = ?
                 """, status, shadowOpened, realOpened, detailJson, note, error, id);
+    }
+
+    /** 终态写入：带结果分类与 100% 进度；旧调用方走默认 outcome 推断。 */
+    public void finishRun(long id, String status, int shadowOpened, int realOpened, String detailJson, String note,
+            String error, String outcome) {
+        jdbcTemplate.update("""
+                UPDATE okx_autopilot_run
+                SET status = ?, shadow_opened = ?, real_opened = ?, detail = ?::jsonb, note = ?, error = ?,
+                    outcome = ?, progress_percent = 100, progress_stage = 'DONE', updated_at = now(), finished_at = now()
+                WHERE id = ?
+                """, status, shadowOpened, realOpened, detailJson, note, error, outcome, id);
+    }
+
+    /** 运行中刷新进度快照；同时推进 updated_at，供页面判断「是否停滞」。 */
+    public void updateProgress(long id, int percent, String stage, String detailJson) {
+        jdbcTemplate.update("""
+                UPDATE okx_autopilot_run
+                   SET progress_percent = ?, progress_stage = ?, progress_detail = ?::jsonb, updated_at = now()
+                 WHERE id = ? AND status = 'RUNNING'
+                """, Math.max(0, Math.min(100, percent)), stage, detailJson, id);
+    }
+
+    public String detailOf(long id) {
+        List<String> rows = jdbcTemplate.queryForList(
+                "SELECT detail::text FROM okx_autopilot_run WHERE id = ?", String.class, id);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     public AutopilotRunRow findRun(long id) {

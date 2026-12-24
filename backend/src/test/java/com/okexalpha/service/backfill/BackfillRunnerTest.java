@@ -27,6 +27,8 @@ import org.junit.jupiter.api.Test;
 
 import tools.jackson.databind.json.JsonMapper;
 
+import com.okexalpha.client.OkxApiException;
+import com.okexalpha.client.TransportResponse;
 import com.okexalpha.config.OkxProperties;
 import com.okexalpha.domain.BackfillJobRow;
 import com.okexalpha.domain.BackfillTaskRow;
@@ -94,7 +96,7 @@ class BackfillRunnerTest {
         verify(repository, times(1)).claimTask(3L);
         verify(handler, times(3)).execute(any(), any());
         verify(repository, times(3)).finishTask(anyLong(), eq(TaskStatus.DONE), isNull(), eq(false));
-        verify(repository).setJobStatus(JOB, JobStatus.DONE, null);
+        verify(repository).finishJobIfActive(JOB, JobStatus.DONE, null, null);
     }
 
     @Test
@@ -116,7 +118,7 @@ class BackfillRunnerTest {
         verify(repository, times(1)).claimTask(1L);
         verify(repository, times(1)).claimTask(2L);
         verify(handler, times(2)).execute(any(), any());
-        verify(repository).setJobStatus(JOB, JobStatus.DONE, null);
+        verify(repository).finishJobIfActive(JOB, JobStatus.DONE, null, null);
     }
 
     @Test
@@ -139,7 +141,69 @@ class BackfillRunnerTest {
         verify(repository, times(3)).claimTask(7L);
         verify(repository, times(2)).releaseTask(7L);
         verify(repository, times(1)).finishTask(eq(7L), eq(TaskStatus.FAILED), contains("boom"), eq(false));
-        verify(repository).setJobStatus(eq(JOB), eq(JobStatus.FAILED), contains("1 task(s) failed"));
+        verify(repository).finishJobIfActive(eq(JOB), eq(JobStatus.FAILED), contains("1 task(s) failed"), isNull());
+    }
+
+    @Test
+    @DisplayName("51001 品种不存在：第一次就 SKIPPED，不重试，也不标 FAILED")
+    void permanent51001SkipsOnce() {
+        BackfillTaskRow task = task(8L, "KLINE", 1);
+        when(repository.findTasks(JOB, TaskStatus.PENDING)).thenReturn(List.of(task), List.of());
+        when(repository.claimTask(8L)).thenReturn(true);
+        when(repository.findTask(8L)).thenReturn(task);
+        when(handler.dataTypes()).thenReturn(List.of(DataType.KLINE));
+        when(handler.execute(any(), any())).thenThrow(new OkxApiException(OkxApiException.Kind.INVALID_PARAM,
+                "51001", 400, "okx error 51001: instrument missing", new TransportResponse(400, "{}")));
+        when(repository.countTasks(JOB, TaskStatus.SKIPPED)).thenReturn(1);
+        stubJobHeader("KLINE");
+
+        runner(1, handler).runJob(JOB);
+
+        verify(repository, times(1)).claimTask(8L);
+        verify(repository, never()).releaseTask(8L);
+        verify(repository).finishTask(eq(8L), eq(TaskStatus.SKIPPED), contains("51001"), eq(false));
+        verify(repository).finishJobIfActive(eq(JOB), eq(JobStatus.DONE), isNull(), contains("已跳过"));
+    }
+
+    @Test
+    @DisplayName("50030 超出保留期：同样单次 SKIPPED，不重试")
+    void rangeExhaustedSkipsOnce() {
+        BackfillTaskRow task = task(10L, "KLINE", 1);
+        when(repository.findTasks(JOB, TaskStatus.PENDING)).thenReturn(List.of(task), List.of());
+        when(repository.claimTask(10L)).thenReturn(true);
+        when(repository.findTask(10L)).thenReturn(task);
+        when(handler.dataTypes()).thenReturn(List.of(DataType.KLINE));
+        when(handler.execute(any(), any())).thenThrow(new OkxApiException(OkxApiException.Kind.RANGE_EXHAUSTED,
+                "50030", 400, "okx error 50030: out of range", new TransportResponse(400, "{}")));
+        stubJobHeader("KLINE");
+
+        runner(1, handler).runJob(JOB);
+
+        verify(repository, never()).releaseTask(10L);
+        verify(repository).finishTask(eq(10L), eq(TaskStatus.SKIPPED), contains("50030"), eq(false));
+    }
+
+    @Test
+    @DisplayName("临时错误（限流）仍走重试，三次后才 FAILED")
+    void retryableRateLimitStillRetries() {
+        AtomicInteger pendingCalls = new AtomicInteger();
+        AtomicInteger attempt = new AtomicInteger();
+        BackfillTaskRow failing = task(11L, "KLINE", 1);
+        when(repository.findTasks(JOB, TaskStatus.PENDING))
+                .thenAnswer(invocation -> pendingCalls.getAndIncrement() < 3 ? List.of(failing) : List.of());
+        when(repository.claimTask(11L)).thenReturn(true);
+        when(repository.findTask(11L)).thenAnswer(invocation -> task(11L, "KLINE", attempt.incrementAndGet()));
+        when(repository.countTasks(JOB, TaskStatus.FAILED)).thenReturn(1);
+        when(handler.dataTypes()).thenReturn(List.of(DataType.KLINE));
+        when(handler.execute(any(), any())).thenThrow(new OkxApiException(OkxApiException.Kind.RATE_LIMITED,
+                "50011", 429, "okx error 50011: slow down", new TransportResponse(429, "{}")));
+        stubJobHeader("KLINE");
+
+        runner(1, handler).runJob(JOB);
+
+        verify(repository, times(3)).claimTask(11L);
+        verify(repository, times(2)).releaseTask(11L);
+        verify(repository).finishTask(eq(11L), eq(TaskStatus.FAILED), contains("50011"), eq(false));
     }
 
     @Test
@@ -229,7 +293,7 @@ class BackfillRunnerTest {
 
         verify(repository, never()).findTasks(anyLong(), any());
         verify(repository, never()).claimTask(anyLong());
-        verify(repository, never()).setJobStatus(anyLong(), any(), any());
+        verify(repository, never()).finishJobIfActive(anyLong(), any(), any(), any());
     }
 
     @Test
@@ -283,7 +347,7 @@ class BackfillRunnerTest {
     }
 
     private static BackfillJobRow jobRow(String dataType, String status) {
-        return new BackfillJobRow(JOB, dataType, "{}", status, 1, 0, 0, 0L, null, null, null, null);
+        return new BackfillJobRow(JOB, dataType, "{}", status, 1, 0, 0, 0, 0L, null, null, null, null, null);
     }
 
     private static BackfillTaskRow task(long id, String params, int attempts) {
@@ -297,7 +361,7 @@ class BackfillRunnerTest {
                 base.retry(), base.rateLimit(),
                 new OkxProperties.Backfill(workerThreads, base.backfill().queueCapacity(), base.backfill().pageLimit(),
                         base.backfill().autoResume(), base.backfill().maxTasksPerJob(), base.backfill().coverageSkip(),
-                        base.backfill().coverageRefreshMs()),
+                        base.backfill().coverageRefreshMs(), base.backfill().coverageRefreshMsByBar()),
                 base.sync(), base.schedule(), base.apiLog(), base.db(), base.strategy());
     }
 }

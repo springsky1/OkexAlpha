@@ -18,7 +18,7 @@ public final class BackfillControls {
     public static BackfillControl running(long jobId) {
         BackfillJobRepository jobRepository = mock(BackfillJobRepository.class);
         when(jobRepository.findJob(jobId)).thenReturn(new BackfillJobRow(
-                jobId, "KLINE", "{}", "RUNNING", 1, 0, 0, 0L, null, null, null, null));
+                jobId, "KLINE", "{}", "RUNNING", 1, 0, 0, 0, 0L, null, null, null, null, null));
         return new BackfillControl(jobId, jobRepository);
     }
 
@@ -26,7 +26,7 @@ public final class BackfillControls {
     public static BackfillControl paused(long jobId) {
         BackfillJobRepository jobRepository = mock(BackfillJobRepository.class);
         when(jobRepository.findJob(jobId)).thenReturn(new BackfillJobRow(
-                jobId, "KLINE", "{}", "PAUSED", 1, 0, 0, 0L, null, null, null, null));
+                jobId, "KLINE", "{}", "PAUSED", 1, 0, 0, 0, 0L, null, null, null, null, null));
         return new BackfillControl(jobId, jobRepository);
     }
 

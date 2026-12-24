@@ -555,7 +555,7 @@ class IncrementalSyncServiceTest {
     }
 
     private static BackfillJobRow jobWithStatus(long id, JobStatus status) {
-        return new BackfillJobRow(id, DataType.KLINE.name(), "{}", status.name(), 1, 0, 0, 0L, null, null, null,
-                null);
+        return new BackfillJobRow(id, DataType.KLINE.name(), "{}", status.name(), 1, 0, 0, 0, 0L, null, null, null,
+                null, null);
     }
 }

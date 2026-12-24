@@ -27,9 +27,11 @@ import com.okexalpha.client.OkxTradeClient;
 import com.okexalpha.config.OkxProperties;
 import com.okexalpha.config.TradingModeHolder;
 import com.okexalpha.domain.AutopilotRunRow;
+import com.okexalpha.domain.BacktestRunRow;
 import com.okexalpha.domain.Bar;
 import com.okexalpha.domain.MinOrderRow;
 import com.okexalpha.error.BadRequestException;
+import com.okexalpha.error.NotFoundException;
 import com.okexalpha.error.ConflictException;
 import com.okexalpha.repository.AutopilotRepository;
 import com.okexalpha.repository.BacktestRepository;
@@ -282,7 +284,7 @@ public class AutopilotService {
         schedule.put("isDue", config.enabled() && now >= dueAt);
         schedule.put("zone", ZONE.getId());
         out.put("schedule", schedule);
-        out.put("lastRun", last == null ? null : runMap(last));
+        out.put("lastRun", last == null ? null : runSummary(last));
         out.put("running", running.get() || repository.hasRunningRun());
         out.put("backtestRunning", backtestRepository.countActive() > 0);
         out.put("trading", tradingMap());
@@ -326,7 +328,58 @@ public class AutopilotService {
     public Map<String, Object> runs(int limit, int offset) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("total", repository.countRuns());
-        out.put("items", repository.listRuns(limit, offset).stream().map(AutopilotService::runMap).toList());
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (AutopilotRunRow row : repository.listRuns(limit, offset)) {
+            items.add(runSummary(row));
+        }
+        out.put("items", items);
+        return out;
+    }
+
+    /** 单条寻优记录的结构化明细：配置、各预设批次、回测进度、候选/判定、提升与开单结果。 */
+    public Map<String, Object> detail(long runId) {
+        AutopilotRunRow row = repository.findRun(runId);
+        if (row == null) {
+            throw new NotFoundException("autopilot run not found: " + runId);
+        }
+        Map<String, Object> out = runSummary(row);
+        Map<String, Object> detail = parseDetail(row.detail());
+        List<Map<String, Object>> batches = batchesOf(row, detail);
+        detail.put("batches", batches);
+        out.put("detail", detail);
+
+        Map<String, Object> strategy = new LinkedHashMap<>();
+        strategy.put("id", row.strategyId());
+        strategy.put("name", detail.get("strategyName"));
+        out.put("strategy", row.strategyId() == null ? null : strategy);
+
+        List<String> blocking = new ArrayList<>();
+        Object blocked = detail.get("blockedReason");
+        if (blocked != null && !String.valueOf(blocked).isBlank()) {
+            blocking.add(String.valueOf(blocked));
+        }
+        Object error = row.error();
+        if (error != null && !String.valueOf(error).isBlank()) {
+            blocking.add(String.valueOf(error));
+        }
+        out.put("blockedReasons", blocking);
+        Object inferredCandidate = detail.get("candidateResultId");
+        if (inferredCandidate == null) {
+            for (Map<String, Object> batch : batches) {
+                if (batch.get("candidateResultId") != null) {
+                    inferredCandidate = batch.get("candidateResultId");
+                    break;
+                }
+            }
+        }
+        out.put("candidateResultId", inferredCandidate);
+        out.put("chosenPreset", detail.get("chosenPreset"));
+        out.put("config", detail.get("config"));
+        out.put("shadowOpened", row.shadowOpened());
+        out.put("realOpened", row.realOpened());
+        out.put("note", row.note());
+        out.put("error", row.error());
+        out.put("detailAvailable", !detail.isEmpty());
         return out;
     }
 
@@ -575,7 +628,7 @@ public class AutopilotService {
             executor.execute(() -> runGuarded(runId, trigger, config));
         } catch (RuntimeException ex) {
             running.set(false);
-            repository.finishRun(runId, "FAILED", 0, 0, null, null, "提交执行失败：" + ex.getMessage());
+            repository.finishRun(runId, "FAILED", 0, 0, null, null, "提交执行失败：" + ex.getMessage(), "ERROR");
             throw ex;
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -591,7 +644,7 @@ public class AutopilotService {
         } catch (RuntimeException ex) {
             log.warn("自动寻优 #{} 失败：{}", runId, ex.toString());
             repository.finishRun(runId, "FAILED", 0, 0, null, null,
-                    ex.getMessage() == null ? ex.toString() : ex.getMessage());
+                    ex.getMessage() == null ? ex.toString() : ex.getMessage(), "ERROR");
         } finally {
             running.set(false);
         }
@@ -603,7 +656,7 @@ public class AutopilotService {
         detail.put("config", configMap(config));
 
         if (backtestRepository.countActive() > 0) {
-            repository.finishRun(runId, "SKIPPED", 0, 0, toJson(detail), "已有回测批次在跑，本次跳过（不推进排期）", null);
+            repository.finishRun(runId, "SKIPPED", 0, 0, toJson(detail), "已有回测批次在跑，本次跳过（不推进排期）", null, "SKIPPED");
             log.info("自动寻优 #{} 跳过：已有回测在跑", runId);
             return;
         }
@@ -616,7 +669,7 @@ public class AutopilotService {
         double accountCapitalUsd = realEquityUsdOrZero();
         if (!(accountCapitalUsd > 0d)) {
             repository.finishRun(runId, "SKIPPED", 0, 0, toJson(detail),
-                    "读不到真实账户权益，本次不跑回测（共享账户口径无法确定）", null);
+                    "读不到真实账户权益，本次不跑回测（共享账户口径无法确定）", null, "SKIPPED");
             log.warn("自动寻优 #{} 跳过：真实账户权益不可用", runId);
             return;
         }
@@ -671,7 +724,7 @@ public class AutopilotService {
                 repository.attachBacktest(runId, btRunId);
                 detail.put("backtestRunId", btRunId);
             }
-            String status = awaitBacktest(btRunId, detail);
+            String status = awaitBacktest(runId, btRunId, preset, presets.size(), presets.indexOf(preset), detail);
             batch.put("status", status);
             if (!"DONE".equals(status)) {
                 if (failedStatus == null) {
@@ -695,11 +748,12 @@ public class AutopilotService {
         if (candidateId == null) {
             if (backtestRunId == null) {
                 repository.finishRun(runId, "FAILED", 0, 0, toJson(detail),
-                        failedStatus == null ? "没有可执行的参数范围预设" : "回测未正常完成：" + failedStatus, null);
+                        failedStatus == null ? "没有可执行的参数范围预设" : "回测未正常完成：" + failedStatus, null, "ERROR");
                 return;
             }
             String why = failedStatus == null ? "回测无 CANDIDATE 结果，本次不提升" : "回测未正常完成：" + failedStatus;
-            repository.finishRun(runId, "DONE", 0, 0, toJson(detail), why + "（遍历 " + presets.size() + " 个预设）", null);
+            repository.finishRun(runId, "DONE", 0, 0, toJson(detail), why + "（遍历 " + presets.size() + " 个预设）", null,
+                    failedStatus == null ? "NO_CANDIDATE" : "ERROR");
             log.info("自动寻优 #{}：{} 个预设均无 CANDIDATE（{}），不提升", runId, presets.size(), batches);
             return;
         }
@@ -710,13 +764,23 @@ public class AutopilotService {
         Long strategyId = null;
         if (config.autoPromote()) {
             String name = "auto-" + LocalDate.now(ZONE).toString().replace("-", "") + "-run" + backtestRunId;
-            Map<String, Object> strategy = backtestService.promote(backtestRunId, candidateId, name,
-                    "自动寻优提升（autopilot run " + runId + (chosenPreset == null ? "" : "，preset " + chosenPreset) + "）");
-            if (strategy != null && strategy.get("id") instanceof Number n) {
-                strategyId = n.longValue();
-                repository.attachStrategy(runId, strategyId);
-                detail.put("strategyId", strategyId);
-                detail.put("strategyName", strategy.get("name"));
+            try {
+                Map<String, Object> strategy = backtestService.promote(backtestRunId, candidateId, name,
+                        "自动寻优提升（autopilot run " + runId + (chosenPreset == null ? "" : "，preset " + chosenPreset) + "）");
+                if (strategy != null && strategy.get("id") instanceof Number n) {
+                    strategyId = n.longValue();
+                    repository.attachStrategy(runId, strategyId);
+                    detail.put("strategyId", strategyId);
+                    detail.put("strategyName", strategy.get("name"));
+                }
+            } catch (BadRequestException ex) {
+                // 回测本身成功、候选也被打出，只是保护性提升闸门（如 OOS 回撤 > 15%）拦下：
+                // 这不是执行失败，记 DONE + BLOCKED_BY_RISK，保留原因供历史查询。
+                detail.put("blockedReason", ex.getMessage());
+                repository.finishRun(runId, "DONE", 0, 0, toJson(detail), "候选 " + candidateId + " 被风控闸门拦下，未提升",
+                        null, "BLOCKED_BY_RISK");
+                log.info("自动寻优 #{} 完成但被提升闸门拦下：{}", runId, ex.getMessage());
+                return;
             }
         }
 
@@ -745,17 +809,36 @@ public class AutopilotService {
         }
 
         repository.finishRun(runId, "DONE", shadowOpened, realOpened, toJson(detail),
-                "候选 " + candidateId + (strategyId == null ? "，未提升" : "，策略 " + strategyId), null);
+                "候选 " + candidateId + (strategyId == null ? "，未提升" : "，策略 " + strategyId), null,
+                strategyId == null ? "NO_CANDIDATE" : "PROMOTED");
         log.info("自动寻优 #{} 完成：回测 {} 候选 {} 策略 {} 影子开仓 {} 真实开仓 {}", runId, backtestRunId,
                 candidateId, strategyId, shadowOpened, realOpened);
     }
 
-    /** 轮询回测状态直到终态；超时则取消该批次。返回终态字符串（超时返回 TIMEOUT）。 */
-    private String awaitBacktest(long backtestRunId, Map<String, Object> detail) {
+    /**
+     * 轮询回测状态直到终态；超时则取消该批次。返回终态字符串（超时返回 TIMEOUT）。
+     * 每轮同时刷新寻优记录的进度快照：页面不直接扫 detail，只读 progress 字段与最近更新时间。
+     */
+    private String awaitBacktest(long autopilotRunId, long backtestRunId, String preset, int presetCount,
+            int presetIndex, Map<String, Object> detail) {
         long deadline = System.currentTimeMillis() + Math.max(1, maxRuntimeMinutes) * 60_000L;
         String status;
+        long startedAt = System.currentTimeMillis();
+        String lastSnapshot = null;
+        String lastHash = null;
         while (true) {
-            status = backtestRepository.statusOf(backtestRunId);
+            BacktestRunRow bt = backtestRepository.findRun(backtestRunId);
+            status = bt == null ? null : bt.status();
+            if (bt != null) {
+                String snapshot = progressDetail(bt, preset, presetIndex, presetCount, startedAt);
+                String hash = sha256(snapshot);
+                if (!hash.equals(lastHash)) {
+                    lastHash = hash;
+                    lastSnapshot = snapshot;
+                    repository.updateProgress(autopilotRunId, progressPercent(bt, presetIndex, presetCount),
+                            bt.phase(), snapshot);
+                }
+            }
             if (status == null || (!"PENDING".equals(status) && !"RUNNING".equals(status))) {
                 return status == null ? "MISSING" : status;
             }
@@ -776,6 +859,59 @@ public class AutopilotService {
             }
         }
     }
+
+    /** 当前批次占比：粗筛占 70%，精调占剩余 30%；多预设按批次数均分。 */
+    static int progressPercent(BacktestRunRow run, int presetIndex, int presetCount) {
+        if (run == null) {
+            return 0;
+        }
+        int count = Math.max(1, presetCount);
+        int index = Math.max(0, Math.min(presetIndex, count - 1));
+        double phasePct;
+        String phase = run.phase() == null ? "" : run.phase().toUpperCase(java.util.Locale.ROOT);
+        if ("REFINE".equals(phase)) {
+            int total = Math.max(0, run.refineTotal());
+            int done = Math.max(0, run.refineDone());
+            phasePct = 70d + (total > 0 ? Math.min(1d, (double) done / total) : 0d) * 30d;
+        } else {
+            int total = Math.max(1, run.combosTotal());
+            int done = Math.max(0, Math.min(total, run.combosDone()));
+            phasePct = ((double) done / total) * 70d;
+        }
+        return Math.max(0, Math.min(100, (int) Math.round(((double) index + phasePct / 100d) / count * 100d)));
+    }
+
+    /** 进度快照：批内进度、已耗时、按最近 60 秒吞吐估算的剩余秒数（样本不足为 null）。 */
+    static String progressDetail(BacktestRunRow run, String preset, int presetIndex, int presetCount, long batchStartedAt) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("preset", preset);
+        out.put("presetIndex", presetIndex + 1);
+        out.put("presetCount", presetCount);
+        out.put("phase", run == null ? null : run.phase());
+        out.put("status", run == null ? null : run.status());
+        if (run != null) {
+            int total = Math.max(0, run.refineTotal() > 0 ? run.refineTotal() : run.combosTotal());
+            int done = run.refineTotal() > 0 ? run.refineDone() : run.combosDone();
+            out.put("done", done);
+            out.put("total", total);
+            long elapsedMs = Math.max(0L, System.currentTimeMillis() - batchStartedAt);
+            out.put("elapsedMs", elapsedMs);
+            // 吞吐率只按「本批次已跑时长」算：没有历史样本就不给 ETA，避免第一秒的噪声造出假倒计时。
+            Double eta = null;
+            if (total > 0 && done > 0 && elapsedMs >= 5_000L) {
+                double perUnit = (double) elapsedMs / done;
+                eta = Math.max(0d, (total - done) * perUnit / 1000d);
+            }
+            out.put("etaSeconds", eta == null ? null : Math.round(eta));
+        }
+        try {
+            return OBJECT_MAPPER.writeValueAsString(out);
+        } catch (Exception ex) {
+            return "{}";
+        }
+    }
+
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     // ------------------------------------------------------------ 真实单
 
@@ -1065,20 +1201,199 @@ public class AutopilotService {
         return out;
     }
 
-    static Map<String, Object> runMap(AutopilotRunRow row) {
+    /** 列表行：不携带大段 detail，只给结果分类、进度与明细入口。 */
+    Map<String, Object> runSummary(AutopilotRunRow row) {
+        BacktestRunRow bt = row.backtestRunId() == null ? null : backtestRepository.findRun(row.backtestRunId());
+        String outcome = outcomeOf(row, bt);
+        String status = "BLOCKED_BY_RISK".equals(outcome) && bt != null && "DONE".equals(bt.status())
+                ? "DONE" : row.status();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", row.id());
         out.put("trigger", row.trigger());
-        out.put("status", row.status());
+        out.put("status", status);
+        out.put("storedStatus", row.status());
+        out.put("outcome", outcome);
         out.put("backtestRunId", row.backtestRunId());
         out.put("strategyId", row.strategyId());
         out.put("shadowOpened", row.shadowOpened());
         out.put("realOpened", row.realOpened());
-        out.put("detail", row.detail());
         out.put("note", row.note());
         out.put("error", row.error());
         out.put("startedAt", row.startedAt() == null ? null : row.startedAt().toString());
         out.put("finishedAt", row.finishedAt() == null ? null : row.finishedAt().toString());
+        out.put("durationMs", durationMs(row));
+        out.put("hasDetail", row.backtestRunId() != null || (row.detail() != null && !row.detail().isBlank()));
+        out.put("progress", progressOf(row, bt, outcome));
+        return out;
+    }
+
+    /**
+     * 结果分类。旧记录没有 outcome 列：按状态、错误文本和关联回测动态还原，
+     * 让 #82/#83 显示为「回测完成被风控拦下」而不是执行失败，#84 显示为被重启中断。
+     */
+    static String outcomeOf(AutopilotRunRow row, BacktestRunRow bt) {
+        if (row.outcome() != null && !row.outcome().isBlank()) {
+            return row.outcome();
+        }
+        String status = row.status() == null ? "" : row.status().toUpperCase(java.util.Locale.ROOT);
+        if ("RUNNING".equals(status)) {
+            return null;
+        }
+        if ("SKIPPED".equals(status)) {
+            return "SKIPPED";
+        }
+        String err = row.error() == null ? "" : row.error();
+        if ("FAILED".equals(status)) {
+            if (err.contains("进程重启") || err.contains("被中断") || err.toLowerCase(java.util.Locale.ROOT).contains("interrupted")) {
+                return "INTERRUPTED";
+            }
+            if (err.contains("超过提升上限") || err.contains("OOS 回撤")) {
+                return "BLOCKED_BY_RISK";
+            }
+            return "ERROR";
+        }
+        if ("DONE".equals(status)) {
+            if (row.strategyId() != null) {
+                return "PROMOTED";
+            }
+            if (bt != null && "DONE".equals(bt.status()) && err.contains("超过提升上限")) {
+                return "BLOCKED_BY_RISK";
+            }
+            return "NO_CANDIDATE";
+        }
+        return "ERROR";
+    }
+
+    private static long durationMs(AutopilotRunRow row) {
+        if (row.startedAt() == null) {
+            return 0L;
+        }
+        java.time.Instant end = row.finishedAt() != null ? row.finishedAt().toInstant() : java.time.Instant.now();
+        return Math.max(0L, end.toEpochMilli() - row.startedAt().toInstant().toEpochMilli());
+    }
+
+    /** 进度：优先已落库的进度快照，其次按关联回测实时计算（兼容旧记录）。 */
+    Map<String, Object> progressOf(AutopilotRunRow row, BacktestRunRow bt, String outcome) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        if (row.progressDetail() != null && !row.progressDetail().isBlank()) {
+            snapshot = parseDetail(row.progressDetail());
+        }
+        out.put("preset", snapshot.get("preset"));
+        out.put("presetIndex", snapshot.get("presetIndex"));
+        out.put("presetCount", snapshot.get("presetCount"));
+        out.put("phase", bt != null && bt.phase() != null ? bt.phase() : snapshot.get("phase"));
+        out.put("status", bt != null ? bt.status() : snapshot.get("status"));
+        out.put("coinDone", bt == null ? snapshot.get("coinDone") : bt.coinDone());
+        out.put("coinTotal", bt == null ? snapshot.get("coinTotal") : bt.coinTotal());
+        out.put("combosDone", bt == null ? snapshot.get("combosDone") : bt.combosDone());
+        out.put("combosTotal", bt == null ? snapshot.get("combosTotal") : bt.combosTotal());
+        out.put("refineDone", bt == null ? snapshot.get("refineDone") : bt.refineDone());
+        out.put("refineTotal", bt == null ? snapshot.get("refineTotal") : bt.refineTotal());
+        int percent = row.progressPercent();
+        if (bt != null && ("DONE".equals(bt.status()) || "FAILED".equals(bt.status()) || "CANCELED".equals(bt.status()))) {
+            // 回测已终态：整体进度按终态显示（中断的 FAILED 用已落库的局部进度，不伪装成 100%）。
+            if (!"FAILED".equals(bt.status())) {
+                percent = 100;
+            } else {
+                percent = legacyBacktestPercent(bt, row);
+            }
+        } else if (bt != null && percent <= 0) {
+            percent = progressPercent(bt, 0, 1);
+        }
+        out.put("percent", Math.max(0, Math.min(100, percent)));
+        out.put("elapsedMs", snapshot.get("elapsedMs") != null ? snapshot.get("elapsedMs") : durationMs(row));
+        Object eta = snapshot.get("etaSeconds");
+        out.put("etaSeconds", eta);
+        boolean running = "RUNNING".equals(row.status());
+        out.put("stale", running && row.updatedAt() != null
+                && java.time.Duration.between(row.updatedAt().toInstant(), java.time.Instant.now()).toSeconds() > 180);
+        out.put("updatedAt", row.updatedAt() == null ? null : row.updatedAt().toString());
+        return out;
+    }
+
+    /** 旧记录没有 refine 进度时：中断在粗筛，用 combos 比例折算到 70% 粗筛段；否则按完成为 100%。 */
+    private static int legacyBacktestPercent(BacktestRunRow bt, AutopilotRunRow row) {
+        String err = row.error() == null ? "" : row.error();
+        if (!(err.contains("进程重启") || err.contains("中断") || err.toLowerCase(java.util.Locale.ROOT).contains("interrupted"))) {
+            return 100;
+        }
+        int total = Math.max(1, bt.combosTotal());
+        int done = Math.max(0, Math.min(total, bt.combosDone()));
+        return (int) Math.round((double) done / total * 70d);
+    }
+
+    /** 每次写入进度都对 detail 快照取 SHA-256；awaitBacktest 只在这份内容变化时落库，避免 5 秒一轮刷写。 */
+    private String sha256(String text) {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            return java.util.HexFormat.of().formatHex(digest.digest((text == null ? "" : text).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception ex) {
+            return String.valueOf(text == null ? 0 : text.hashCode());
+        }
+    }
+
+    private Map<String, Object> parseDetail(String text) {
+        if (text == null || text.isBlank()) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            Map<String, Object> map = objectMapper.readValue(text, Map.class);
+            return map == null ? new LinkedHashMap<>() : map;
+        } catch (Exception ex) {
+            return new LinkedHashMap<>();
+        }
+    }
+
+    /**
+     * 批次明细：detail.batches 里已有配置/判定；再按 backtestRunId 补上回测的实时状态与离线可还原的判定，
+     * 旧记录 detail 为空时也能从关联回测拼出至少一条批次明细。
+     */
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> batchesOf(AutopilotRunRow row, Map<String, Object> detail) {
+        List<Map<String, Object>> source = new ArrayList<>();
+        Object raw = detail.get("batches");
+        if (raw instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map) {
+                    source.add(new LinkedHashMap<>((Map<String, Object>) map));
+                }
+            }
+        }
+        if (source.isEmpty() && row.backtestRunId() != null) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("backtestRunId", row.backtestRunId());
+            source.add(one);
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> batch : source) {
+            Long btId = batch.get("backtestRunId") instanceof Number n ? n.longValue() : null;
+            if (btId != null) {
+                BacktestRunRow bt = backtestRepository.findRun(btId);
+                if (bt != null) {
+                    batch.put("backtestStatus", bt.status());
+                    batch.put("phase", bt.phase());
+                    batch.put("coinDone", bt.coinDone());
+                    batch.put("coinTotal", bt.coinTotal());
+                    batch.put("combosDone", bt.combosDone());
+                    batch.put("combosTotal", bt.combosTotal());
+                    batch.put("refineDone", bt.refineDone());
+                    batch.put("refineTotal", bt.refineTotal());
+                    batch.put("backtestStartedAt", bt.startedAt() == null ? null : bt.startedAt().toString());
+                    batch.put("backtestFinishedAt", bt.finishedAt() == null ? null : bt.finishedAt().toString());
+                    if (bt.error() != null) {
+                        batch.put("backtestError", bt.error());
+                    }
+                }
+                if (batch.get("verdicts") == null) {
+                    batch.put("verdicts", backtestRepository.countByVerdict(btId));
+                }
+                if (batch.get("candidateResultId") == null) {
+                    batch.put("candidateResultId", backtestRepository.findTopCandidateId(btId));
+                }
+            }
+            out.add(batch);
+        }
         return out;
     }
 

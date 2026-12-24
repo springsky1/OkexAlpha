@@ -47,7 +47,22 @@ public record OkxProperties(
      *                          一起重拉（OKX 的 K 线要过一会儿才 confirm，值会变）；0 = 只补缺口
      */
     public record Backfill(int workerThreads, int queueCapacity, int pageLimit, boolean autoResume,
-            int maxTasksPerJob, boolean coverageSkip, long coverageRefreshMs) {
+            int maxTasksPerJob, boolean coverageSkip, long coverageRefreshMs,
+            java.util.Map<String, Long> coverageRefreshMsByBar) {
+
+        public Backfill {
+            coverageRefreshMsByBar = coverageRefreshMsByBar == null ? java.util.Map.of()
+                    : java.util.Map.copyOf(coverageRefreshMsByBar);
+        }
+
+        /**
+         * 某周期的尾部强制重拉 horizon：优先取按周期配置（3×周期，只重拉最新几根易变 K 线），
+         * 未列出或 <=0 时回退全局 {@code coverageRefreshMs}。
+         */
+        public long coverageRefreshMsFor(String bar) {
+            Long perBar = bar == null ? null : coverageRefreshMsByBar.get(bar);
+            return perBar != null && perBar > 0L ? perBar : coverageRefreshMs;
+        }
     }
 
     public record Sync(boolean includeOptions) {
@@ -195,7 +210,7 @@ public record OkxProperties(
                 "https://www.okx.com", 10000, 20000, "OkexAlpha/0.1 (+https://github.com/springsky1/OkexAlpha)",
                 new Retry(3, 500),
                 new RateLimit(true, 16, 16, 8, 4, 30, 4),
-                new Backfill(8, 64, 300, true, 5000, true, 86_400_000L),
+                new Backfill(8, 64, 300, true, 5000, true, 86_400_000L, java.util.Map.of()),
                 new Sync(true),
                 new Schedule(false),
                 new ApiLog(true),

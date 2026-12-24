@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import com.okexalpha.client.OkxApiException;
 import com.okexalpha.config.OkxProperties;
 import com.okexalpha.domain.BackfillJobRow;
 import com.okexalpha.domain.BackfillTaskRow;
@@ -96,12 +97,15 @@ public class BackfillRunner {
             }
             jobRepository.refreshCounters(jobId);
             int failed = jobRepository.countTasks(jobId, TaskStatus.FAILED);
-            jobRepository.setJobStatus(jobId, failed > 0 ? JobStatus.FAILED : JobStatus.DONE,
-                    failed > 0 ? (failed + " task(s) failed") : null);
-            log.info("job {} finished: failedTasks={}", jobId, failed);
+            int skipped = jobRepository.countTasks(jobId, TaskStatus.SKIPPED);
+            String warning = skipped > 0 ? skipped + " 个任务已跳过（上游品种不存在或超出保留期）" : null;
+            // 条件更新：用户取消后，执行线程不能把 CANCELED 覆盖成 DONE/FAILED。
+            jobRepository.finishJobIfActive(jobId, failed > 0 ? JobStatus.FAILED : JobStatus.DONE,
+                    failed > 0 ? (failed + " task(s) failed") : null, warning);
+            log.info("job {} finished: failedTasks={}, skippedTasks={}", jobId, failed, skipped);
         } catch (RuntimeException ex) {
             log.error("job {} crashed", jobId, ex);
-            jobRepository.setJobStatus(jobId, JobStatus.FAILED, truncate(ex.getMessage()));
+            jobRepository.finishJobIfActive(jobId, JobStatus.FAILED, truncate(ex.getMessage()), null);
         }
     }
 
@@ -203,7 +207,13 @@ public class BackfillRunner {
             log.info("task {} {} rows={} truncated={}", task.taskKey(), stopped ? "requeued" : "done",
                     outcome.rowsWritten(), outcome.truncated());
         } catch (RuntimeException ex) {
-            if (task.attempts() < MAX_ATTEMPTS) {
+            if (permanentUnavailable(ex)) {
+                // 51001 品种不存在 / 50030 区间超出保留期：重试多少次都不会变好，直接 SKIPPED。
+                log.info("task {} skipped (permanent upstream error): {}", task.taskKey(), ex.getMessage());
+                jobRepository.finishTask(task.id(), TaskStatus.SKIPPED, truncate(ex.getMessage()), false);
+                return;
+            }
+            if (retryable(ex) && task.attempts() < MAX_ATTEMPTS) {
                 log.warn("task {} attempt {}/{} failed: {}", task.taskKey(), task.attempts(), MAX_ATTEMPTS,
                         ex.getMessage());
                 jobRepository.releaseTask(task.id());
@@ -212,6 +222,29 @@ public class BackfillRunner {
                 jobRepository.finishTask(task.id(), TaskStatus.FAILED, truncate(ex.getMessage()), false);
             }
         }
+    }
+
+    /** 永久不可执行的上游错误：品种已下架（51001）或请求区间超出保留期（50030）。 */
+    static boolean permanentUnavailable(Throwable ex) {
+        for (Throwable cur = ex; cur != null; cur = cur.getCause()) {
+            if (cur instanceof OkxApiException api) {
+                String code = api.okxCode();
+                if ("51001".equals(code) || "50030".equals(code)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 只有限流/网络/上游临时错误值得重试；其它参数类错误重试也不会成功。 */
+    static boolean retryable(Throwable ex) {
+        for (Throwable cur = ex; cur != null; cur = cur.getCause()) {
+            if (cur instanceof OkxApiException api) {
+                return api.retryable();
+            }
+        }
+        return true;
     }
 
     private String truncate(String message) {

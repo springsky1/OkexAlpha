@@ -7,6 +7,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
@@ -29,14 +31,17 @@ public class BackfillService {
     private final BackfillRunner runner;
     private final TaskExecutor executor;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
 
     public BackfillService(BackfillPlanner planner, BackfillJobRepository jobRepository, BackfillRunner runner,
-            @Qualifier("backfillExecutor") TaskExecutor executor, ObjectMapper objectMapper) {
+            @Qualifier("backfillExecutor") TaskExecutor executor, ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager) {
         this.planner = planner;
         this.jobRepository = jobRepository;
         this.runner = runner;
         this.executor = executor;
         this.objectMapper = objectMapper;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
     public record JobSubmission(long jobId, int taskTotal) {
@@ -110,7 +115,15 @@ public class BackfillService {
         if (JobStatus.DONE.name().equals(job.status()) || JobStatus.CANCELED.name().equals(job.status())) {
             throw new ConflictException("job " + jobId + " already finished with status " + job.status());
         }
-        jobRepository.setJobStatus(jobId, JobStatus.CANCELED, null);
+        // job 终态与未结束任务收口放在同一事务：执行线程的下一轮 claim 要么看到旧状态，
+        // 要么看到 CANCELED + 全部 SKIPPED，不会出现「job 已取消但 PENDING 残留」。
+        transactionTemplate.executeWithoutResult(status -> {
+            if (!jobRepository.cancelJob(jobId)) {
+                throw new ConflictException("job " + jobId + " already finished");
+            }
+            jobRepository.skipUnfinishedTasks(jobId, "作业已取消");
+            jobRepository.refreshCounters(jobId);
+        });
         return jobRepository.findJob(jobId);
     }
 

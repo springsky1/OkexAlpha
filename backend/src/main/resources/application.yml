@@ -73,6 +73,16 @@ okx:
     # 尾部强制重拉 horizon（毫秒）：请求窗口的末端距当前时间不超过该值时，连同最年轻的已落库 K 线
     # 一起重拉——OKX 的 K 线要过一会儿才 confirm，值会变。0 = 只补缺口，任何年轻区间都不重拉。
     coverage-refresh-ms: 86400000
+    # 按周期尾部重拉 horizon（毫秒，= 3×周期）：只重拉最新几根易变 K 线；未列出的周期回退上面的
+    # coverage-refresh-ms。2026-12-21 修：全局 24h 大于 sweep 窗口时每轮整窗重拉（1m 每轮 26 万行），
+    # 且无法只重拉最新几根。
+    coverage-refresh-ms-by-bar:
+      "1m": 180000
+      "5m": 900000
+      "15m": 2700000
+      "1H": 10800000
+      "4H": 43200000
+      "1D": 259200000
   sync:
     include-options: true
     # 定时增量补数据（需求 #2）：按 okx_sync_cursor 里 kline|klineType|instId|bar 的水位，
@@ -122,12 +132,24 @@ okx:
       interval-ms: 21600000
       # 首轮延迟 5 分钟：避开启动时的迁移与一次性的历史补拉
       initial-delay-ms: 300000
-      # 回看窗口必须大于间隔，保证上一轮失败/停机也不会留下永久缺口
-      lookback-ms: 28800000
+      # 回看窗口必须大于间隔，保证上一轮失败/停机也不会留下永久缺口。
+      # 2026-12-21 实测：8h 回看 + 24h 刷新 horizon 时每轮把整窗全量重拉，且超过 8h 的断档永远补不上；
+      # 兜底改为 14 天，具体周期由 lookback-ms-by-bar 覆盖（1m 7 天，其余 14 天）。
+      lookback-ms: 1209600000
+      lookback-ms-by-bar: "1m:604800000,5m:1209600000,15m:1209600000,1H:1209600000,4H:1209600000,1D:1209600000"
       inst-type: "SWAP"
       # 4H/1D 一起带上：它们只需要 1-2 页，几乎不额外花钱
-      bars: "5m,15m,1H,4H,1D"
-      kline-types: "CANDLE"
+      bars: "1m,5m,15m,1H,4H,1D"
+      kline-types: "CANDLE,MARK"
+    # 窗口化 K 线缺口巡检（2026-12-21 新增）：每 30 分钟扫最近 24h live SWAP 的缺口并 WARN，
+    # 结果可由 GET /api/v1/data/gaps/status 读取；即时查询用 GET /api/v1/data/gaps。
+    gap-monitor:
+      enabled: true
+      interval-ms: 1800000
+      initial-delay-ms: 600000
+      hours: 24
+      bars: "1m,5m,15m,1H,4H,1D"
+      kline-types: "CANDLE,MARK"
   schedule:
     # 打开 Spring 调度：影子引擎（每 5s 一轮）、健康度检查（每 60s 一轮）与
     # 定时增量补数据（okx.sync.incremental，默认每 5min 一轮）都依赖它。

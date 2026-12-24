@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { apiGet, apiPost } from '../api/client'
 import { EP } from '../api/endpoints'
-import { AP_BARS, AP_LIMITS, AP_PRESETS, AP_RANGE_KEYS, AP_RANGE_LABELS, apBuildPayload, apFourRanges, apMergeRanges, apNormalizeConfig, apNormalizeRanges, apRangePresetText, apRangesCombos, apValidateRanges, type ApRangeKey, type ApRangeSet, type AutopilotConfig } from './strategy-backtest/autopilotLogic'
+import { AP_BARS, AP_LIMITS, AP_PRESETS, AP_RANGE_KEYS, AP_RANGE_LABELS, apBuildPayload, apDurationText, apFourRanges, apMergeRanges, apNormalizeConfig, apNormalizeRanges, apOutcomeLabel, apProgressText, apRangePresetText, apRangesCombos, apRunBadge, apRunBadgeClass, apValidateRanges, type ApRangeKey, type ApRangeSet, type AutopilotConfig, type AutopilotRunDetail } from './strategy-backtest/autopilotLogic'
 
 type Tab = 'replay' | 'optimizer' | 'reconciliation'
 type Side = 'long' | 'short'
@@ -156,13 +156,66 @@ async function submitRun() { if (!canSubmit.value) { runError.value = validation
 function startPolling() { stopPolling(); if (!activeRun.value?.id) return; pollTimer = setInterval(() => void loadRun(activeRun.value!.id), 2500) }
 function stopPolling() { if (pollTimer) clearInterval(pollTimer); pollTimer = undefined }
 async function loadReconciliation() { reconciliationBusy.value = true; error.value = ''; try { reconciliationResponse.value = dataOf<Record<string, any>>(await apiGet(EP.strategyBacktestV2Reconciliation, { instId: form.instId.trim(), algoId: form.algoId.trim() || undefined })) } catch (cause) { reconciliationResponse.value = null; error.value = cause instanceof Error ? cause.message : '实盘对账加载失败' } finally { reconciliationBusy.value = false } }
-async function loadOptimizer() { optimizerBusy.value = true; optimizerError.value = ''; try { const [status, history] = await Promise.all([apiGet<Record<string, any>>(EP.strategyAutopilot), apiGet<Record<string, any>>(EP.strategyAutopilotRuns, { limit: 20, offset: 0 })]); optimizerStatus.value = dataOf(status); Object.assign(optimizerConfig, apNormalizeConfig(optimizerStatus.value?.config)); applyOptimizerPresetRanges(apNormalizeRanges(optimizerStatus.value?.config?.paramRanges)); optimizerRuns.value = listOf(history, ['items', 'runs']) } catch (cause) { optimizerError.value = cause instanceof Error ? cause.message : '自动寻优状态加载失败' } finally { optimizerBusy.value = false } }
+const optimizerLimit = 20
+const optimizerOffset = ref(0); const optimizerTotal = ref(0)
+const optimizerDetailOpen = ref(false); const optimizerDetailBusy = ref(false); const optimizerDetailError = ref(''); const optimizerDetail = ref<AutopilotRunDetail | null>(null)
+let optimizerPollTimer: ReturnType<typeof setInterval> | undefined
+async function loadOptimizerHistory(silent = false) {
+  if (!silent) optimizerBusy.value = true
+  optimizerError.value = ''
+  try {
+    const history = await apiGet<Record<string, any>>(EP.strategyAutopilotRuns, { limit: optimizerLimit, offset: optimizerOffset.value })
+    optimizerRuns.value = listOf(history, ['items', 'runs'])
+    optimizerTotal.value = Number(dataOf<any>(history)?.total || optimizerRuns.value.length)
+  } catch (cause) {
+    optimizerError.value = cause instanceof Error ? cause.message : '自动寻优运行记录加载失败'
+  } finally {
+    if (!silent) optimizerBusy.value = false
+  }
+}
+async function loadOptimizer(silent = false) {
+  if (!silent) optimizerBusy.value = true
+  optimizerError.value = ''
+  try {
+    const status = await apiGet<Record<string, any>>(EP.strategyAutopilot)
+    optimizerStatus.value = dataOf(status)
+    Object.assign(optimizerConfig, apNormalizeConfig(optimizerStatus.value?.config))
+    applyOptimizerPresetRanges(apNormalizeRanges(optimizerStatus.value?.config?.paramRanges))
+    await loadOptimizerHistory(silent)
+    syncOptimizerPolling()
+  } catch (cause) { optimizerError.value = cause instanceof Error ? cause.message : '自动寻优状态加载失败' } finally { if (!silent) optimizerBusy.value = false }
+}
+function syncOptimizerPolling() {
+  const running = optimizerStatus.value?.running === true || optimizerRuns.value.some((r) => r.status === 'RUNNING')
+  if (running && !optimizerPollTimer) optimizerPollTimer = setInterval(() => { void loadOptimizer(true) }, 3000)
+  if (!running && optimizerPollTimer) { clearInterval(optimizerPollTimer); optimizerPollTimer = undefined }
+}
+function stopOptimizerPolling() { if (optimizerPollTimer) clearInterval(optimizerPollTimer); optimizerPollTimer = undefined }
+function optimizerPage(delta: number) {
+  const next = optimizerOffset.value + delta * optimizerLimit
+  if (next < 0 || next >= optimizerTotal.value) return
+  optimizerOffset.value = next
+  void loadOptimizerHistory(false)
+}
+async function openOptimizerDetail(id: number) {
+  optimizerDetailOpen.value = true; optimizerDetailBusy.value = true; optimizerDetailError.value = ''; optimizerDetail.value = null
+  try {
+    const source = dataOf<AutopilotRunDetail>(await apiGet(EP.strategyAutopilotRuns + '/' + id))
+    optimizerDetail.value = source
+  } catch (cause) { optimizerDetailError.value = cause instanceof Error ? cause.message : '寻优明细加载失败' } finally { optimizerDetailBusy.value = false }
+}
+function openBacktestFromOptimizer(runId: unknown) {
+  if (runId === null || runId === undefined) return
+  optimizerDetailOpen.value = false
+  activeTab.value = 'replay'
+  void loadRun(String(runId))
+}
 async function saveOptimizer() { const rangesPayload = optimizerConfig.preset === 'all' ? null : apFourRanges(optimizerRanges); const built = apBuildPayload({ ...optimizerConfig, paramRanges: rangesPayload }, 'web', optimizerStatus.value?.trading); if (!built.ok) { optimizerError.value = built.error; return }; optimizerBusy.value = true; optimizerError.value = ''; optimizerNotice.value = ''; try { await apiPost(EP.strategyAutopilotConfig, built.payload); optimizerNotice.value = '自动寻优配置已保存'; await loadOptimizer() } catch (cause) { optimizerError.value = cause instanceof Error ? cause.message : '保存自动寻优配置失败' } finally { optimizerBusy.value = false } }
-async function runOptimizer() { optimizerRunBusy.value = true; optimizerError.value = ''; optimizerNotice.value = ''; try { const source = dataOf<any>(await apiPost(EP.strategyAutopilotRun)); optimizerNotice.value = '已启动自动寻优 #' + (source?.autopilotRunId ?? source?.id ?? '—'); await loadOptimizer() } catch (cause) { optimizerError.value = cause instanceof Error ? cause.message : '启动自动寻优失败' } finally { optimizerRunBusy.value = false } }
+async function runOptimizer() { optimizerRunBusy.value = true; optimizerError.value = ''; optimizerNotice.value = ''; try { const source = dataOf<any>(await apiPost(EP.strategyAutopilotRun)); const id = source?.autopilotRunId ?? source?.id; optimizerNotice.value = '已启动自动寻优 #' + (id ?? '—'); await loadOptimizer(); if (id !== undefined && id !== null) await openOptimizerDetail(Number(id)); syncOptimizerPolling() } catch (cause) { optimizerError.value = cause instanceof Error ? cause.message : '启动自动寻优失败' } finally { optimizerRunBusy.value = false } }
 watch(() => form.instId, () => { if (activeTab.value === 'reconciliation') void loadReconciliation() })
 watch(activeTab, (tab) => { if (tab === 'optimizer' && !optimizerStatus.value) void loadOptimizer(); if (tab === 'reconciliation') void loadReconciliation() })
 onMounted(() => { const now = Date.now(); form.startDate = dateInput(now - 30 * 86400000); form.endDate = dateInput(now); void Promise.all([loadPresets(), refreshPreview(), loadRuns(), loadOptimizer(), loadReconciliation()]) })
-onUnmounted(stopPolling)
+onUnmounted(() => { stopPolling(); stopOptimizerPolling() })
 </script>
 
 <template>
@@ -212,8 +265,8 @@ onUnmounted(stopPolling)
       <div class="main-column"><section class="panel"><div class="panel-heading"><div><p class="section-kicker">OPTIMIZER / ROLLING OOS</p><h2>参数寻优</h2></div><span class="muted">参数网格 → 样本内筛选 → 样本外复核</span></div>
         <div class="config-form"><label class="field"><span>寻优预设</span><select v-model="optimizerConfig.preset" @change="onOptimizerPresetChange"><option v-for="preset in AP_PRESETS" :key="preset.key" :value="preset.key">{{ preset.label }}</option></select></label><label class="field"><span>K 线周期</span><select v-model="optimizerConfig.bar"><option v-for="bar in AP_BARS" :key="bar" :value="bar">{{ bar }}</option></select></label><label class="field"><span>币数</span><input v-model.number="optimizerConfig.coinLimit" type="number" :min="AP_LIMITS.coinLimitMin" :max="AP_LIMITS.coinLimitMax" /></label><label class="field"><span>组合数（按四维范围自动计算）</span><input :value="optimizerCombos" type="number" readonly tabindex="-1" /></label><label class="field"><span>执行间隔（天）</span><input v-model.number="optimizerConfig.intervalDays" type="number" :min="AP_LIMITS.intervalDaysMin" :max="AP_LIMITS.intervalDaysMax" /></label><label class="field"><span>每日运行时间</span><input v-model="optimizerConfig.runAt" type="time" /></label><label class="field"><span>开单类型</span><select v-model="optimizerConfig.orderType"><option value="NONE">仅回测</option><option value="SHADOW">回测 + 影子</option><option value="REAL">回测 + 真实</option><option value="BOTH">影子 + 真实</option></select></label><label class="field"><span>最多真实单</span><input v-model.number="optimizerConfig.maxRealOrders" type="number" :min="AP_LIMITS.maxRealOrdersMin" :max="AP_LIMITS.maxRealOrdersMax" /></label></div>
         <div class="range-section"><h3>四维参数范围</h3><div class="range-grid"><div v-for="key in AP_RANGE_KEYS" :key="key"><span>{{ AP_RANGE_LABELS[key] }}（min / max / step）</span><div class="range-inputs"><input v-model.number="optimizerRanges[key].min" type="number" step="any" :disabled="optimizerConfig.preset === 'all'" placeholder="min" aria-label="min" /><input v-model.number="optimizerRanges[key].max" type="number" step="any" :disabled="optimizerConfig.preset === 'all'" placeholder="max" aria-label="max" /><input v-model.number="optimizerRanges[key].step" type="number" step="any" :disabled="optimizerConfig.preset === 'all'" placeholder="step" aria-label="step" /></div></div></div><p class="muted range-preset-note">{{ optimizerPresetNote }}</p><p class="muted">{{ optimizerRangesHint }}</p><p v-if="optimizerRangesError" class="notice notice-error">{{ optimizerRangesError }}</p></div>
-        <div class="form-footer"><p v-if="optimizerError" class="notice notice-error">{{ optimizerError }}</p><p v-if="optimizerNotice" class="notice notice-success">{{ optimizerNotice }}</p><div class="actions"><button class="btn btn-secondary" :disabled="optimizerBusy" @click="loadOptimizer">刷新状态</button><button class="btn btn-secondary" :disabled="optimizerRunBusy" @click="runOptimizer">{{ optimizerRunBusy ? '启动中…' : '立即寻优' }}</button><button class="btn btn-primary" :disabled="optimizerBusy" @click="saveOptimizer">保存寻优配置</button></div></div>
-      </section><section class="panel"><div class="panel-heading"><div><p class="section-kicker">OPTIMIZER HISTORY</p><h2>寻优运行记录</h2></div><span class="status-chip">{{ optimizerStatus?.running ? '运行中' : '空闲' }}</span></div><div class="table-wrap"><table><thead><tr><th>批次</th><th>状态</th><th>回测批次</th><th>影子单</th><th>真实单</th><th>开始</th></tr></thead><tbody><tr v-for="(run, index) in optimizerRuns" :key="run.id || index"><td>#{{ run.id || '—' }}</td><td>{{ run.status || '—' }}</td><td>{{ run.backtestRunId || '—' }}</td><td>{{ run.shadowOpened ?? '—' }}</td><td>{{ run.realOpened ?? '—' }}</td><td>{{ dateText(run.startedAt) }}</td></tr><tr v-if="!optimizerRuns.length"><td colspan="6" class="empty">暂无寻优记录</td></tr></tbody></table></div></section></div>
+        <div class="form-footer"><p v-if="optimizerError" class="notice notice-error">{{ optimizerError }}</p><p v-if="optimizerNotice" class="notice notice-success">{{ optimizerNotice }}</p><div class="actions"><button class="btn btn-secondary" :disabled="optimizerBusy" @click="loadOptimizer(false)">刷新状态</button><button class="btn btn-secondary" :disabled="optimizerRunBusy" @click="runOptimizer">{{ optimizerRunBusy ? '启动中…' : '立即寻优' }}</button><button class="btn btn-primary" :disabled="optimizerBusy" @click="saveOptimizer">保存寻优配置</button></div></div>
+      </section><section class="panel"><div class="panel-heading"><div><p class="section-kicker">OPTIMIZER HISTORY</p><h2>寻优运行记录</h2></div><span class="status-chip">{{ optimizerStatus?.running ? '运行中（3 秒自动刷新）' : '空闲' }}</span></div><div class="table-wrap"><table><thead><tr><th>批次</th><th>结果</th><th>进度 / 预计</th><th>回测批次</th><th>耗时</th><th>影子 / 真实</th><th>开始</th><th>操作</th></tr></thead><tbody><tr v-for="(run, index) in optimizerRuns" :key="run.id || index"><td>#{{ run.id || '—' }}<small v-if="run.trigger" class="muted"> {{ run.trigger }}</small></td><td><span class="status-chip" :class="apRunBadgeClass(run)">{{ apRunBadge(run) }}</span><small v-if="apOutcomeLabel(run.outcome) && run.status !== 'RUNNING'" class="muted"> {{ apOutcomeLabel(run.outcome) }}</small></td><td><span v-if="run.status === 'RUNNING'" class="muted">{{ apProgressText(run) || '等待进度…' }}</span><span v-else-if="run.progress && run.progress.percent" class="muted">{{ run.progress.percent }}%</span><span v-else class="muted">—</span><div v-if="run.error" class="muted small">{{ run.error }}</div></td><td>{{ run.backtestRunId ? '#' + run.backtestRunId : '—' }}</td><td>{{ apDurationText(run.durationMs) }}</td><td>{{ run.shadowOpened ?? '—' }} / {{ run.realOpened ?? '—' }}</td><td>{{ dateText(run.startedAt) }}</td><td><button class="text-button" type="button" @click="openOptimizerDetail(Number(run.id))">查看明细</button></td></tr><tr v-if="!optimizerRuns.length"><td colspan="8" class="empty">暂无寻优记录</td></tr></tbody></table></div><div class="run-pager"><button class="btn btn-secondary" type="button" :disabled="optimizerOffset <= 0 || optimizerBusy" @click="optimizerPage(-1)">上一页</button><span class="muted">{{ optimizerOffset + 1 }}–{{ Math.min(optimizerOffset + optimizerRuns.length, optimizerTotal) }} / {{ optimizerTotal }}</span><button class="btn btn-secondary" type="button" :disabled="optimizerOffset + optimizerLimit >= optimizerTotal || optimizerBusy" @click="optimizerPage(1)">下一页</button></div></section></div>
       <aside class="side-column"><section class="panel"><p class="section-kicker">DECISION RULE</p><h2>滚动样本外</h2><p class="muted">先按样本内收益、回撤和交易数筛选冠军，再读取 outOfSample 指标确认泛化能力。V2 不把未覆盖的数据伪装成已校准。</p><dl class="summary-list"><dt>当前预设</dt><dd>{{ optimizerConfig.preset }}</dd><dt>组合上限</dt><dd>{{ optimizerConfig.combos }}</dd><dt>自动提升</dt><dd>{{ optimizerConfig.autoPromote ? '开启' : '关闭' }}</dd><dt>开单类型</dt><dd>{{ optimizerConfig.orderType }}</dd></dl></section></aside>
     </section>
      <section v-else class="reconciliation-layout">
@@ -229,6 +282,29 @@ onUnmounted(stopPolling)
        <section class="panel"><h3>coverage / matching basis</h3><div class="table-wrap"><table><thead><tr><th>项目</th><th>数量或状态</th><th>说明</th></tr></thead><tbody><tr><td>持仓</td><td>{{ coverage.livePositions ?? '—' }}</td><td>当前 SWAP 持仓</td></tr><tr><td>历史周期</td><td>{{ coverage.recentHistory ?? '—' }}</td><td>{{ coverage.historyTimestampUnknown ? '存在时间未知记录' : '时间字段可用' }}</td></tr><tr><td>成交</td><td>{{ coverage.recentFills ?? '—' }}</td><td>{{ coverage.fillTimestampUnknown ? '存在时间未知记录' : '时间字段可用' }}</td></tr><tr><td>归属依据</td><td colspan="2">{{ coverage.matchingBasis || '机器人周期子单 + instId + 时间窗口' }}</td></tr></tbody></table></div><h3>差异与缺口</h3><ul v-if="gaps.length" class="gap-list"><li v-for="gap in gaps" :key="gap">{{ gap }}</li></ul><p v-else class="empty">接口没有返回额外缺口。</p><details v-if="marketEvidence.sources"><summary>原始来源标识</summary><pre>{{ JSON.stringify(marketEvidence.sources, null, 2) }}</pre></details></section>
      </section>
   </main>
+    <div v-if="optimizerDetailOpen" class="modal-mask" @click.self="optimizerDetailOpen = false">
+      <div class="detail-drawer">
+        <div class="panel-heading"><div><p class="section-kicker">OPTIMIZER RUN DETAIL</p><h2>寻优明细 #{{ optimizerDetail?.id || '—' }}</h2></div><button class="btn btn-secondary" type="button" @click="optimizerDetailOpen = false">关闭</button></div>
+        <p v-if="optimizerDetailBusy" class="muted">加载明细中…</p>
+        <p v-else-if="optimizerDetailError" class="notice notice-error">{{ optimizerDetailError }}</p>
+        <template v-else-if="optimizerDetail">
+          <div class="metric-grid">
+            <div><span>结果</span><strong>{{ apRunBadge(optimizerDetail) }}</strong></div>
+            <div><span>总体进度</span><strong>{{ optimizerDetail.progress?.percent ?? 0 }}%</strong></div>
+            <div><span>耗时</span><strong>{{ apDurationText(optimizerDetail.durationMs) }}</strong></div>
+            <div><span>影子 / 真实</span><strong>{{ optimizerDetail.shadowOpened }} / {{ optimizerDetail.realOpened }}</strong></div>
+            <div><span>提升策略</span><strong>{{ optimizerDetail.strategyId ? '#' + optimizerDetail.strategyId : '未提升' }}</strong></div>
+          </div>
+          <p v-if="optimizerDetail.note" class="muted">{{ optimizerDetail.note }}</p>
+          <p v-if="optimizerDetail.error" class="notice notice-error">{{ optimizerDetail.error }}</p>
+          <ul v-if="optimizerDetail.blockedReasons && optimizerDetail.blockedReasons.length" class="gap-list"><li v-for="(reason, i) in optimizerDetail.blockedReasons" :key="i">{{ reason }}</li></ul>
+          <h3>回测批次</h3>
+          <div v-if="optimizerDetail.batches && optimizerDetail.batches.length" class="table-wrap"><table><thead><tr><th>预设</th><th>回测</th><th>状态</th><th>阶段</th><th>币数</th><th>组合</th><th>精调</th><th>判定</th><th>操作</th></tr></thead><tbody><tr v-for="(b, i) in optimizerDetail.batches" :key="i"><td>{{ b.preset || '—' }}</td><td>{{ b.backtestRunId ? '#' + b.backtestRunId : '—' }}</td><td>{{ b.backtestStatus || b.status || '—' }}</td><td>{{ b.phase || '—' }}</td><td>{{ b.coinDone ?? '—' }} / {{ b.coinTotal ?? '—' }}</td><td>{{ b.combosDone ?? '—' }} / {{ b.combosTotal ?? '—' }}</td><td>{{ b.refineDone ?? '—' }} / {{ b.refineTotal ?? '—' }}</td><td><span v-if="b.verdicts">{{ Object.entries(b.verdicts).map(([k, v]) => k + ' ' + v).join(' · ') }}</span><span v-else>—</span></td><td><button v-if="b.backtestRunId" class="text-button" type="button" @click="openBacktestFromOptimizer(b.backtestRunId)">查看回测</button><span v-else>—</span></td></tr></tbody></table></div>
+          <p v-else class="muted">这条记录没有关联的回测批次。</p>
+          <details v-if="optimizerDetail.detail" class="raw-detail"><summary>原始明细 JSON</summary><pre>{{ JSON.stringify(optimizerDetail.detail, null, 2) }}</pre></details>
+        </template>
+      </div>
+    </div>
 </template>
 
 <style scoped>
@@ -247,4 +323,9 @@ onUnmounted(stopPolling)
 .reconciliation-layout { display: grid; gap: 20px; } .cycle-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; } .cycle-card { border-top: 1px solid var(--v2-border); padding-top: 12px; margin-top: 12px; } .cycle-heading { display: flex; justify-content: space-between; gap: 12px; color: var(--v2-muted); font-size: 12px; } .gap-list { margin: 0; padding-left: 20px; color: var(--v2-danger); font-size: 13px; } pre { overflow: auto; padding: 12px; background: var(--v2-panel-2); font-size: 11px; }
 @media (max-width: 1000px) { .page-v2 { padding: 20px; } .workspace-grid { grid-template-columns: 1fr; } .side-column { grid-template-columns: repeat(2, minmax(0, 1fr)); } .side-column .panel:last-child { grid-column: span 2; } .metric-grid { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 650px) { .page-header, .form-footer, .panel-heading { align-items: stretch; flex-direction: column; } .tabs { grid-template-columns: 1fr; } .config-form { grid-template-columns: 1fr; } .form-footer { grid-column: auto; } .actions { width: 100%; flex-wrap: wrap; } .actions .btn { flex: 1; } .side-column { grid-template-columns: 1fr; } .side-column .panel:last-child { grid-column: auto; } .metric-grid, .evidence-grid, .range-grid { grid-template-columns: repeat(2, 1fr); } .compact-input { width: 100%; } }
+
+.run-pager { display: flex; align-items: center; gap: 10px; justify-content: flex-end; margin-top: 12px; }
+.detail-drawer { width: min(1040px, 96vw); max-height: 88vh; overflow-y: auto; background: var(--v2-panel); border: 1px solid var(--v2-border); border-radius: 10px; padding: 22px; }
+.modal-mask { position: fixed; inset: 0; background: var(--color-overlay, rgba(0,0,0,.55)); z-index: 80; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.raw-detail { margin-top: 16px; } .raw-detail pre { max-height: 280px; }
 </style>
